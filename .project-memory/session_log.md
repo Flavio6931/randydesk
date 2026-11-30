@@ -229,3 +229,11 @@
   - Publicado Release `v0.4.1` en `Flavio6931/randydesk`.
 - **Pendiente de verificación en vivo:**
   - Cerrar `dist\RandyDesk.exe` (incluida bandeja del sistema), abrir `target\release\RandyDesk.exe` (`v0.4.1`) y probar escritura/atajos/`Win` en sesión remota.
+
+## 2026-11-30 — Servicio SYSTEM bajo demanda (`v0.9.2`)
+- **Resumen técnico:**
+  - `crates/randydesk-host/src/win_service.rs`: cambiado `RandyDeskService` de `SERVICE_AUTO_START` a `SERVICE_DEMAND_START` (Manual); aplicada DACL SDDL (`ON_DEMAND_SERVICE_SDDL`) en `install_service_now` que otorga a `Interactive Users` (`IU`) únicamente `CC/LC/SW/RP/WP/LO/RC` (sin `DC`, `SD`, `WD` ni `WO`) para iniciar/detener sin UAC ni escalación de privilegios; añadidos `is_service_on_demand()`, `start_service_now()` y `stop_service_now(timeout)`; reducido el sondeo de cierre del supervisor y `--host-worker` a `200 ms`/`150 ms` para apagado limpio en ~250 ms.
+  - `crates/randydesk-client/src/host_panel.rs` y `app.rs`: arranque automático del servicio bajo demanda al abrir `RandyDesk.exe` sin lanzar host embebido mientras está en `Pending`/`Running`, apagado limpio en `shutdown_on_exit()` (`Drop` y salida por actualizador), detección de instalaciones legadas en modo `Automático` (`"Auto (antiguo)"` + botón `"Actualizar"`).
+  - `Cargo.toml`: versión subida a `0.9.2`.
+- **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (**62/62** tests, incluido `on_demand_service_sddl_is_valid_and_least_privilege_for_interactive_user`) y `cargo build --workspace --release` exitosos.
+- **Próximos pasos:** Validar en vivo actualizando `RandyDesk.exe` a `v0.9.2` y pulsando `Actualizar` en la tarjeta *Servicio SYSTEM* para confirmar 0 procesos al cerrar.

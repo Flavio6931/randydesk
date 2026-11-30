@@ -13,12 +13,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{error, info};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, FILETIME, HANDLE, HWND, STILL_ACTIVE, WAIT_OBJECT_0,
+    CloseHandle, LocalFree, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS,
+    FILETIME, HANDLE, HLOCAL, HWND, STILL_ACTIVE, WAIT_OBJECT_0,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, SecurityImpersonation,
-    SetTokenInformation, TokenPrimary, TokenSessionId, WinLocalSystemSid, PSID, TOKEN_ALL_ACCESS,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    SetTokenInformation, TokenPrimary, TokenSessionId, WinLocalSystemSid,
+    DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_QUERY,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -30,15 +35,17 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW,
-    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, LPHANDLER_FUNCTION_EX,
+    OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatusEx,
+    RegisterServiceCtrlHandlerExW, SetServiceObjectSecurity, SetServiceStatus,
+    StartServiceCtrlDispatcherW, StartServiceW, LPHANDLER_FUNCTION_EX, QUERY_SERVICE_CONFIGW,
     SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO,
     SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
-    SERVICE_AUTO_START, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE,
-    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_PAUSE_PENDING,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
+    SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_PAUSE_PENDING,
+    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS,
+    SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::{
     CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
@@ -56,6 +63,10 @@ const PROGRAM_DATA_DIR: &str = r"C:\ProgramData\RandyDesk";
 const REG_POLICY_SYSTEM_SUBKEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
 const STATE_STALE_SECS: u64 = 20;
+/// DACL segura: SYSTEM y Administradores tienen control total; el usuario interactivo local (`IU`)
+/// solo puede iniciar, detener y consultar el servicio bajo demanda (sin permiso de modificar ni borrar).
+const ON_DEMAND_SERVICE_SDDL: &str =
+    "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLORC;;;IU)";
 
 static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SERVICE_STATUS_HANDLE_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -202,6 +213,88 @@ pub fn query_service_status() -> ServiceStatusKind {
         SERVICE_STOPPED => ServiceStatusKind::Stopped,
         _ => ServiceStatusKind::Pending,
     }
+}
+
+/// Indica si `RandyDeskService` está configurado en modo bajo demanda (`SERVICE_DEMAND_START`).
+/// Devuelve `None` si el servicio no está instalado o no se pudo consultar su configuración.
+pub fn is_service_on_demand() -> Option<bool> {
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }.ok()?;
+    let _scm_guard = ScHandleGuard(scm);
+    let svc_name: Vec<u16> = SERVICE_NAME.encode_utf16().chain([0]).collect();
+    let svc =
+        unsafe { OpenServiceW(scm, PCWSTR::from_raw(svc_name.as_ptr()), SERVICE_QUERY_CONFIG) }
+            .ok()?;
+    let _svc_guard = ScHandleGuard(svc);
+
+    let mut bytes_needed = 0u32;
+    let _ = unsafe { QueryServiceConfigW(svc, None, 0, &mut bytes_needed) };
+    let alloc_bytes = (bytes_needed as usize).max(size_of::<QUERY_SERVICE_CONFIGW>());
+    let mut aligned_buf = vec![0u64; alloc_bytes.div_ceil(size_of::<u64>())];
+    let buf_bytes = (aligned_buf.len() * size_of::<u64>()) as u32;
+
+    unsafe {
+        QueryServiceConfigW(
+            svc,
+            Some(aligned_buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
+            buf_bytes,
+            &mut bytes_needed,
+        )
+    }
+    .ok()?;
+
+    let cfg = unsafe { &*(aligned_buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) };
+    Some(cfg.dwStartType == SERVICE_DEMAND_START)
+}
+
+/// Inicia `RandyDeskService` sin requerir UAC cuando fue instalado con la DACL bajo demanda (`IU`).
+pub fn start_service_now() -> Result<()> {
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .context("no se pudo abrir Service Control Manager")?;
+    let _scm_guard = ScHandleGuard(scm);
+    let svc_name_w: Vec<u16> = SERVICE_NAME.encode_utf16().chain([0]).collect();
+    let svc = unsafe {
+        OpenServiceW(
+            scm,
+            PCWSTR::from_raw(svc_name_w.as_ptr()),
+            SERVICE_START | SERVICE_QUERY_STATUS,
+        )
+    }
+    .context("sin permiso para iniciar RandyDeskService (actualiza el servicio a modo bajo demanda)")?;
+    let _svc_guard = ScHandleGuard(svc);
+
+    if let Err(err) = unsafe { StartServiceW(svc, None) } {
+        if err.code() != ERROR_SERVICE_ALREADY_RUNNING.to_hresult() {
+            return Err(err).context("no se pudo iniciar RandyDeskService");
+        }
+    }
+    Ok(())
+}
+
+/// Detiene `RandyDeskService` sin requerir UAC (usando la DACL bajo demanda) y espera su cierre limpio.
+pub fn stop_service_now(timeout: Duration) -> Result<()> {
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .context("no se pudo abrir Service Control Manager")?;
+    let _scm_guard = ScHandleGuard(scm);
+    let svc_name_w: Vec<u16> = SERVICE_NAME.encode_utf16().chain([0]).collect();
+    let svc = unsafe {
+        OpenServiceW(
+            scm,
+            PCWSTR::from_raw(svc_name_w.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS,
+        )
+    }
+    .context("sin permiso para detener RandyDeskService (actualiza el servicio a modo bajo demanda)")?;
+    let _svc_guard = ScHandleGuard(svc);
+
+    let mut status = SERVICE_STATUS::default();
+    if let Err(err) = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) } {
+        if err.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() {
+            return Ok(());
+        }
+        return Err(err).context("no se pudo detener RandyDeskService");
+    }
+    wait_service_stopped(svc, timeout);
+    Ok(())
 }
 
 /// Guarda `service_config.json` en `ProgramData` (o `%TEMP%` si todavía no existe permiso en `ProgramData`).
@@ -405,7 +498,7 @@ pub fn install_service_now(host_id: Option<&str>, source_dir: Option<&Path>) -> 
                 ChangeServiceConfigW(
                     existing,
                     SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
+                    SERVICE_DEMAND_START,
                     SERVICE_ERROR_NORMAL,
                     PCWSTR::from_raw(cmd_wide.as_ptr()),
                     PCWSTR::null(),
@@ -426,7 +519,7 @@ pub fn install_service_now(host_id: Option<&str>, source_dir: Option<&Path>) -> 
                 PCWSTR::from_raw(display_w.as_ptr()),
                 SERVICE_ALL_ACCESS,
                 SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_AUTO_START,
+                SERVICE_DEMAND_START,
                 SERVICE_ERROR_NORMAL,
                 PCWSTR::from_raw(cmd_wide.as_ptr()),
                 PCWSTR::null(),
@@ -440,9 +533,33 @@ pub fn install_service_now(host_id: Option<&str>, source_dir: Option<&Path>) -> 
     };
     let _svc_guard = ScHandleGuard(svc);
 
+    apply_on_demand_service_dacl(svc)?;
+
     unsafe { StartServiceW(svc, None) }.context("no se pudo iniciar RandyDeskService")?;
-    info!("RandyDeskService instalado e iniciado como NT AUTHORITY\\SYSTEM");
+    info!("RandyDeskService instalado en modo bajo demanda (NT AUTHORITY\\SYSTEM)");
     Ok(())
+}
+
+/// Aplica la DACL SDDL que permite al usuario interactivo local iniciar y detener el servicio sin UAC.
+fn apply_on_demand_service_dacl(svc: SC_HANDLE) -> Result<()> {
+    let sddl_w: Vec<u16> = ON_DEMAND_SERVICE_SDDL.encode_utf16().chain([0]).collect();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR::from_raw(sddl_w.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .context("no se pudo construir descriptor de seguridad SDDL para RandyDeskService")?;
+
+    let set_res = unsafe { SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, sd) }
+        .context("no se pudo aplicar DACL bajo demanda a RandyDeskService");
+    unsafe {
+        let _ = LocalFree(HLOCAL(sd.0));
+    }
+    set_res
 }
 
 /// Detiene y elimina `RandyDeskService` del SCM (debe invocarse elevado).
@@ -479,7 +596,10 @@ fn stop_service_if_running(timeout: Duration) {
 
     let mut status = SERVICE_STATUS::default();
     let _ = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) };
+    wait_service_stopped(svc, timeout);
+}
 
+fn wait_service_stopped(svc: SC_HANDLE, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         let mut ssp = SERVICE_STATUS_PROCESS::default();
@@ -496,7 +616,7 @@ fn stop_service_if_running(timeout: Duration) {
         {
             break;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(80));
     }
 }
 
@@ -677,12 +797,12 @@ fn service_supervisor_loop() {
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(200));
     }
 
     if let Some(old) = worker.take() {
         let _ = fs::write(stop_signal_path(), b"stop");
-        let exited = unsafe { WaitForSingleObject(old.process.0, 1500) } == WAIT_OBJECT_0;
+        let exited = unsafe { WaitForSingleObject(old.process.0, 2000) } == WAIT_OBJECT_0;
         if !exited {
             terminate_and_wait(&old.process.0);
         }
@@ -874,10 +994,14 @@ pub fn run_host_worker(rt_handle: &tokio::runtime::Handle, app_version: &str) ->
     );
 
     let stop_file = stop_signal_path();
+    let mut last_state_write = Instant::now() - Duration::from_secs(5);
     while !stop_file.exists() {
-        let info = svc.info();
-        write_service_runtime_state(&info, app_version);
-        std::thread::sleep(Duration::from_secs(2));
+        if last_state_write.elapsed() >= Duration::from_secs(2) {
+            let info = svc.info();
+            write_service_runtime_state(&info, app_version);
+            last_state_write = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(150));
     }
 
     svc.stop();
@@ -937,5 +1061,37 @@ mod tests {
         let explorer: Vec<u16> = "explorer.exe\0".encode_utf16().collect();
         assert!(is_winlogon_exe_name(&winlogon));
         assert!(!is_winlogon_exe_name(&explorer));
+    }
+
+    #[test]
+    fn on_demand_service_sddl_is_valid_and_least_privilege_for_interactive_user() {
+        let sddl_w: Vec<u16> = ON_DEMAND_SERVICE_SDDL.encode_utf16().chain([0]).collect();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR::from_raw(sddl_w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        };
+        assert!(ok.is_ok(), "SDDL del servicio bajo demanda debe ser válida");
+        unsafe {
+            let _ = LocalFree(HLOCAL(sd.0));
+        }
+
+        // Verifica que el ACE de Interactive Users (IU) solo otorgue inicio/parada/consulta
+        // y nunca cambio de configuración (DC), borrado (SD) ni modificación de DACL (WD/WO).
+        let iu_ace = ON_DEMAND_SERVICE_SDDL
+            .split('(')
+            .find(|part| part.ends_with(";;;IU)"))
+            .expect("ACE para IU presente");
+        assert!(iu_ace.contains("RP"), "IU debe poder iniciar (RP)");
+        assert!(iu_ace.contains("WP"), "IU debe poder detener (WP)");
+        assert!(iu_ace.contains("LC"), "IU debe poder consultar estado (LC)");
+        assert!(!iu_ace.contains("DC"), "IU no debe poder cambiar config");
+        assert!(!iu_ace.contains("SD"), "IU no debe poder borrar el servicio");
+        assert!(!iu_ace.contains("WD"), "IU no debe poder alterar la DACL");
+        assert!(!iu_ace.contains("WO"), "IU no debe poder tomar propiedad");
     }
 }

@@ -11,9 +11,9 @@ use arboard::Clipboard;
 use eframe::egui::{self, Color32, Rounding, Stroke, Vec2};
 use randydesk_host::service::{HostRuntimeInfo, HostService};
 use randydesk_host::win_service::{
-    query_service_status, read_service_runtime_state, request_install_service_elevated,
-    request_uninstall_service_elevated, save_service_config, ServiceConfig, ServiceRuntimeState,
-    ServiceStatusKind,
+    is_service_on_demand, query_service_status, read_service_runtime_state,
+    request_install_service_elevated, request_uninstall_service_elevated, save_service_config,
+    start_service_now, stop_service_now, ServiceConfig, ServiceRuntimeState, ServiceStatusKind,
 };
 use randydesk_proto::{format_host_id, StreamSettings, DEFAULT_PORT};
 use std::time::{Duration, Instant};
@@ -30,14 +30,39 @@ pub struct HostPanelState {
     status_msg: Option<String>,
     last_svc_poll: Instant,
     cached_svc_status: ServiceStatusKind,
+    cached_svc_on_demand: bool,
     cached_svc_state: Option<ServiceRuntimeState>,
+    service_starting_until: Option<Instant>,
+    shut_down: bool,
 }
 
 impl HostPanelState {
-    /// Crea el estado; si el servicio `SYSTEM` ya corre en segundo plano, cede el puerto al servicio.
+    /// Crea el estado; si `RandyDeskService` está instalado, lo inicia bajo demanda sin UAC y cede el puerto.
     pub fn new(rt_handle: &tokio::runtime::Handle, relay_url: Option<String>) -> Self {
         let initial_pwd = std::env::var("RANDYDESK_PASSWORD").unwrap_or_default();
-        let svc_status = query_service_status();
+        let mut svc_status = query_service_status();
+        let svc_on_demand = is_service_on_demand().unwrap_or(false);
+        let mut status_msg = None;
+        let mut service_starting_until = None;
+
+        if svc_status == ServiceStatusKind::Stopped {
+            match start_service_now() {
+                Ok(()) => {
+                    svc_status = ServiceStatusKind::Pending;
+                    service_starting_until = Some(Instant::now() + Duration::from_secs(6));
+                    status_msg = Some("Iniciando servicio SYSTEM...".into());
+                }
+                Err(_) => {
+                    status_msg = Some(
+                        "Servicio SYSTEM detenido: pulsa Actualizar para habilitar el modo bajo demanda."
+                            .into(),
+                    );
+                }
+            }
+        } else if svc_status == ServiceStatusKind::Pending {
+            service_starting_until = Some(Instant::now() + Duration::from_secs(6));
+        }
+
         let svc_state = if svc_status == ServiceStatusKind::Running {
             read_service_runtime_state()
         } else {
@@ -52,33 +77,70 @@ impl HostPanelState {
             relay_url,
             editing_password: false,
             monitor_index: 0,
-            status_msg: None,
+            status_msg,
             last_svc_poll: Instant::now(),
             cached_svc_status: svc_status,
+            cached_svc_on_demand: svc_on_demand,
             cached_svc_state: svc_state,
+            service_starting_until,
+            shut_down: false,
         };
-        if svc_status != ServiceStatusKind::Running {
+        if !matches!(
+            svc_status,
+            ServiceStatusKind::Running | ServiceStatusKind::Pending
+        ) {
             state.start_host(rt_handle);
         }
         state
     }
 
     fn refresh_service_cache(&mut self, rt_handle: &tokio::runtime::Handle, force: bool) {
-        if !force && self.last_svc_poll.elapsed() < Duration::from_secs(2) {
+        let fast_poll = self.cached_svc_status == ServiceStatusKind::Pending
+            || (self.cached_svc_status == ServiceStatusKind::Running
+                && self.cached_svc_state.is_none());
+        let poll_interval = if fast_poll {
+            Duration::from_millis(400)
+        } else {
+            Duration::from_secs(2)
+        };
+        if !force && self.last_svc_poll.elapsed() < poll_interval {
             return;
         }
         self.last_svc_poll = Instant::now();
         let status = query_service_status();
         self.cached_svc_status = status;
-        self.cached_svc_state = if status == ServiceStatusKind::Running {
-            self.stop_host();
-            read_service_runtime_state()
-        } else {
-            if self.service.is_none() {
-                self.start_host(rt_handle);
+        self.cached_svc_on_demand = is_service_on_demand().unwrap_or(false);
+
+        match status {
+            ServiceStatusKind::Running => {
+                self.stop_host();
+                self.service_starting_until = None;
+                self.cached_svc_state = read_service_runtime_state();
+                if self.cached_svc_state.is_some()
+                    && self.status_msg.as_deref() == Some("Iniciando servicio SYSTEM...")
+                {
+                    self.status_msg = None;
+                }
             }
-            None
-        };
+            ServiceStatusKind::Pending => {
+                self.stop_host();
+                self.cached_svc_state = None;
+            }
+            ServiceStatusKind::Stopped | ServiceStatusKind::NotInstalled => {
+                let still_starting = self
+                    .service_starting_until
+                    .is_some_and(|deadline| Instant::now() < deadline);
+                if status == ServiceStatusKind::Stopped && still_starting {
+                    self.cached_svc_state = None;
+                } else {
+                    self.service_starting_until = None;
+                    self.cached_svc_state = None;
+                    if self.service.is_none() {
+                        self.start_host(rt_handle);
+                    }
+                }
+            }
+        }
     }
 
     /// Actualiza la URL del servidor Relay y reinicia el servicio host (o guarda `ServiceConfig`).
@@ -100,9 +162,14 @@ impl HostPanelState {
     /// Inicia o reinicia el servicio host con el puerto, contraseña (opcional) y Relay actuales.
     pub fn start_host(&mut self, rt_handle: &tokio::runtime::Handle) {
         self.stop_host();
-        if query_service_status() == ServiceStatusKind::Running {
-            self.cached_svc_status = ServiceStatusKind::Running;
-            self.cached_svc_state = read_service_runtime_state();
+        let svc_status = query_service_status();
+        if matches!(svc_status, ServiceStatusKind::Running | ServiceStatusKind::Pending) {
+            self.cached_svc_status = svc_status;
+            self.cached_svc_state = if svc_status == ServiceStatusKind::Running {
+                read_service_runtime_state()
+            } else {
+                None
+            };
             return;
         }
         match HostService::start(
@@ -128,6 +195,21 @@ impl HostPanelState {
     pub fn stop_host(&mut self) {
         if let Some(mut svc) = self.service.take() {
             svc.stop();
+        }
+    }
+
+    /// Apaga el host embebido y el servicio `SYSTEM` bajo demanda al cerrar la aplicación.
+    pub fn shutdown_on_exit(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
+        self.stop_host();
+        if matches!(
+            query_service_status(),
+            ServiceStatusKind::Running | ServiceStatusKind::Pending
+        ) {
+            let _ = stop_service_now(Duration::from_secs(4));
         }
     }
 
@@ -160,6 +242,12 @@ impl HostPanelState {
     /// Dibuja la barra lateral Obsidian Craft ("Tu escritorio").
     pub fn ui(&mut self, ui: &mut egui::Ui, rt_handle: &tokio::runtime::Handle) {
         self.refresh_service_cache(rt_handle, false);
+        if self.cached_svc_status == ServiceStatusKind::Pending
+            || (self.cached_svc_status == ServiceStatusKind::Running
+                && self.cached_svc_state.is_none())
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(400));
+        }
 
         ui.add_space(6.0);
         ui.label(
@@ -487,18 +575,29 @@ impl HostPanelState {
                     );
 
                     if self.cached_svc_status == ServiceStatusKind::Running {
+                        let (pill_txt, pill_bg, pill_border, pill_fg) = if self.cached_svc_on_demand
+                        {
+                            ("UAC + SAS", PILL_GREEN_BG, PILL_GREEN_BORDER, PILL_GREEN_TEXT)
+                        } else {
+                            (
+                                "Auto (antiguo)",
+                                PILL_AMBER_BG,
+                                PILL_AMBER_BORDER,
+                                PILL_AMBER_TEXT,
+                            )
+                        };
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             egui::Frame::none()
-                                .fill(PILL_GREEN_BG)
-                                .stroke(Stroke::new(1.0_f32, PILL_GREEN_BORDER))
+                                .fill(pill_bg)
+                                .stroke(Stroke::new(1.0_f32, pill_border))
                                 .rounding(Rounding::same(4.0))
                                 .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        egui::RichText::new("UAC + SAS")
+                                        egui::RichText::new(pill_txt)
                                             .size(9.5)
                                             .strong()
-                                            .color(PILL_GREEN_TEXT),
+                                            .color(pill_fg),
                                     );
                                 });
                         });
@@ -508,45 +607,60 @@ impl HostPanelState {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "Captura pantallas de bloqueo, UAC y Ctrl+Alt+Del automáticamente.",
+                        "Bajo demanda: se enciende al abrir RandyDesk y se apaga al cerrar (UAC + SAS).",
                     )
                     .size(11.0)
                     .color(TEXT_SECONDARY),
                 );
                 ui.add_space(8.0);
 
-                if let Some(ref i) = info {
-                    if self.cached_svc_status == ServiceStatusKind::Running {
+                let current_host_id = info.as_ref().map(|i| i.host_id.as_str()).unwrap_or("");
+                match self.cached_svc_status {
+                    ServiceStatusKind::Pending => {
+                        ui.label(
+                            egui::RichText::new("Iniciando servicio SYSTEM...")
+                                .size(11.0)
+                                .color(PILL_AMBER_TEXT),
+                        );
+                    }
+                    ServiceStatusKind::Running => {
+                        let needs_update = !self.cached_svc_on_demand
+                            || self
+                                .cached_svc_state
+                                .as_ref()
+                                .is_some_and(|s| s.version != env!("CARGO_PKG_VERSION"));
                         ui.horizontal(|ui| {
-                            if let Some(ref svc_state) = self.cached_svc_state {
-                                if svc_state.version != env!("CARGO_PKG_VERSION")
-                                    && ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Actualizar")
-                                                    .size(11.0)
-                                                    .color(TEXT_PRIMARY),
-                                            )
-                                            .fill(BG_SURFACE_ELEVATED)
-                                            .stroke(Stroke::new(1.0_f32, BORDER_HOVER)),
+                            if needs_update
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Actualizar")
+                                                .size(11.0)
+                                                .color(TEXT_PRIMARY),
                                         )
-                                        .on_hover_text("Actualiza el servicio instalado a esta versión")
-                                        .clicked()
-                                {
-                                    match request_install_service_elevated(
-                                        &i.host_id,
-                                        self.port,
-                                        &self.password,
-                                        self.relay_url.as_deref(),
-                                    ) {
-                                        Ok(()) => {
-                                            self.status_msg =
-                                                Some("Actualizando servicio SYSTEM...".into());
-                                            self.last_svc_poll =
-                                                Instant::now() - Duration::from_secs(2);
-                                        }
-                                        Err(err) => self.status_msg = Some(format!("{err}")),
+                                        .fill(ACCENT_BLUE)
+                                        .stroke(Stroke::new(1.0_f32, ACCENT_BLUE)),
+                                    )
+                                    .on_hover_text(
+                                        "Actualiza el servicio SYSTEM a esta versión en modo bajo demanda",
+                                    )
+                                    .clicked()
+                            {
+                                match request_install_service_elevated(
+                                    current_host_id,
+                                    self.port,
+                                    &self.password,
+                                    self.relay_url.as_deref(),
+                                ) {
+                                    Ok(()) => {
+                                        self.status_msg =
+                                            Some("Actualizando servicio SYSTEM...".into());
+                                        self.service_starting_until =
+                                            Some(Instant::now() + Duration::from_secs(8));
+                                        self.last_svc_poll =
+                                            Instant::now() - Duration::from_secs(2);
                                     }
+                                    Err(err) => self.status_msg = Some(format!("{err}")),
                                 }
                             }
                             if ui
@@ -573,51 +687,141 @@ impl HostPanelState {
                                 }
                             }
                         });
-                    } else {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Instalar servicio (SYSTEM)")
-                                        .size(11.5)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(ACCENT_BLUE),
-                            )
-                            .on_hover_text(
-                                "Instala RandyDeskService como NT AUTHORITY\\SYSTEM: control total sobre UAC, pantalla de bloqueo, Ctrl+Alt+Del y apps Admin",
-                            )
-                            .clicked()
-                        {
-                            match request_install_service_elevated(
-                                &i.host_id,
-                                self.port,
-                                &self.password,
-                                self.relay_url.as_deref(),
-                            ) {
-                                Ok(()) => {
-                                    self.stop_host();
-                                    self.status_msg =
-                                        Some("Instalando e iniciando servicio SYSTEM...".into());
-                                    self.last_svc_poll = Instant::now() - Duration::from_secs(2);
+                    }
+                    ServiceStatusKind::Stopped => {
+                        ui.horizontal(|ui| {
+                            if self.cached_svc_on_demand {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Iniciar")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(ACCENT_BLUE),
+                                    )
+                                    .clicked()
+                                {
+                                    match start_service_now() {
+                                        Ok(()) => {
+                                            self.stop_host();
+                                            self.cached_svc_status = ServiceStatusKind::Pending;
+                                            self.service_starting_until =
+                                                Some(Instant::now() + Duration::from_secs(6));
+                                            self.status_msg =
+                                                Some("Iniciando servicio SYSTEM...".into());
+                                        }
+                                        Err(err) => self.status_msg = Some(format!("{err}")),
+                                    }
                                 }
-                                Err(err) => self.status_msg = Some(format!("{err}")),
+                            } else if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Actualizar")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(ACCENT_BLUE),
+                                )
+                                .on_hover_text("Configura el servicio SYSTEM en modo bajo demanda")
+                                .clicked()
+                            {
+                                match request_install_service_elevated(
+                                    current_host_id,
+                                    self.port,
+                                    &self.password,
+                                    self.relay_url.as_deref(),
+                                ) {
+                                    Ok(()) => {
+                                        self.stop_host();
+                                        self.service_starting_until =
+                                            Some(Instant::now() + Duration::from_secs(8));
+                                        self.status_msg =
+                                            Some("Actualizando servicio SYSTEM...".into());
+                                        self.last_svc_poll =
+                                            Instant::now() - Duration::from_secs(2);
+                                    }
+                                    Err(err) => self.status_msg = Some(format!("{err}")),
+                                }
                             }
-                        }
-
-                        if !i.is_elevated {
-                            ui.add_space(4.0);
                             if ui
-                                .link(
-                                    egui::RichText::new("Ejecutar solo esta vez como Admin")
-                                        .size(11.0)
-                                        .color(TEXT_SECONDARY),
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Desinstalar")
+                                            .size(11.0)
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .fill(BG_SURFACE_ELEVATED)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_HOVER)),
+                                )
+                                .on_hover_text("Detiene y elimina RandyDeskService de Windows")
+                                .clicked()
+                            {
+                                match request_uninstall_service_elevated() {
+                                    Ok(()) => {
+                                        self.status_msg =
+                                            Some("Desinstalando servicio SYSTEM...".into());
+                                        self.last_svc_poll =
+                                            Instant::now() - Duration::from_secs(2);
+                                    }
+                                    Err(err) => self.status_msg = Some(format!("{err}")),
+                                }
+                            }
+                        });
+                    }
+                    ServiceStatusKind::NotInstalled => {
+                        if let Some(ref i) = info {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Instalar servicio (SYSTEM)")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(ACCENT_BLUE),
+                                )
+                                .on_hover_text(
+                                    "Instala RandyDeskService en modo bajo demanda (NT AUTHORITY\\SYSTEM): activo solo mientras la app esté abierta",
                                 )
                                 .clicked()
                             {
-                                match randydesk_host::input::relaunch_as_admin() {
-                                    Ok(()) => std::process::exit(0),
+                                match request_install_service_elevated(
+                                    &i.host_id,
+                                    self.port,
+                                    &self.password,
+                                    self.relay_url.as_deref(),
+                                ) {
+                                    Ok(()) => {
+                                        self.stop_host();
+                                        self.service_starting_until =
+                                            Some(Instant::now() + Duration::from_secs(8));
+                                        self.status_msg = Some(
+                                            "Instalando e iniciando servicio SYSTEM...".into(),
+                                        );
+                                        self.last_svc_poll =
+                                            Instant::now() - Duration::from_secs(2);
+                                    }
                                     Err(err) => self.status_msg = Some(format!("{err}")),
+                                }
+                            }
+
+                            if !i.is_elevated {
+                                ui.add_space(4.0);
+                                if ui
+                                    .link(
+                                        egui::RichText::new("Ejecutar solo esta vez como Admin")
+                                            .size(11.0)
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .clicked()
+                                {
+                                    match randydesk_host::input::relaunch_as_admin() {
+                                        Ok(()) => std::process::exit(0),
+                                        Err(err) => self.status_msg = Some(format!("{err}")),
+                                    }
                                 }
                             }
                         }
@@ -660,7 +864,7 @@ impl HostPanelState {
 
 impl Drop for HostPanelState {
     fn drop(&mut self) {
-        self.stop_host();
+        self.shutdown_on_exit();
     }
 }
 

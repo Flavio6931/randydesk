@@ -481,7 +481,7 @@ impl eframe::App for RandyDeskApp {
             for mut tab in self.tabs.drain(..) {
                 let _ = tab.close_and_save(ctx);
             }
-            self.host_panel.stop_host();
+            self.host_panel.shutdown_on_exit();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -637,7 +637,7 @@ impl Drop for RandyDeskApp {
             let _ = tab.save_thumbnail_now();
             tab.net.disconnect();
         }
-        self.host_panel.stop_host();
+        self.host_panel.shutdown_on_exit();
     }
 }
 
