@@ -9,6 +9,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 const PAIRING_TIMEOUT_MS = 10_000;
+const OWNER_OFFLINE_GRACE_MS = 15 * 60 * 1000;
 const MAX_STATUS_IDS = 24;
 const WS_OPEN = 1;
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -107,19 +108,32 @@ export class HostRegistryDO extends DurableObject {
     });
   }
 
-  /** Obtiene el `owner_hash` persistido en SQLite si este ID ya fue reclamado. */
-  getOwnerHash() {
+  /** Obtiene el propietario actual (`owner_hash_v2`) y su último timestamp en SQLite. */
+  getOwnerRecord() {
     const rows = this.ctx.storage.sql
-      .exec("SELECT val FROM host_meta WHERE key = 'owner_hash' LIMIT 1")
+      .exec("SELECT key, val FROM host_meta WHERE key IN ('owner_hash_v2', 'owner_seen_ms')")
       .toArray();
-    return rows.length > 0 ? String(rows[0].val) : null;
+    let hash = null;
+    let seenMs = 0;
+    for (const row of rows) {
+      if (row.key === "owner_hash_v2") {
+        hash = String(row.val);
+      } else if (row.key === "owner_seen_ms") {
+        seenMs = Number(row.val) || 0;
+      }
+    }
+    return { hash, seenMs };
   }
 
-  /** Persiste el `owner_hash` en SQLite para blindar el ID contra secuestros futuros. */
-  setOwnerHash(hash) {
+  /** Persiste el `owner_hash_v2` y actualiza `owner_seen_ms` en SQLite. */
+  setOwnerRecord(hash, seenMs) {
     this.ctx.storage.sql.exec(
-      "INSERT OR REPLACE INTO host_meta (key, val) VALUES ('owner_hash', ?)",
+      "INSERT OR REPLACE INTO host_meta (key, val) VALUES ('owner_hash_v2', ?)",
       hash,
+    );
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO host_meta (key, val) VALUES ('owner_seen_ms', ?)",
+      String(seenMs),
     );
   }
 
@@ -129,11 +143,17 @@ export class HostRegistryDO extends DurableObject {
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
 
+    const now = Date.now();
     const rawToken = (request.headers.get("X-RandyDesk-Host-Token") || "").trim();
     const hasValidToken = HOST_TOKEN_RE.test(rawToken);
-    const ownerHash = this.getOwnerHash();
+    const activeHosts = this.ctx
+      .getWebSockets("host")
+      .filter((ws) => ws.readyState === WS_OPEN);
+    const { hash: ownerHash, seenMs } = this.getOwnerRecord();
+    const ownerStillProtected =
+      ownerHash !== null && (activeHosts.length > 0 || now - seenMs < OWNER_OFFLINE_GRACE_MS);
 
-    if (ownerHash !== null) {
+    if (ownerStillProtected) {
       if (!hasValidToken) {
         return new Response("Host ID ownership token required", { status: 403 });
       }
@@ -141,16 +161,12 @@ export class HostRegistryDO extends DurableObject {
       if (!constantTimeEqual(incomingHash, ownerHash)) {
         return new Response("Host ID ownership mismatch", { status: 403 });
       }
+      this.setOwnerRecord(ownerHash, now);
     } else if (hasValidToken) {
       const incomingHash = await sha256Hex(rawToken);
-      this.setOwnerHash(incomingHash);
-    } else {
-      const activeHosts = this.ctx
-        .getWebSockets("host")
-        .filter((ws) => ws.readyState === WS_OPEN);
-      if (activeHosts.length > 0) {
-        return new Response("Host ID already active", { status: 409 });
-      }
+      this.setOwnerRecord(incomingHash, now);
+    } else if (activeHosts.length > 0) {
+      return new Response("Host ID already active", { status: 409 });
     }
 
     for (const prev of this.ctx.getWebSockets("host")) {
@@ -194,6 +210,10 @@ export class HostRegistryDO extends DurableObject {
   }
 
   async webSocketClose(ws) {
+    const { hash } = this.getOwnerRecord();
+    if (hash !== null) {
+      this.setOwnerRecord(hash, Date.now());
+    }
     safeClose(ws, "host closed");
   }
 
