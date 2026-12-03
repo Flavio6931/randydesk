@@ -1215,7 +1215,7 @@ impl RandyDeskApp {
                     ui.add_sized(
                         [410.0, 30.0],
                         egui::TextEdit::singleline(&mut self.relay_url_input)
-                            .hint_text("wss://randydesk-relay.onrender.com"),
+                            .hint_text(DEFAULT_RELAY_URL),
                     );
                     if let Some(msg) = &self.relay_modal_msg {
                         ui.add_space(6.0);

@@ -314,11 +314,18 @@ pub fn save_service_config(cfg: &ServiceConfig) -> Result<()> {
     Ok(())
 }
 
-/// Carga la configuración del servicio desde `ProgramData`, con fallback a valores por defecto.
+/// Carga la configuración del servicio desde `ProgramData`, migrando URL legada de Render si aplica.
 pub fn load_service_config() -> ServiceConfig {
     let path = program_data_dir().join("service_config.json");
     if let Ok(raw) = fs::read_to_string(path) {
-        if let Ok(cfg) = serde_json::from_str::<ServiceConfig>(&raw) {
+        if let Ok(mut cfg) = serde_json::from_str::<ServiceConfig>(&raw) {
+            if let Some(url) = cfg.relay_url.as_deref() {
+                let migrated = randydesk_proto::migrate_legacy_relay_url(url);
+                if migrated != url {
+                    cfg.relay_url = Some(migrated);
+                    let _ = save_service_config(&cfg);
+                }
+            }
             return cfg;
         }
     }

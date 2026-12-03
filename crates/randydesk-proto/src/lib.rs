@@ -26,8 +26,11 @@ pub const DEFAULT_PORT: u16 = 21118;
 /// Puerto TCP/WebSocket por defecto para el servidor Relay.
 pub const DEFAULT_RELAY_PORT: u16 = 21119;
 
-/// Servidor Relay público gratuito por defecto del proyecto.
-pub const DEFAULT_RELAY_URL: &str = "wss://randydesk-relay.onrender.com";
+/// Servidor Relay público gratuito por defecto del proyecto (Cloudflare Workers Edge).
+pub const DEFAULT_RELAY_URL: &str = "wss://randydesk-relay.copiaste2024.workers.dev";
+
+/// URL legada del Relay anterior en Render, migrada automáticamente a `DEFAULT_RELAY_URL`.
+pub const LEGACY_RELAY_URL: &str = "wss://randydesk-relay.onrender.com";
 
 /// Versión actual del protocolo de comunicación.
 pub const PROTOCOL_VERSION: u16 = 5;
@@ -60,4 +63,36 @@ pub fn normalize_relay_ws_url(raw: &str) -> Option<String> {
         format!("wss://{trimmed}")
     };
     Some(converted)
+}
+
+/// Migra automáticamente la URL legada de Render (`LEGACY_RELAY_URL`) hacia `DEFAULT_RELAY_URL`.
+pub fn migrate_legacy_relay_url(raw: &str) -> String {
+    if normalize_relay_ws_url(raw)
+        .as_deref()
+        .is_some_and(|u| u.eq_ignore_ascii_case(LEGACY_RELAY_URL))
+    {
+        return DEFAULT_RELAY_URL.to_string();
+    }
+    raw.to_string()
+}
+
+#[cfg(test)]
+mod relay_url_tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_render_url_to_cloudflare_default() {
+        assert_eq!(
+            migrate_legacy_relay_url("wss://randydesk-relay.onrender.com/"),
+            DEFAULT_RELAY_URL
+        );
+        assert_eq!(
+            migrate_legacy_relay_url("https://randydesk-relay.onrender.com"),
+            DEFAULT_RELAY_URL
+        );
+        assert_eq!(
+            migrate_legacy_relay_url("wss://mi-relay-propio.example.com"),
+            "wss://mi-relay-propio.example.com"
+        );
+    }
 }

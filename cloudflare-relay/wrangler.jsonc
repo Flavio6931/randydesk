@@ -1,0 +1,33 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "randydesk-relay",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-03",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "HOST_DO",
+        "class_name": "HostRegistryDO"
+      },
+      {
+        "name": "BRIDGE_DO",
+        "class_name": "BridgeSessionDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["HostRegistryDO", "BridgeSessionDO"]
+    }
+  ]
+}

@@ -237,3 +237,15 @@
   - `Cargo.toml`: versión subida a `0.9.2`.
 - **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (**62/62** tests, incluido `on_demand_service_sddl_is_valid_and_least_privilege_for_interactive_user`) y `cargo build --workspace --release` exitosos.
 - **Próximos pasos:** Validar en vivo actualizando `RandyDesk.exe` a `v0.9.2` y pulsando `Actualizar` en la tarjeta *Servicio SYSTEM* para confirmar 0 procesos al cerrar.
+
+## 2026-12-03 — Migración de Relay a Cloudflare Workers Free (`v0.9.3`)
+- **Causa:** Render suspendió `randydesk-relay.onrender.com` (`HTTP 503`, `x-render-routing: suspend-by-user`) al agotarse el límite de **5 GB/mes** de ancho de banda del plan Hobby.
+- **Resumen técnico:**
+  - `cloudflare-relay/src/worker.js` y `cloudflare-relay/wrangler.jsonc`: implementado Relay zero-knowledge en Cloudflare Workers con 2 clases Durable Objects SQLite (`HostRegistryDO` por `host_id` y `BridgeSessionDO` por `session_id`) + WebSocket Hibernation API + Observability/Traces. Desplegado vía Cloudflare API en `wss://randydesk-relay.copiaste2024.workers.dev`.
+  - `crates/randydesk-proto/src/lib.rs`: `DEFAULT_RELAY_URL` actualizado a `wss://randydesk-relay.copiaste2024.workers.dev` + `LEGACY_RELAY_URL` y `migrate_legacy_relay_url()`.
+  - `crates/randydesk-client/src/config.rs`, `app.rs` y `crates/randydesk-host/src/win_service.rs`: migración transparente desde `wss://randydesk-relay.onrender.com` al nuevo Relay al cargar `settings.json` o `service_config.json`.
+  - `Cargo.toml`: versión subida a `0.9.3`.
+- **Verificación:**
+  - Prueba E2E en vivo contra `https://randydesk-relay.copiaste2024.workers.dev`: **10/10** checks pasando (`GET /`, `/api/status`, `/ws/host`, `PAIR`, `/ws/bridge`, `READY`, intercambio binario 32B bidireccional, propagación de cierre y `ERR:` cuando el host está offline).
+  - `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (**63/63** tests) y `cargo build --workspace --release` exitosos.
+- **Próximos pasos:** Abrir `RandyDesk.exe` (`v0.9.3`) y confirmar insignia verde `Relay E2E` conectada al borde de Cloudflare.

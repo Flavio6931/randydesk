@@ -3,8 +3,8 @@
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use randydesk_proto::{
-    format_host_id, normalize_relay_ws_url, parse_numeric_id, CodecKind, DEFAULT_PORT,
-    DEFAULT_RELAY_URL,
+    format_host_id, migrate_legacy_relay_url, normalize_relay_ws_url, parse_numeric_id, CodecKind,
+    DEFAULT_PORT, DEFAULT_RELAY_URL,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -165,14 +165,21 @@ pub fn load_settings() -> AppSettings {
         .and_then(|json| serde_json::from_str::<AppSettings>(&json).ok())
         .unwrap_or_default();
 
-    if !settings.relay_disabled && settings.relay_url.trim().is_empty() {
-        if let Ok(env_url) = std::env::var("RANDYDESK_RELAY_URL") {
-            if !env_url.trim().is_empty() {
-                settings.relay_url = env_url;
-                return settings;
-            }
+    if !settings.relay_disabled {
+        let migrated = migrate_legacy_relay_url(&settings.relay_url);
+        if migrated != settings.relay_url {
+            settings.relay_url = migrated;
+            let _ = save_settings(&settings);
         }
-        settings.relay_url = DEFAULT_RELAY_URL.to_string();
+        if settings.relay_url.trim().is_empty() {
+            if let Ok(env_url) = std::env::var("RANDYDESK_RELAY_URL") {
+                if !env_url.trim().is_empty() {
+                    settings.relay_url = env_url;
+                    return settings;
+                }
+            }
+            settings.relay_url = DEFAULT_RELAY_URL.to_string();
+        }
     }
     settings
 }
