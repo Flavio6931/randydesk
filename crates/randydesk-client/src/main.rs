@@ -96,6 +96,15 @@ fn main() -> Result<()> {
         );
     }
 
+    let retry_ms = if arg_value(&args, "--cleanup-file").is_some() {
+        2500
+    } else {
+        0
+    };
+    let Some(_single_instance) = tray::acquire_single_instance_or_restore(retry_ms) else {
+        return Ok(());
+    };
+
     let rt_handle = runtime.handle().clone();
 
     let options = eframe::NativeOptions {

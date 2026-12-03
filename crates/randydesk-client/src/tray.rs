@@ -8,8 +8,15 @@ use std::time::Duration;
 use tracing::warn;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE, WPARAM};
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
+use windows::core::w;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, TRUE,
+    WAIT_OBJECT_0, WPARAM,
+};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentProcessId, GetCurrentThreadId,
+    OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindow,
@@ -17,6 +24,119 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, ASFW_ANY, GW_OWNER,
     GWL_EXSTYLE, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
+
+const SINGLE_INSTANCE_MUTEX: windows::core::PCWSTR = w!("Local\\RandyDesk_SingleInstance_GUI_v1");
+const RESTORE_INSTANCE_EVENT: windows::core::PCWSTR = w!("Local\\RandyDesk_RestoreEvent_v1");
+
+/// Guardia RAII que garantiza una única instancia GUI de RandyDesk por sesión de usuario.
+pub struct SingleInstanceGuard {
+    mutex: HANDLE,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.mutex.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.mutex);
+            }
+        }
+    }
+}
+
+/// Adquiere el mutex de instancia única GUI; si ya existe una instancia abierta, la restaura y devuelve `None`.
+pub fn acquire_single_instance_or_restore(retry_ms: u64) -> Option<SingleInstanceGuard> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(retry_ms);
+    loop {
+        let Ok(handle) = (unsafe { CreateMutexW(None, false, SINGLE_INSTANCE_MUTEX) }) else {
+            return Some(SingleInstanceGuard {
+                mutex: HANDLE::default(),
+            });
+        };
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if !already_exists {
+            return Some(SingleInstanceGuard { mutex: handle });
+        }
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        signal_existing_instance_to_restore();
+        return None;
+    }
+}
+
+fn signal_existing_instance_to_restore() {
+    if let Ok(ev) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, RESTORE_INSTANCE_EVENT) } {
+        unsafe {
+            let _ = SetEvent(ev);
+            let _ = CloseHandle(ev);
+        }
+        return;
+    }
+    if let Some(hwnd) = find_other_randydesk_hwnd() {
+        unsafe {
+            force_foreground(hwnd);
+        }
+    }
+}
+
+/// Envía `WM_CLOSE` a cualquier otra ventana GUI de `RandyDesk v...` (usado antes de aplicar actualizaciones).
+pub fn close_other_gui_instances() {
+    let hwnds = find_all_other_randydesk_hwnds();
+    for hwnd in hwnds {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+struct ExternalHwndSearch {
+    own_pid: u32,
+    found: Vec<HWND>,
+}
+
+unsafe extern "system" fn enum_other_randydesk_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let search = &mut *(lparam.0 as *mut ExternalHwndSearch);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == search.own_pid || pid == 0 {
+        return TRUE;
+    }
+    let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+    if !owner.is_invalid() {
+        return TRUE;
+    }
+    let mut title_buf = [0u16; 128];
+    let len = GetWindowTextW(hwnd, &mut title_buf);
+    if len > 0 {
+        let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+        if title.starts_with("RandyDesk") {
+            search.found.push(hwnd);
+        }
+    }
+    TRUE
+}
+
+fn find_all_other_randydesk_hwnds() -> Vec<HWND> {
+    let mut search = ExternalHwndSearch {
+        own_pid: unsafe { GetCurrentProcessId() },
+        found: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_other_randydesk_proc),
+            LPARAM(&mut search as *mut ExternalHwndSearch as isize),
+        );
+    }
+    search.found
+}
+
+fn find_other_randydesk_hwnd() -> Option<HWND> {
+    find_all_other_randydesk_hwnds().into_iter().next()
+}
 
 /// Renderiza el logotipo vectorial `Portal R` a cualquier tamaño con supersampling 4x4.
 pub fn render_portal_r_rgba(size: u32) -> Vec<u8> {
@@ -191,8 +311,16 @@ impl TrayController {
         let worker = std::thread::spawn(move || {
             let tray_rx = TrayIconEvent::receiver();
             let menu_rx = MenuEvent::receiver();
+            let restore_ev =
+                unsafe { CreateEventW(None, false, false, RESTORE_INSTANCE_EVENT) }.ok();
 
             while !stop_clone.load(Ordering::Relaxed) {
+                if let Some(ev) = restore_ev {
+                    if unsafe { WaitForSingleObject(ev, 0) } == WAIT_OBJECT_0 {
+                        restore_window(&ctx, &restore_clone, &hidden_clone, &hwnd_clone);
+                    }
+                }
+
                 while let Ok(ev) = tray_rx.try_recv() {
                     let should_open = matches!(
                         ev,
@@ -219,6 +347,12 @@ impl TrayController {
                 }
 
                 std::thread::sleep(Duration::from_millis(60));
+            }
+
+            if let Some(ev) = restore_ev {
+                unsafe {
+                    let _ = CloseHandle(ev);
+                }
             }
         });
 

@@ -260,3 +260,13 @@
   - Prueba de seguridad en vivo contra Cloudflare Worker: **7/7** checks pasando (`405`, claim `101`, secuestro sin token `403`, secuestro con token falso `403`, dueño legítimo sigue online, puente desconocido `404`, reconexión con token válido `101`).
   - `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (**65/65** tests, incluidos tests de `AuthRateLimiter`, `MAX_CONCURRENT_SESSIONS` y `capturer_calls == 0` pre-auth) y `cargo build --workspace --release` exitosos.
 - **Próximos pasos:** Actualizar `RandyDesk.exe` a `v0.9.4` y opcionalmente aplicar puntos #1 (ECC `was_contributory()` + channel binding) y #4 (ACLs en `ProgramData` + SHA-256 en `updater.rs`).
+
+## 2026-12-03 — Instancia única y fallback automático de puerto UDP (`v0.9.5`)
+- **Causa:** Abrir `RandyDesk.exe` estando minimizado en la bandeja creaba instancias duplicadas que colisionaban en UDP `21118` (`Puerto 21118 ocupado`, `Detenido`).
+- **Resumen técnico:**
+  - `crates/randydesk-client/src/tray.rs` y `main.rs`: implementado guardia RAII `SingleInstanceGuard` con `CreateMutexW("Local\\RandyDesk_SingleInstance_GUI_v1")` y evento `CreateEventW("Local\\RandyDesk_RestoreEvent_v1")` escuchado por `TrayController`; al lanzar una segunda copia GUI, restaura la ventana existente al frente y cierra la duplicada (con ventana de reintento de 2.5 s tras `--apply-update`).
+  - `crates/randydesk-client/src/updater.rs`: envía `WM_CLOSE` a otras ventanas GUI de `RandyDesk` (`close_other_gui_instances`) antes de sustituir el binario.
+  - `crates/randydesk-host/src/service.rs`: añadido `bind_udp_with_fallback(port)` que ante `AddrInUse` abre automáticamente un puerto UDP libre (`0`) para no bloquear ID/Relay/P2P aunque otra app (ej. RustDesk) use `21118`.
+  - `Cargo.toml`: versión subida a `0.9.5`.
+- **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (**66/66** tests, incluido `bind_udp_with_fallback_picks_ephemeral_port_when_busy`) y `cargo build --workspace --release` exitosos.
+- **Próximos pasos:** Actualizar `RandyDesk.exe` a `v0.9.5` y validar que al abrirlo dos veces restaura la misma ventana sin duplicar iconos en la bandeja.

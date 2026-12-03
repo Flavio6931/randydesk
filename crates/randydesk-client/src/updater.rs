@@ -452,6 +452,10 @@ pub fn run_apply_update(target: &Path, wait_pid: u32, reinstall_service: bool) -
         }
     }
 
+    // Cierra también cualquier otra instancia GUI minimizada en la bandeja antes de reemplazar el binario.
+    crate::tray::close_other_gui_instances();
+    std::thread::sleep(Duration::from_millis(350));
+
     let new_exe = std::env::current_exe().context("no se pudo leer ruta del actualizador")?;
     let mut backup_path = PathBuf::from(target.as_os_str());
     let mut os = backup_path.into_os_string();

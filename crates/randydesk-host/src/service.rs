@@ -7,12 +7,14 @@ use crate::tls;
 use anyhow::{Context, Result};
 use quinn::Endpoint;
 use randydesk_proto::{discover_public_addr_sync, normalize_relay_ws_url, StreamSettings};
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
+use tracing::warn;
 
 /// Resumen vivo del estado del servidor host para mostrar en UI.
 #[derive(Debug, Clone)]
@@ -59,12 +61,10 @@ impl HostService {
         relay_url: Option<String>,
     ) -> Result<Self> {
         let identity = tls::load_or_create_server_identity()?;
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
         let normalized_relay = relay_url.and_then(|u| normalize_relay_ws_url(&u));
         // Entrar al reactor Tokio es obligatorio si se invoca desde el hilo de UI.
         let _guard = rt.enter();
-        let std_udp = UdpSocket::bind(bind_addr)
-            .with_context(|| format!("no se pudo abrir puerto UDP {port}"))?;
+        let std_udp = bind_udp_with_fallback(port)?;
         let actual_port = std_udp.local_addr()?.port();
         let punch_socket = std_udp.try_clone().ok().map(Arc::new);
         let public_endpoint = if normalized_relay.is_some() {
@@ -199,6 +199,23 @@ pub fn detect_tailscale_ip() -> Option<String> {
     }
 }
 
+/// Abre el socket UDP en `port`; si ya está ocupado por otra app (ej. RustDesk), elige un puerto libre del SO.
+fn bind_udp_with_fallback(port: u16) -> Result<UdpSocket> {
+    let primary = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    match UdpSocket::bind(primary) {
+        Ok(sock) => Ok(sock),
+        Err(err) if port != 0 && err.kind() == ErrorKind::AddrInUse => {
+            warn!(
+                "Puerto UDP {port} ocupado por otro proceso; usando un puerto UDP libre automáticamente"
+            );
+            let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+            UdpSocket::bind(fallback)
+                .with_context(|| format!("no se pudo abrir puerto UDP alternativo tras {port}"))
+        }
+        Err(err) => Err(err).with_context(|| format!("no se pudo abrir puerto UDP {port}")),
+    }
+}
+
 /// Comprueba si una IPv4 pertenece al rango CGNAT `100.64.0.0/10` usado por Tailscale.
 pub fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
@@ -246,5 +263,18 @@ mod tests {
 
         svc.stop();
         assert!(!svc.info().running);
+    }
+
+    #[test]
+    fn bind_udp_with_fallback_picks_ephemeral_port_when_busy() {
+        let blocker = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+            .expect("bind bloqueador");
+        let busy_port = blocker.local_addr().expect("local_addr").port();
+
+        let fallback = bind_udp_with_fallback(busy_port)
+            .expect("debe elegir otro puerto libre cuando el preferido está ocupado");
+        let fallback_port = fallback.local_addr().expect("fallback local_addr").port();
+        assert!(fallback_port > 0);
+        assert_ne!(fallback_port, busy_port);
     }
 }
