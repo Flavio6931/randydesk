@@ -280,3 +280,11 @@
   - `Cargo.toml`: versión subida a `0.9.6`.
 - **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (**67/67** tests) y `cargo build --workspace --release` exitosos.
 - **Próximos pasos:** Actualizar a `v0.9.6` y retomar roles/control de acceso en Cloudflare Relay cuando Flavio indique.
+
+## 2026-12-03 — Actualización obligatoria al iniciar y en vivo (`v0.9.7`)
+- **Resumen técnico:**
+  - `crates/randydesk-client/src/updater.rs`: añadido `fetch_latest_tag_via_redirect()` (`HEAD https://github.com/Flavio6931/randydesk/releases/latest` sin cuota de GitHub API ni uso de Cloudflare) con fallback a descarga directa si `api.github.com` limita por IP; añadidos `mandatory_release()`, `is_initial_check_pending()` y vigilante en segundo plano cada 45 s (`spawn_live_watcher`).
+  - `crates/randydesk-client/src/app.rs`: pantalla de verificación inicial (`render_checking_update_screen`) y pantalla bloqueante de actualización obligatoria (`render_mandatory_update_screen`) que detiene el host, cierra sesiones y bloquea el acceso al Lobby hasta pulsar **Actualizar ahora** (con reintento obligatorio si falla la descarga).
+  - `Cargo.toml`: versión subida a `0.9.7`.
+- **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (**68/68** tests, incluido `parses_release_tag_from_github_redirect_location`) y `cargo build --workspace --release` exitosos.
+- **Próximos pasos:** Distribuir/actualizar a `v0.9.7`; desde esta versión en adelante toda nueva Release obligará a actualizar antes de usar RandyDesk.

@@ -21,9 +21,14 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 pub const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/Flavio6931/randydesk/releases/latest";
+pub const GITHUB_LATEST_REDIRECT_URL: &str =
+    "https://github.com/Flavio6931/randydesk/releases/latest";
+const GITHUB_DOWNLOAD_BASE: &str =
+    "https://github.com/Flavio6931/randydesk/releases/download";
 pub const RELEASE_ASSET_NAME: &str = "RandyDesk.exe";
 pub const MIN_VALID_EXE_BYTES: u64 = 1_000_000;
 const TEMP_UPDATE_PREFIX: &str = "RandyDesk_update_";
+const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(45);
 
 /// Metadatos de una nueva versión disponible en GitHub Releases.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,25 +114,104 @@ pub fn is_safe_temp_cleanup_path(path: &Path) -> bool {
     p_canon == t_canon
 }
 
-/// Controlador asíncrono para consultar, descargar y aplicar actualizaciones desde GitHub.
+/// Extrae la etiqueta de versión desde la URL `Location` de GitHub (`.../releases/tag/v0.9.7`).
+pub fn parse_release_tag_from_location(location: &str) -> Option<String> {
+    let trimmed = location.trim().split(['?', '#']).next()?;
+    let (_, after) = trimmed.rsplit_once("/releases/tag/")?;
+    let tag = after.trim_matches('/');
+    if tag.is_empty() || parse_semver(tag).is_none() {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+/// Controlador asíncrono para consultar, exigir, descargar y aplicar actualizaciones desde GitHub.
 pub struct UpdaterHandle {
     state: Arc<Mutex<UpdateState>>,
+    mandatory_release: Arc<Mutex<Option<ReleaseInfo>>>,
+    initial_check_done: Arc<AtomicBool>,
     exit_requested: Arc<AtomicBool>,
     rt_handle: tokio::runtime::Handle,
     ctx: egui::Context,
 }
 
 impl UpdaterHandle {
-    /// Crea el controlador y lanza una consulta silenciosa inicial en segundo plano.
+    /// Crea el controlador, ejecuta una comprobación inmediata y vigila nuevas Releases cada 45 s.
     pub fn new(rt_handle: tokio::runtime::Handle, ctx: egui::Context) -> Self {
         let handle = Self {
             state: Arc::new(Mutex::new(UpdateState::Idle)),
+            mandatory_release: Arc::new(Mutex::new(None)),
+            initial_check_done: Arc::new(AtomicBool::new(false)),
             exit_requested: Arc::new(AtomicBool::new(false)),
             rt_handle,
             ctx,
         };
         handle.check_now(true);
+        handle.spawn_live_watcher();
         handle
+    }
+
+    fn spawn_live_watcher(&self) {
+        let state = Arc::clone(&self.state);
+        let mandatory = Arc::clone(&self.mandatory_release);
+        let initial_done = Arc::clone(&self.initial_check_done);
+        let ctx = self.ctx.clone();
+        self.rt_handle.spawn(async move {
+            let mut ticker = tokio::time::interval(BACKGROUND_CHECK_INTERVAL);
+            ticker.tick().await; // el arranque ya ejecutó check_now(true)
+            loop {
+                ticker.tick().await;
+                let already_mandatory = mandatory
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if already_mandatory {
+                    continue;
+                }
+                let busy = state
+                    .lock()
+                    .map(|g| {
+                        matches!(
+                            *g,
+                            UpdateState::Checking
+                                | UpdateState::Downloading { .. }
+                                | UpdateState::Applying { .. }
+                        )
+                    })
+                    .unwrap_or(false);
+                if busy {
+                    continue;
+                }
+                if let Ok(Some(info)) = fetch_latest_release().await {
+                    if let Ok(mut mg) = mandatory.lock() {
+                        *mg = Some(info.clone());
+                    }
+                    if let Ok(mut sg) = state.lock() {
+                        if !matches!(
+                            *sg,
+                            UpdateState::Downloading { .. } | UpdateState::Applying { .. }
+                        ) {
+                            *sg = UpdateState::Available(info);
+                        }
+                    }
+                    initial_done.store(true, Ordering::Release);
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    /// Devuelve `true` mientras la comprobación inicial al abrir la app aún no ha respondido.
+    pub fn is_initial_check_pending(&self) -> bool {
+        !self.initial_check_done.load(Ordering::Acquire)
+    }
+
+    /// Devuelve la Release obligatoria pendiente de instalar si se detectó una versión más nueva.
+    pub fn mandatory_release(&self) -> Option<ReleaseInfo> {
+        self.mandatory_release
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     /// Devuelve una copia instantánea del estado actual del actualizador.
@@ -160,10 +244,17 @@ impl UpdaterHandle {
         self.ctx.request_repaint();
 
         let state = Arc::clone(&self.state);
+        let mandatory = Arc::clone(&self.mandatory_release);
+        let initial_done = Arc::clone(&self.initial_check_done);
         let ctx = self.ctx.clone();
         self.rt_handle.spawn(async move {
             let next_state = match fetch_latest_release().await {
-                Ok(Some(info)) => UpdateState::Available(info),
+                Ok(Some(info)) => {
+                    if let Ok(mut mg) = mandatory.lock() {
+                        *mg = Some(info.clone());
+                    }
+                    UpdateState::Available(info)
+                }
                 Ok(None) => UpdateState::UpToDate,
                 Err(err) => {
                     warn!("No se pudo consultar actualizaciones: {err:#}");
@@ -177,6 +268,7 @@ impl UpdaterHandle {
             if let Ok(mut guard) = state.lock() {
                 *guard = next_state;
             }
+            initial_done.store(true, Ordering::Release);
             ctx.request_repaint();
         });
     }
@@ -221,14 +313,36 @@ impl UpdaterHandle {
     }
 }
 
-async fn fetch_latest_release() -> Result<Option<ReleaseInfo>> {
-    let client = build_http_client(Duration::from_secs(15))?;
+async fn fetch_latest_tag_via_redirect() -> Result<Option<String>> {
+    let client = reqwest::Client::builder()
+        .user_agent(format!("RandyDesk/{}", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("no se pudo inicializar cliente HTTP para redirección")?;
+
+    let resp = client
+        .head(GITHUB_LATEST_REDIRECT_URL)
+        .send()
+        .await
+        .context("sin conexión con GitHub Releases")?;
+
+    if let Some(loc) = resp.headers().get(reqwest::header::LOCATION) {
+        if let Ok(loc_str) = loc.to_str() {
+            return Ok(parse_release_tag_from_location(loc_str));
+        }
+    }
+    Ok(None)
+}
+
+async fn fetch_latest_release_via_api() -> Result<Option<ReleaseInfo>> {
+    let client = build_http_client(Duration::from_secs(10))?;
     let resp = client
         .get(GITHUB_LATEST_RELEASE_URL)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .context("sin conexión con GitHub Releases")?;
+        .context("sin conexión con GitHub API")?;
 
     if !resp.status().is_success() {
         return Err(anyhow!("GitHub respondió HTTP {}", resp.status().as_u16()));
@@ -260,6 +374,34 @@ async fn fetch_latest_release() -> Result<Option<ReleaseInfo>> {
         download_url: asset.browser_download_url,
         asset_size: asset.size,
     }))
+}
+
+async fn fetch_latest_release() -> Result<Option<ReleaseInfo>> {
+    // 1. Consulta ultraligera HEAD a /releases/latest (sin cuota de API de GitHub).
+    match fetch_latest_tag_via_redirect().await {
+        Ok(Some(tag)) => {
+            if !is_newer_version(env!("CARGO_PKG_VERSION"), &tag) {
+                return Ok(None);
+            }
+            if let Ok(Some(api_info)) = fetch_latest_release_via_api().await {
+                return Ok(Some(api_info));
+            }
+            let clean_ver = tag.trim().trim_start_matches(['v', 'V']).to_string();
+            return Ok(Some(ReleaseInfo {
+                version: clean_ver,
+                download_url: format!("{GITHUB_DOWNLOAD_BASE}/{tag}/{RELEASE_ASSET_NAME}"),
+                tag,
+                asset_size: 0,
+            }));
+        }
+        Ok(None) => {}
+        Err(head_err) => {
+            // Respaldo a API si el HEAD falló (ej. proxy corporativo).
+            return fetch_latest_release_via_api().await.map_err(|_| head_err);
+        }
+    }
+
+    fetch_latest_release_via_api().await
 }
 
 async fn download_and_spawn_updater(
@@ -563,5 +705,33 @@ mod tests {
 
         let wrong_dir = PathBuf::from(r"C:\Windows\System32\RandyDesk_update_0.5.4.exe");
         assert!(!is_safe_temp_cleanup_path(&wrong_dir));
+    }
+
+    #[test]
+    fn parses_release_tag_from_github_redirect_location() {
+        assert_eq!(
+            parse_release_tag_from_location(
+                "https://github.com/Flavio6931/randydesk/releases/tag/v0.9.7"
+            )
+            .as_deref(),
+            Some("v0.9.7")
+        );
+        assert_eq!(
+            parse_release_tag_from_location(
+                "https://github.com/Flavio6931/randydesk/releases/tag/v1.0.0?ref=1"
+            )
+            .as_deref(),
+            Some("v1.0.0")
+        );
+        assert_eq!(
+            parse_release_tag_from_location("https://github.com/Flavio6931/randydesk/releases"),
+            None
+        );
+        assert_eq!(
+            parse_release_tag_from_location(
+                "https://github.com/Flavio6931/randydesk/releases/tag/not-semver"
+            ),
+            None
+        );
     }
 }

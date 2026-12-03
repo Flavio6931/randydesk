@@ -16,7 +16,7 @@ use crate::theme::{
     BORDER_SUBTLE, STATUS_ORANGE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::tray::TrayController;
-use crate::updater::{UpdateState, UpdaterHandle};
+use crate::updater::{ReleaseInfo, UpdateState, UpdaterHandle};
 use crate::win_hook::{KeyboardHookGuard, KeyboardMode};
 use eframe::egui::{self, Color32, Rounding, Stroke, Vec2};
 use randydesk_proto::{normalize_relay_ws_url, CodecKind, DEFAULT_RELAY_URL};
@@ -509,6 +509,31 @@ impl eframe::App for RandyDeskApp {
             }
         }
 
+        // 1b. Bloqueo obligatorio de actualización (al abrir o apenas se publique nueva Release)
+        if let Some(info) = self.updater.mandatory_release() {
+            self.release_all_tabs_modifiers();
+            self.kb_hook.set_capture(false, None);
+            self.host_panel.stop_host();
+            if !self.tabs.is_empty() {
+                for mut tab in self.tabs.drain(..) {
+                    let _ = tab.close_and_save(ctx);
+                }
+                self.active_session_tab = None;
+            }
+            if !self.hidden_to_tray {
+                self.render_mandatory_update_screen(ctx, &info);
+            }
+            return;
+        }
+
+        if self.updater.is_initial_check_pending() {
+            if !self.hidden_to_tray {
+                self.render_checking_update_screen(ctx);
+            }
+            ctx.request_repaint_after(Duration::from_millis(120));
+            return;
+        }
+
         // 2. Presencia online y miniaturas cuando estamos en Lobby (o periodicamente)
         let addresses: Vec<String> = self.hosts.iter().map(|h| h.address.clone()).collect();
         self.presence.maybe_refresh(
@@ -642,6 +667,215 @@ impl Drop for RandyDeskApp {
 }
 
 impl RandyDeskApp {
+    fn render_checking_update_screen(&self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG_MAIN))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    let top_pad = ((ui.available_height() - 180.0) * 0.45).max(32.0);
+                    ui.add_space(top_pad);
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(14.0))
+                        .inner_margin(egui::Margin::symmetric(32.0, 26.0))
+                        .show(ui, |ui| {
+                            ui.set_max_width(400.0);
+                            ui.vertical_centered(|ui| {
+                                ui.add(egui::Spinner::new().size(28.0).color(ACCENT_BLUE));
+                                ui.add_space(12.0);
+                                ui.label(
+                                    egui::RichText::new("Verificando versión de RandyDesk...")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Versión instalada: v{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                });
+            });
+    }
+
+    fn render_mandatory_update_screen(&mut self, ctx: &egui::Context, info: &ReleaseInfo) {
+        let mut exit_now = false;
+        let state = self.updater.state();
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG_MAIN))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    let top_pad = ((ui.available_height() - 290.0) * 0.42).max(28.0);
+                    ui.add_space(top_pad);
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, ACCENT_BLUE))
+                        .rounding(Rounding::same(14.0))
+                        .inner_margin(egui::Margin::symmetric(34.0, 28.0))
+                        .show(ui, |ui| {
+                            ui.set_max_width(460.0);
+                            ui.vertical_centered(|ui| {
+                                egui::Frame::none()
+                                    .fill(BG_SURFACE_ELEVATED)
+                                    .stroke(Stroke::new(1.0_f32, ACCENT_BLUE))
+                                    .rounding(Rounding::same(99.0))
+                                    .inner_margin(egui::Margin::symmetric(12.0, 4.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new("ACTUALIZACIÓN OBLIGATORIA")
+                                                .size(10.5)
+                                                .strong()
+                                                .color(ACCENT_BLUE),
+                                        );
+                                    });
+
+                                ui.add_space(14.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "RandyDesk v{} está disponible",
+                                        info.version
+                                    ))
+                                    .size(21.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                                );
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Tu versión actual (v{}) está desactualizada. Debes actualizar antes de continuar usando RandyDesk.",
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .size(13.0)
+                                    .color(TEXT_SECONDARY),
+                                );
+                                ui.add_space(20.0);
+
+                                match &state {
+                                    UpdateState::Downloading { percent, .. } => {
+                                        let frac = (*percent as f32 / 100.0).clamp(0.0, 1.0);
+                                        ui.add(
+                                            egui::ProgressBar::new(frac)
+                                                .desired_width(360.0)
+                                                .desired_height(10.0)
+                                                .fill(ACCENT_BLUE),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Descargando v{}... {}%",
+                                                info.version, percent
+                                            ))
+                                            .size(12.5)
+                                            .color(TEXT_SECONDARY),
+                                        );
+                                    }
+                                    UpdateState::Applying { .. } => {
+                                        ui.add(egui::Spinner::new().size(22.0).color(ACCENT_TEAL));
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Instalando actualización y reiniciando RandyDesk...",
+                                            )
+                                            .size(12.5)
+                                            .strong()
+                                            .color(ACCENT_TEAL),
+                                        );
+                                    }
+                                    UpdateState::Error(err) => {
+                                        ui.label(
+                                            egui::RichText::new(format!("Error al actualizar: {err}"))
+                                                .size(12.0)
+                                                .color(STATUS_ORANGE),
+                                        );
+                                        ui.add_space(12.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(format!(
+                                                        "Reintentar actualización a v{}",
+                                                        info.version
+                                                    ))
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                                )
+                                                .fill(ACCENT_BLUE)
+                                                .rounding(Rounding::same(8.0))
+                                                .min_size(Vec2::new(260.0, 38.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.updater.download_and_apply(
+                                                info.clone(),
+                                                self.host_panel.is_service_installed(),
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(format!(
+                                                        "Actualizar ahora a v{}",
+                                                        info.version
+                                                    ))
+                                                    .size(14.0)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                                )
+                                                .fill(ACCENT_BLUE)
+                                                .rounding(Rounding::same(8.0))
+                                                .min_size(Vec2::new(260.0, 40.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.updater.download_and_apply(
+                                                info.clone(),
+                                                self.host_panel.is_service_installed(),
+                                            );
+                                        }
+                                    }
+                                }
+
+                                ui.add_space(14.0);
+                                if !matches!(
+                                    state,
+                                    UpdateState::Downloading { .. } | UpdateState::Applying { .. }
+                                ) && ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Salir")
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        )
+                                        .fill(BG_SURFACE_ELEVATED)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .rounding(Rounding::same(6.0))
+                                        .min_size(Vec2::new(96.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    exit_now = true;
+                                }
+                            });
+                        });
+                });
+            });
+
+        if exit_now {
+            self.host_panel.shutdown_on_exit();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn render_lobby(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("este_equipo_panel")
             .resizable(false)
