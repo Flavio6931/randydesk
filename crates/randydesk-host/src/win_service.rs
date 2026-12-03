@@ -451,9 +451,14 @@ pub fn install_service_now(host_id: Option<&str>, source_dir: Option<&Path>) -> 
     let pd = program_data_dir();
     fs::create_dir_all(&pd).with_context(|| format!("no se pudo crear {}", pd.display()))?;
 
-    // Migra ID numérico y certificados TLS del usuario si aún no existen en ProgramData
+    // Migra ID numérico, token de propiedad del Relay y certificados TLS del usuario si aún no existen en ProgramData
     if let Some(src) = source_dir {
-        for fname in ["host_id.txt", "host_cert.der", "host_key.der"] {
+        for fname in [
+            "host_id.txt",
+            "host_claim_token.txt",
+            "host_cert.der",
+            "host_key.der",
+        ] {
             let dst_file = pd.join(fname);
             let src_file = src.join(fname);
             if !dst_file.exists() && src_file.exists() {

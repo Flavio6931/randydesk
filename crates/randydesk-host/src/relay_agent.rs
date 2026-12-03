@@ -2,7 +2,10 @@
 
 use crate::clipboard;
 use crate::input;
-use crate::session::{spawn_capture_worker, HostServerConfig, LatestFrameSlot};
+use crate::session::{
+    global_auth_limiter, initial_monitor_dimensions, spawn_capture_worker, ActiveClientGuard,
+    HostServerConfig, LatestFrameSlot, MAX_CONCURRENT_SESSIONS,
+};
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use randydesk_proto::{
@@ -10,13 +13,39 @@ use randydesk_proto::{
     E2eKeypair, HostMsg, MIN_PROTOCOL_VERSION, P2P_PUNCH_MAGIC, PROTOCOL_VERSION,
 };
 use std::fs;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 use url::Url;
+
+const HOST_CLAIM_TOKEN_HEADER: &str = "X-RandyDesk-Host-Token";
+
+/// Carga o genera un token secreto persistente de 256 bits (64 hex) para demostrar propiedad del `host_id` en el Relay.
+pub fn load_or_create_host_claim_token() -> String {
+    let dir = crate::win_service::shared_host_data_dir();
+    let path = dir.join("host_claim_token.txt");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+    let bytes = generate_nonce();
+    let mut token = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut token, "{b:02x}");
+    }
+    if fs::create_dir_all(&dir).is_ok() {
+        let _ = fs::write(&path, &token);
+    }
+    token
+}
 
 /// Carga o genera un ID numérico persistente de 9 dígitos para este equipo (`ProgramData` si hay servicio, o `%APPDATA%`).
 pub fn load_or_create_host_id() -> String {
@@ -43,6 +72,7 @@ pub async fn run_relay_loop(
     stop_flag: Arc<AtomicBool>,
 ) {
     let base = relay_url.trim_end_matches('/').to_string();
+    let claim_token = load_or_create_host_claim_token();
     while !stop_flag.load(Ordering::Relaxed) {
         let ws_endpoint = format!("{base}/ws/host/{host_id}");
         if let Err(err) = Url::parse(&ws_endpoint) {
@@ -51,7 +81,19 @@ pub async fn run_relay_loop(
             break;
         }
 
-        match tokio_tungstenite::connect_async_with_config(&ws_endpoint, None, true).await {
+        let mut ws_req = match ws_endpoint.clone().into_client_request() {
+            Ok(r) => r,
+            Err(err) => {
+                warn!("No se pudo construir solicitud WebSocket ({ws_endpoint}): {err}");
+                relay_connected.store(false, Ordering::Relaxed);
+                break;
+            }
+        };
+        if let Ok(val) = HeaderValue::from_str(&claim_token) {
+            ws_req.headers_mut().insert(HOST_CLAIM_TOKEN_HEADER, val);
+        }
+
+        match tokio_tungstenite::connect_async_with_config(ws_req, None, true).await {
             Ok((mut ws, _)) => {
                 relay_connected.store(true, Ordering::Relaxed);
                 info!("Host registrado en Relay {base} con ID {host_id}");
@@ -113,23 +155,6 @@ pub async fn run_relay_loop(
     relay_connected.store(false, Ordering::Relaxed);
 }
 
-struct ActiveRelayGuard {
-    counter: Arc<AtomicUsize>,
-}
-
-impl ActiveRelayGuard {
-    fn new(counter: Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self { counter }
-    }
-}
-
-impl Drop for ActiveRelayGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 enum OutboundItem {
     Host(HostMsg),
     Pong(Vec<u8>),
@@ -137,7 +162,6 @@ enum OutboundItem {
 }
 
 async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) -> Result<()> {
-    let _active_guard = ActiveRelayGuard::new(Arc::clone(&cfg.active_clients));
     let (mut ws, _) = tokio_tungstenite::connect_async_with_config(&bridge_url, None, true)
         .await
         .with_context(|| format!("error abriendo puente Relay {bridge_url}"))?;
@@ -148,7 +172,26 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
     let peer_pub = read_binary_32(&mut ws).await?;
     let mut cipher = E2eCipher::from_handshake(secret, peer_pub, false);
 
-    // 2. Hello cifrado
+    // 2. Cupo atómico de sesiones simultáneas (QUIC + Relay)
+    let Some(_active_guard) =
+        ActiveClientGuard::try_acquire(Arc::clone(&cfg.active_clients), MAX_CONCURRENT_SESSIONS)
+    else {
+        let _ = send_e2e(
+            &mut ws,
+            &mut cipher,
+            &HostMsg::AuthResult {
+                ok: false,
+                reason: Some(format!(
+                    "Límite de {MAX_CONCURRENT_SESSIONS} sesiones simultáneas alcanzado"
+                )),
+            },
+        )
+        .await;
+        let _ = ws.close(None).await;
+        return Err(anyhow!("límite de sesiones simultáneas alcanzado (Relay)"));
+    };
+
+    // 3. Hello cifrado
     let client_version = match recv_e2e(&mut ws, &mut cipher).await? {
         ClientMsg::Hello { version }
             if (MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) =>
@@ -171,9 +214,28 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
         other => return Err(anyhow!("se esperaba Hello, llegó {other:?}")),
     };
 
-    // 3. Capturador y autenticación (acceso directo si password está vacío)
-    let capturer = (cfg.capturer_factory)(cfg.default_monitor)?;
-    let monitor = capturer.dimensions();
+    // 4. Rate-limit anti-fuerza bruta ANTES de abrir DXGI
+    let peer_key = "relay:bridge";
+    if !cfg.password.is_empty() {
+        if let Some(wait_secs) = global_auth_limiter().check_locked(peer_key) {
+            let _ = send_e2e(
+                &mut ws,
+                &mut cipher,
+                &HostMsg::AuthResult {
+                    ok: false,
+                    reason: Some(format!(
+                        "Demasiados intentos fallidos. Espera {wait_secs}s e inténtalo de nuevo."
+                    )),
+                },
+            )
+            .await;
+            let _ = ws.close(None).await;
+            return Err(anyhow!("autenticación Relay bloqueada ({wait_secs}s)"));
+        }
+    }
+
+    // 5. Autenticación previa a DXGI (acceso directo si password está vacío)
+    let (init_w, init_h) = initial_monitor_dimensions(cfg.default_monitor);
     let nonce = generate_nonce();
     send_e2e(
         &mut ws,
@@ -182,8 +244,8 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
             version: PROTOCOL_VERSION,
             nonce,
             host_name: cfg.host_name.clone(),
-            width: monitor.width,
-            height: monitor.height,
+            width: init_w,
+            height: init_h,
         },
     )
     .await?;
@@ -192,21 +254,35 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
         ClientMsg::AuthResponse { proof } => {
             let auth_ok = cfg.password.is_empty() || verify_proof(&nonce, &cfg.password, &proof);
             if !auth_ok {
+                let locked_secs = global_auth_limiter().record_failure(peer_key);
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let reason = match locked_secs {
+                    Some(secs) => format!(
+                        "Contraseña incorrecta. Demasiados intentos; espera {secs}s."
+                    ),
+                    None => "Contraseña o PIN incorrecto".to_string(),
+                };
                 let _ = send_e2e(
                     &mut ws,
                     &mut cipher,
                     &HostMsg::AuthResult {
                         ok: false,
-                        reason: Some("Contraseña o PIN incorrecto".to_string()),
+                        reason: Some(reason),
                     },
                 )
                 .await;
                 let _ = ws.close(None).await;
                 return Err(anyhow!("autenticación Relay rechazada"));
             }
+            if !cfg.password.is_empty() {
+                global_auth_limiter().record_success(peer_key);
+            }
         }
         other => return Err(anyhow!("se esperaba AuthResponse, llegó {other:?}")),
     }
+
+    let capturer = (cfg.capturer_factory)(cfg.default_monitor)?;
+    let monitor = capturer.dimensions();
 
     send_e2e(
         &mut ws,

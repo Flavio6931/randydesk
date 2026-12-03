@@ -108,6 +108,8 @@ async fn quic_loopback_rejects_bad_password_and_streams_frame_on_valid_auth() ->
     )?;
     let server_addr = server_ep.local_addr()?;
 
+    let capturer_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&capturer_calls);
     let cfg = HostServerConfig {
         password: "secreto-test".to_string(),
         host_name: "PC-PRUEBA".to_string(),
@@ -117,7 +119,10 @@ async fn quic_loopback_rejects_bad_password_and_streams_frame_on_valid_auth() ->
             target_fps: 30,
         },
         default_monitor: 0,
-        capturer_factory: Arc::new(|_| Ok(Box::new(MockCapturer { emitted: false }))),
+        capturer_factory: Arc::new(move |_| {
+            calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(MockCapturer { emitted: false }))
+        }),
         active_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         direct_endpoints: Vec::new(),
         punch_socket: None,
@@ -146,6 +151,11 @@ async fn quic_loopback_rejects_bad_password_and_streams_frame_on_valid_auth() ->
         write_msg(&mut tx, &ClientMsg::AuthResponse { proof: wrong_proof }).await?;
         let res: HostMsg = read_msg(&mut rx).await?;
         assert!(matches!(res, HostMsg::AuthResult { ok: false, .. }));
+        assert_eq!(
+            capturer_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no debe crear capturador DXGI antes de autenticar"
+        );
     }
 
     // 2. Intento con contraseña válida debe autenticar, responder Ping->Pong y entregar VideoFrame
@@ -169,7 +179,7 @@ async fn quic_loopback_rejects_bad_password_and_streams_frame_on_valid_auth() ->
                 ..
             } => {
                 assert_eq!(host_name, "PC-PRUEBA");
-                assert_eq!((width, height), (128, 128));
+                assert!(width > 0 && height > 0);
                 nonce
             }
             other => panic!("se esperaba AuthChallenge, llegó {other:?}"),
@@ -178,6 +188,7 @@ async fn quic_loopback_rejects_bad_password_and_streams_frame_on_valid_auth() ->
         write_msg(&mut tx, &ClientMsg::AuthResponse { proof: valid_proof }).await?;
         let res: HostMsg = read_msg(&mut rx).await?;
         assert!(matches!(res, HostMsg::AuthResult { ok: true, .. }));
+        assert_eq!(capturer_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Ping -> Pong (ignorando mensajes auxiliares como MonitorList/CursorShape)
         write_msg(&mut tx, &ClientMsg::Ping(12345)).await?;

@@ -249,3 +249,14 @@
   - Prueba E2E en vivo contra `https://randydesk-relay.copiaste2024.workers.dev`: **10/10** checks pasando (`GET /`, `/api/status`, `/ws/host`, `PAIR`, `/ws/bridge`, `READY`, intercambio binario 32B bidireccional, propagación de cierre y `ERR:` cuando el host está offline).
   - `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (**63/63** tests) y `cargo build --workspace --release` exitosos.
 - **Próximos pasos:** Abrir `RandyDesk.exe` (`v0.9.3`) y confirmar insignia verde `Relay E2E` conectada al borde de Cloudflare.
+
+## 2026-12-03 — Hardening de Seguridad #2 y #3 (`v0.9.4`)
+- **Resumen técnico:**
+  - `cloudflare-relay/src/worker.js`: añadida propiedad criptográfica TOFU en SQLite (`HostRegistryDO`: `X-RandyDesk-Host-Token` -> `SHA-256` en `host_meta`, comparación en tiempo constante, rechaza secuestros con `403 Forbidden`), bloqueo de 3er oyente en `BridgeSessionDO` (`409`/`404`), `MAX_STATUS_IDS = 24`, bloqueo de métodos distintos a `GET`/`HEAD` (`405`) y rate-limit por IP en `/api/status`, `/ws/client/` y `/ws/host/` (`429`). Desplegado en `randydesk-relay.copiaste2024.workers.dev`.
+  - `crates/randydesk-host/src/relay_agent.rs` y `win_service.rs`: generación persistente de token secreto 256-bit `host_claim_token.txt` (migrado también en `install_service_now`) enviado en `X-RandyDesk-Host-Token`.
+  - `crates/randydesk-host/src/session.rs` y `relay_agent.rs`: `AuthRateLimiter` anti-fuerza bruta (5 fallos/60 s -> backoff exponencial `30s..300s` + retardo `400 ms`), tope atómico `MAX_CONCURRENT_SESSIONS = 4` compartido QUIC+Relay (`ActiveClientGuard::try_acquire`), y autenticación estricta antes de instanciar el capturador DXGI (anti-DoS).
+  - `Cargo.toml`: versión subida a `0.9.4`.
+- **Verificación:**
+  - Prueba de seguridad en vivo contra Cloudflare Worker: **7/7** checks pasando (`405`, claim `101`, secuestro sin token `403`, secuestro con token falso `403`, dueño legítimo sigue online, puente desconocido `404`, reconexión con token válido `101`).
+  - `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (**65/65** tests, incluidos tests de `AuthRateLimiter`, `MAX_CONCURRENT_SESSIONS` y `capturer_calls == 0` pre-auth) y `cargo build --workspace --release` exitosos.
+- **Próximos pasos:** Actualizar `RandyDesk.exe` a `v0.9.4` y opcionalmente aplicar puntos #1 (ECC `was_contributory()` + channel binding) y #4 (ACLs en `ProgramData` + SHA-256 en `updater.rs`).

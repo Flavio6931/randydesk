@@ -13,10 +13,121 @@ use randydesk_proto::{
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
+
+/// Máximo de sesiones remotas simultáneas permitidas por equipo anfitrión (QUIC + Relay).
+pub const MAX_CONCURRENT_SESSIONS: usize = 4;
+
+const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_MAX_FAILS_BEFORE_LOCK: u32 = 5;
+const AUTH_BASE_LOCKOUT_SECS: u64 = 30;
+const AUTH_MAX_LOCKOUT_SECS: u64 = 300;
+const AUTH_FAIL_DELAY: Duration = Duration::from_millis(400);
+
+#[derive(Debug, Clone)]
+struct AuthFailureRecord {
+    fails: u32,
+    window_start: Instant,
+    locked_until: Option<Instant>,
+    lockout_level: u32,
+}
+
+/// Limitador en memoria anti-fuerza bruta con ventana de 60 s y backoff exponencial (`30s..300s`).
+#[derive(Default)]
+pub struct AuthRateLimiter {
+    entries: Mutex<HashMap<String, AuthFailureRecord>>,
+}
+
+impl AuthRateLimiter {
+    /// Crea un limitador aislado (útil para pruebas determinísticas).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Devuelve los segundos restantes de bloqueo si `key` está temporalmente bloqueado.
+    pub fn check_locked(&self, key: &str) -> Option<u64> {
+        self.check_locked_at(key, Instant::now())
+    }
+
+    pub(crate) fn check_locked_at(&self, key: &str, now: Instant) -> Option<u64> {
+        let Ok(guard) = self.entries.lock() else {
+            return None;
+        };
+        let rec = guard.get(key)?;
+        let until = rec.locked_until?;
+        if until > now {
+            Some(until.duration_since(now).as_secs().max(1))
+        } else {
+            None
+        }
+    }
+
+    /// Registra un fallo de autenticación; devuelve los segundos de bloqueo si superó el umbral.
+    pub fn record_failure(&self, key: &str) -> Option<u64> {
+        self.record_failure_at(key, Instant::now())
+    }
+
+    pub(crate) fn record_failure_at(&self, key: &str, now: Instant) -> Option<u64> {
+        let Ok(mut guard) = self.entries.lock() else {
+            return None;
+        };
+        if guard.len() > 256 {
+            guard.retain(|_, v| {
+                v.locked_until.is_some_and(|u| u > now)
+                    || now.duration_since(v.window_start) <= AUTH_FAIL_WINDOW
+            });
+        }
+        let rec = guard
+            .entry(key.to_string())
+            .or_insert_with(|| AuthFailureRecord {
+                fails: 0,
+                window_start: now,
+                locked_until: None,
+                lockout_level: 0,
+            });
+        if now.duration_since(rec.window_start) > AUTH_FAIL_WINDOW {
+            rec.fails = 0;
+            rec.window_start = now;
+        }
+        rec.fails = rec.fails.saturating_add(1);
+        if rec.fails >= AUTH_MAX_FAILS_BEFORE_LOCK {
+            let mult = 1u64.checked_shl(rec.lockout_level.min(4)).unwrap_or(16);
+            let secs = (AUTH_BASE_LOCKOUT_SECS.saturating_mul(mult)).min(AUTH_MAX_LOCKOUT_SECS);
+            rec.locked_until = Some(now + Duration::from_secs(secs));
+            rec.lockout_level = rec.lockout_level.saturating_add(1);
+            rec.fails = 0;
+            rec.window_start = now;
+            return Some(secs);
+        }
+        None
+    }
+
+    /// Reinicia el contador de fallos tras una autenticación válida.
+    pub fn record_success(&self, key: &str) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.remove(key);
+        }
+    }
+}
+
+/// Instancia global compartida del limitador anti-fuerza bruta entre QUIC y Relay.
+pub(crate) fn global_auth_limiter() -> &'static AuthRateLimiter {
+    static LIMITER: OnceLock<AuthRateLimiter> = OnceLock::new();
+    LIMITER.get_or_init(AuthRateLimiter::new)
+}
+
+/// Consulta dimensiones iniciales del monitor objetivo sin asignar handles DXGI.
+pub(crate) fn initial_monitor_dimensions(default_monitor: usize) -> (u32, u32) {
+    let monitors = crate::capture::list_monitors();
+    monitors
+        .get(default_monitor)
+        .or_else(|| monitors.first())
+        .map(|m| (m.width.max(1), m.height.max(1)))
+        .unwrap_or((1920, 1080))
+}
 
 /// Slot de último cuadro sin cola FIFO para evitar lag acumulado y preservar keyframes pendientes.
 pub(crate) struct LatestFrameSlot {
@@ -164,21 +275,35 @@ pub struct HostServerConfig {
     pub punch_socket: Option<Arc<std::net::UdpSocket>>,
 }
 
-/// Guardia RAII para llevar el conteo exacto de sesiones activas en curso.
-struct ActiveClientGuard {
+/// Guardia RAII para llevar el conteo exacto y acotado de sesiones activas en curso.
+pub(crate) struct ActiveClientGuard {
     counter: Arc<AtomicUsize>,
 }
 
 impl ActiveClientGuard {
-    fn new(counter: Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self { counter }
+    /// Reserva atómicamente un cupo de sesión si `counter < max_sessions`.
+    pub(crate) fn try_acquire(counter: Arc<AtomicUsize>, max_sessions: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= max_sessions {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self { counter }),
+                Err(actual) => current = actual,
+            }
+        }
     }
 }
 
 impl Drop for ActiveClientGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Relaxed);
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -190,7 +315,6 @@ pub async fn accept_loop(endpoint: Endpoint, cfg: HostServerConfig) {
             match incoming.await {
                 Ok(conn) => {
                     let remote = conn.remote_address();
-                    let _client_guard = ActiveClientGuard::new(Arc::clone(&cfg_clone.active_clients));
                     info!("Nueva conexión entrante desde {remote}");
                     if let Err(err) = handle_connection(conn, cfg_clone).await {
                         warn!("Sesión con {remote} finalizada con error: {err:#}");
@@ -204,12 +328,31 @@ pub async fn accept_loop(endpoint: Endpoint, cfg: HostServerConfig) {
     }
 }
 
-/// Atiende una conexión QUIC completa: handshake de autenticación + control y video en paralelo.
+/// Atiende una conexión QUIC completa: control de cupo/rate-limit, autenticación previa a DXGI y streaming.
 pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Result<()> {
+    let peer_key = format!("quic:{}", conn.remote_address().ip());
     let (mut ctrl_send, mut ctrl_recv) = conn
         .accept_bi()
         .await
         .context("cliente cerró antes de abrir stream de control")?;
+
+    let Some(_client_guard) =
+        ActiveClientGuard::try_acquire(Arc::clone(&cfg.active_clients), MAX_CONCURRENT_SESSIONS)
+    else {
+        let _ = write_msg(
+            &mut ctrl_send,
+            &HostMsg::AuthResult {
+                ok: false,
+                reason: Some(format!(
+                    "Límite de {MAX_CONCURRENT_SESSIONS} sesiones simultáneas alcanzado"
+                )),
+            },
+        )
+        .await;
+        let _ = ctrl_send.finish();
+        let _ = tokio::time::timeout(Duration::from_millis(200), conn.closed()).await;
+        return Err(anyhow!("límite de sesiones simultáneas alcanzado"));
+    };
 
     // 1. Saludo inicial del cliente
     let client_version = match read_msg::<_, ClientMsg>(&mut ctrl_recv).await? {
@@ -236,9 +379,27 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         }
     };
 
-    // 2. Inicializar capturador para conocer dimensiones del monitor
-    let capturer = (cfg.capturer_factory)(cfg.default_monitor)?;
-    let monitor = capturer.dimensions();
+    // 2. Verificar bloqueo anti-fuerza bruta ANTES de emitir reto o abrir capturador DXGI
+    if !cfg.password.is_empty() {
+        if let Some(wait_secs) = global_auth_limiter().check_locked(&peer_key) {
+            let _ = write_msg(
+                &mut ctrl_send,
+                &HostMsg::AuthResult {
+                    ok: false,
+                    reason: Some(format!(
+                        "Demasiados intentos fallidos. Espera {wait_secs}s e inténtalo de nuevo."
+                    )),
+                },
+            )
+            .await;
+            let _ = ctrl_send.finish();
+            let _ = tokio::time::timeout(Duration::from_millis(200), conn.closed()).await;
+            return Err(anyhow!("autenticación bloqueada por rate-limit ({wait_secs}s)"));
+        }
+    }
+
+    // 3. Emitir reto criptográfico usando geometría ligera (sin asignar DXGI aún)
+    let (init_w, init_h) = initial_monitor_dimensions(cfg.default_monitor);
     let nonce = generate_nonce();
 
     write_msg(
@@ -247,28 +408,39 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
             version: PROTOCOL_VERSION,
             nonce,
             host_name: cfg.host_name.clone(),
-            width: monitor.width,
-            height: monitor.height,
+            width: init_w,
+            height: init_h,
         },
     )
     .await?;
 
-    // 3. Verificar respuesta criptográfica
+    // 4. Verificar respuesta criptográfica ANTES de instanciar el capturador DXGI
     match read_msg::<_, ClientMsg>(&mut ctrl_recv).await? {
         ClientMsg::AuthResponse { proof } => {
             let auth_ok = cfg.password.is_empty() || verify_proof(&nonce, &cfg.password, &proof);
             if !auth_ok {
+                let locked_secs = global_auth_limiter().record_failure(&peer_key);
+                tokio::time::sleep(AUTH_FAIL_DELAY).await;
+                let reason = match locked_secs {
+                    Some(secs) => format!(
+                        "Contraseña incorrecta. Demasiados intentos; espera {secs}s."
+                    ),
+                    None => "Contraseña o PIN incorrecto".to_string(),
+                };
                 write_msg(
                     &mut ctrl_send,
                     &HostMsg::AuthResult {
                         ok: false,
-                        reason: Some("Contraseña o PIN incorrecto".to_string()),
+                        reason: Some(reason),
                     },
                 )
                 .await?;
                 let _ = ctrl_send.finish();
                 let _ = tokio::time::timeout(Duration::from_millis(200), conn.closed()).await;
                 return Err(anyhow!("autenticación rechazada (contraseña incorrecta)"));
+            }
+            if !cfg.password.is_empty() {
+                global_auth_limiter().record_success(&peer_key);
             }
         }
         other => {
@@ -277,6 +449,9 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
             ));
         }
     }
+
+    let capturer = (cfg.capturer_factory)(cfg.default_monitor)?;
+    let monitor = capturer.dimensions();
 
     write_msg(
         &mut ctrl_send,
@@ -723,5 +898,58 @@ mod tests {
         slot.close();
         assert!(!slot.push(make_frame(5, false, &[(0, 0, 1)])));
         assert!(slot.recv().await.is_none());
+    }
+
+    #[test]
+    fn auth_rate_limiter_locks_after_five_failures_with_backoff_and_resets_on_success() {
+        let limiter = AuthRateLimiter::new();
+        let t0 = Instant::now();
+
+        for i in 0..4 {
+            assert!(
+                limiter.record_failure_at("peer-1", t0 + Duration::from_secs(i)).is_none(),
+                "no debe bloquear antes del 5to fallo"
+            );
+            assert!(limiter.check_locked_at("peer-1", t0 + Duration::from_secs(i)).is_none());
+        }
+
+        // 5to fallo dispara bloqueo inicial de 30 s
+        assert_eq!(limiter.record_failure_at("peer-1", t0 + Duration::from_secs(5)), Some(30));
+        assert!(limiter.check_locked_at("peer-1", t0 + Duration::from_secs(10)).is_some());
+        assert!(limiter.check_locked_at("peer-1", t0 + Duration::from_secs(40)).is_none());
+
+        // Otra ronda de 5 fallos sube a 60 s (backoff exponencial)
+        let t1 = t0 + Duration::from_secs(45);
+        for _ in 0..4 {
+            assert!(limiter.record_failure_at("peer-1", t1).is_none());
+        }
+        assert_eq!(limiter.record_failure_at("peer-1", t1), Some(60));
+
+        // Autenticación exitosa limpia el registro
+        limiter.record_success("peer-1");
+        assert!(limiter.check_locked_at("peer-1", t1 + Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn session_slot_enforces_concurrent_cap_and_releases_on_drop() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONCURRENT_SESSIONS {
+            guards.push(
+                ActiveClientGuard::try_acquire(Arc::clone(&counter), MAX_CONCURRENT_SESSIONS)
+                    .expect("debe conceder cupo"),
+            );
+        }
+        assert_eq!(counter.load(Ordering::Acquire), MAX_CONCURRENT_SESSIONS);
+        assert!(
+            ActiveClientGuard::try_acquire(Arc::clone(&counter), MAX_CONCURRENT_SESSIONS).is_none(),
+            "debe rechazar sesión por encima del tope"
+        );
+        guards.pop();
+        assert_eq!(counter.load(Ordering::Acquire), MAX_CONCURRENT_SESSIONS - 1);
+        assert!(
+            ActiveClientGuard::try_acquire(Arc::clone(&counter), MAX_CONCURRENT_SESSIONS).is_some(),
+            "debe liberar cupo al caer el guardia"
+        );
     }
 }
