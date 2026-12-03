@@ -270,3 +270,13 @@
   - `Cargo.toml`: versión subida a `0.9.5`.
 - **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (**66/66** tests, incluido `bind_udp_with_fallback_picks_ephemeral_port_when_busy`) y `cargo build --workspace --release` exitosos.
 - **Próximos pasos:** Actualizar `RandyDesk.exe` a `v0.9.5` y validar que al abrirlo dos veces restaura la misma ventana sin duplicar iconos en la bandeja.
+
+## 2026-12-03 — Token persistente con fallback y reinicio automático del Servicio SYSTEM (`v0.9.6`)
+- **Causa:** Cuando `C:\ProgramData\RandyDesk` no era escribible por un usuario estándar, `load_or_create_host_claim_token()` enviaba un token efímero no guardado y bloqueaba el ID con `403` en Cloudflare al cambiar al Servicio `SYSTEM`; además `set_relay_url()` guardaba `service_config.json` sin reiniciar el servicio activo.
+- **Resumen técnico:**
+  - `cloudflare-relay/src/worker.js` (commit `1786764`): gracia offline de 15 minutos en `HostRegistryDO` (`owner_hash_v2` + `owner_seen_ms`), manteniendo `403` anti-secuestro en vivo sin bloqueos permanentes.
+  - `crates/randydesk-host/src/relay_agent.rs`: `load_or_create_host_claim_token() -> Option<String>` con fallback de lectura/escritura a `%APPDATA%` y garantía de nunca enviar un token que no se haya guardado en disco.
+  - `crates/randydesk-client/src/host_panel.rs`: `set_relay_url()` reinicia automáticamente el Servicio `SYSTEM` bajo demanda (`stop_service_now` + `start_service_now`) para aplicar cambios de Relay en vivo.
+  - `Cargo.toml`: versión subida a `0.9.6`.
+- **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (**67/67** tests) y `cargo build --workspace --release` exitosos.
+- **Próximos pasos:** Actualizar a `v0.9.6` y retomar roles/control de acceso en Cloudflare Relay cuando Flavio indique.

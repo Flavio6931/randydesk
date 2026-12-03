@@ -25,26 +25,51 @@ use url::Url;
 
 const HOST_CLAIM_TOKEN_HEADER: &str = "X-RandyDesk-Host-Token";
 
+fn parse_valid_claim_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn user_config_dir_fallback() -> Option<std::path::PathBuf> {
+    directories::ProjectDirs::from("com", "RandyDesk", "RandyDesk")
+        .map(|p| p.config_dir().to_path_buf())
+}
+
 /// Carga o genera un token secreto persistente de 256 bits (64 hex) para demostrar propiedad del `host_id` en el Relay.
-pub fn load_or_create_host_claim_token() -> String {
-    let dir = crate::win_service::shared_host_data_dir();
-    let path = dir.join("host_claim_token.txt");
-    if let Ok(raw) = fs::read_to_string(&path) {
-        let trimmed = raw.trim();
-        if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-            return trimmed.to_ascii_lowercase();
+/// Nunca devuelve un token efímero no guardado en disco (evita bloquear el ID en Cloudflare si `ProgramData` no es escribible).
+pub fn load_or_create_host_claim_token() -> Option<String> {
+    let primary_dir = crate::win_service::shared_host_data_dir();
+    let fallback_dir = user_config_dir_fallback().filter(|d| d != &primary_dir);
+
+    for dir in std::iter::once(&primary_dir).chain(fallback_dir.iter()) {
+        let path = dir.join("host_claim_token.txt");
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Some(valid) = parse_valid_claim_token(&raw) {
+                return Some(valid);
+            }
         }
     }
+
     let bytes = generate_nonce();
     let mut token = String::with_capacity(64);
     for b in bytes {
         use std::fmt::Write;
         let _ = write!(&mut token, "{b:02x}");
     }
-    if fs::create_dir_all(&dir).is_ok() {
-        let _ = fs::write(&path, &token);
+
+    for dir in std::iter::once(&primary_dir).chain(fallback_dir.iter()) {
+        let path = dir.join("host_claim_token.txt");
+        if fs::create_dir_all(dir).is_ok() && fs::write(&path, &token).is_ok() {
+            return Some(token);
+        }
     }
-    token
+
+    warn!("No se pudo persistir host_claim_token.txt en disco; se omitirá el header de propiedad");
+    None
 }
 
 /// Carga o genera un ID numérico persistente de 9 dígitos para este equipo (`ProgramData` si hay servicio, o `%APPDATA%`).
@@ -89,8 +114,10 @@ pub async fn run_relay_loop(
                 break;
             }
         };
-        if let Ok(val) = HeaderValue::from_str(&claim_token) {
-            ws_req.headers_mut().insert(HOST_CLAIM_TOKEN_HEADER, val);
+        if let Some(ref tok) = claim_token {
+            if let Ok(val) = HeaderValue::from_str(tok) {
+                ws_req.headers_mut().insert(HOST_CLAIM_TOKEN_HEADER, val);
+            }
         }
 
         match tokio_tungstenite::connect_async_with_config(ws_req, None, true).await {
@@ -560,4 +587,18 @@ async fn recv_e2e(
         }
     }
     Err(anyhow!("fin de stream Relay"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_valid_claim_token_validates_64_hex_chars() {
+        let valid_upper = "A".repeat(64);
+        assert_eq!(parse_valid_claim_token(&format!("  {valid_upper}\n")), Some("a".repeat(64)));
+        assert_eq!(parse_valid_claim_token(&"a".repeat(63)), None);
+        assert_eq!(parse_valid_claim_token(&"z".repeat(64)), None);
+        assert_eq!(parse_valid_claim_token(""), None);
+    }
 }

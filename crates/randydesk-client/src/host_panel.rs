@@ -143,7 +143,7 @@ impl HostPanelState {
         }
     }
 
-    /// Actualiza la URL del servidor Relay y reinicia el servicio host (o guarda `ServiceConfig`).
+    /// Actualiza la URL del servidor Relay y reinicia el servicio host (o el servicio `SYSTEM` bajo demanda).
     pub fn set_relay_url(&mut self, relay_url: Option<String>, rt_handle: &tokio::runtime::Handle) {
         self.relay_url = relay_url.clone();
         if self.cached_svc_status == ServiceStatusKind::Running {
@@ -153,7 +153,29 @@ impl HostPanelState {
                 relay_url,
                 monitor: self.monitor_index,
             });
-            self.status_msg = Some("Configuración guardada para el servicio SYSTEM.".into());
+            if self.cached_svc_on_demand {
+                let _ = stop_service_now(Duration::from_secs(4));
+                match start_service_now() {
+                    Ok(()) => {
+                        self.cached_svc_status = ServiceStatusKind::Pending;
+                        self.cached_svc_state = None;
+                        self.service_starting_until =
+                            Some(Instant::now() + Duration::from_secs(6));
+                        self.last_svc_poll = Instant::now() - Duration::from_secs(2);
+                        self.status_msg =
+                            Some("Reiniciando servicio SYSTEM con el nuevo servidor Relay...".into());
+                    }
+                    Err(err) => {
+                        self.status_msg = Some(format!(
+                            "Relay guardado, pero no se pudo reiniciar el servicio: {err}"
+                        ));
+                    }
+                }
+            } else {
+                self.status_msg = Some(
+                    "Configuración guardada; reinicia el servicio SYSTEM para aplicarla.".into(),
+                );
+            }
             return;
         }
         self.start_host(rt_handle);
