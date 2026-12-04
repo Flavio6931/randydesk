@@ -235,8 +235,8 @@ export class AccessControlDO extends DurableObject {
     }));
   }
 
-  /** Crea un usuario con rol `junior` o `senior` y devuelve su clave en claro una única vez. */
-  async createUser(labelInput, roleInput) {
+  /** Crea un usuario con rol `junior` o `senior` (clave personalizada opcional o aleatoria). */
+  async createUser(labelInput, roleInput, customKeyInput = null) {
     const label = String(labelInput || "").trim().slice(0, 64);
     if (!label) {
       return { error: "El nombre del usuario no puede estar vacío" };
@@ -246,9 +246,23 @@ export class AccessControlDO extends DurableObject {
       return { error: "Rol inválido (usa 'senior' o 'junior')" };
     }
     const id = `u_${randomHex(6)}`;
-    const prefix = role === "senior" ? "rd_sr_" : "rd_jr_";
-    const accessKey = `${prefix}${randomHex(16)}`;
+    let accessKey;
+    if (customKeyInput !== null && customKeyInput !== undefined && String(customKeyInput).trim() !== "") {
+      accessKey = String(customKeyInput).trim();
+      if (accessKey.length < 6 || accessKey.length > 128) {
+        return { error: "La clave personalizada debe tener entre 6 y 128 caracteres" };
+      }
+    } else {
+      const prefix = role === "senior" ? "rd_sr_" : "rd_jr_";
+      accessKey = `${prefix}${randomHex(16)}`;
+    }
     const keyHash = await sha256Hex(accessKey);
+    const dup = this.ctx.storage.sql
+      .exec("SELECT id FROM users WHERE key_hash = ? LIMIT 1", keyHash)
+      .toArray();
+    if (dup.length > 0) {
+      return { error: "Ya existe un usuario con esa misma clave" };
+    }
     const now = Date.now();
 
     this.ctx.storage.sql.exec(
@@ -679,7 +693,7 @@ async function handleAdminRoutes(request, url, env, clientIp) {
     } catch {
       return Response.json({ error: "JSON inválido" }, { status: 400 });
     }
-    const created = await accessStub.createUser(body?.label, body?.role);
+    const created = await accessStub.createUser(body?.label, body?.role, body?.custom_key);
     if (created.error) {
       return Response.json({ error: created.error }, { status: 400 });
     }
