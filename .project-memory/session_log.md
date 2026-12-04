@@ -377,4 +377,26 @@
   - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings, 0 errores.
   - `cargo test --workspace`: **83/83** pruebas aprobadas (incluyendo `next_backoff_grows_exponentially_and_caps_at_8s` y `relay_e2e`).
   - `cargo build -p randydesk-tauri --release`: OK, bundle incrustado y cero secretos verificados.
-- **Pendiente:** desplegar `cloudflare-relay/src/worker.js` en Cloudflare (`wrangler deploy`) una vez el usuario inicie sesión en Cloudflare.
+- **Despliegue y prueba en vivo en Cloudflare:** desplegado `randydesk-relay` (`etag: 011ef021...`, `2026-12-04T19:18:00Z`) preservando `ACCESS_DO`, `BRIDGE_DO`, `HOST_DO` y `SENIOR_MASTER_KEY`. Verificado en vivo: `GET /` `200 OK`, `GET /api/me` `200`, y WebSocket `/ws/host/` `"PING"` → `"PONG"` en **83 ms** desde el borde.
+
+
+## 2026-12-04 — `v1.0.4`: H.264 GPU WebCodecs, Teclado Nativo (`Win`/`Alt+Tab`), Cursor Dinámico, Zoom `1:1`, Solo Lectura y Calidad Adaptativa
+- **Resumen técnico:**
+  - **Backend Rust (`crates/randydesk-tauri/`):**
+    - `decoder.rs`: definido `H264_ANNEXB_MAGIC` (`0xFFFF_FFFE`), `pack_h264_annexb_bytes` (cabecera 24 B LE `[frame_w, frame_h, 0xFFFF_FFFE, flags, ts_us, data_len]` + Annex-B) y `annexb_contains_keyframe` (NAL IDR 5 / SPS 7) + 2 tests unitarios.
+    - `win_hook.rs` (nuevo): `KeyboardHookGuard` con `WH_KEYBOARD_LL` en `KeyboardMode::Translate` (intercepta únicamente `Win`, `Win+*`, `Alt+Tab`, `Alt+Shift+Tab`, `Alt+Esc`, `Ctrl+Esc` y `PrintScreen` cuando RandyDesk está en primer plano, sin duplicar texto DOM), liberación determinista de modificadores y `UnhookWindowsHookEx` al desactivar/perder foco/cerrar/`Drop` + 3 tests unitarios.
+    - `session.rs` y `relay_session.rs`: passthrough H.264 Annex-B con flag atómico por sesión (`SessionCmd::SetH264Passthrough` solicitando `ClientMsg::RequestKeyframe`), fallback transparente a OpenH264 CPU, campo `cursor: String` en `SharedSessionState`/`SessionStateDto`, mapeo completo `cursor_kind_to_css` (13 variantes de `CursorKind` + test unitario) y manejo de `HostMsg::CursorShape` tanto en QUIC como en Relay E2E.
+    - `commands.rs`, `state.rs` y `main.rs`: parámetro `h264_passthrough: Option<bool>` en `open_session`, comandos IPC `set_h264_passthrough` y `set_keyboard_capture` (total 43 comandos), desactivación del hook en `close_session`/`shutdown_all()` y suspensión/reanudación en `WindowEvent::Focused`.
+    - `Cargo.toml` (+ `Cargo.lock`): versión incrementada `1.0.3` → `1.0.4`.
+  - **Frontend React/TypeScript (`apps/randydesk-ui/src/`):**
+    - `lib/h264WebCodecs.ts` (nuevo): `isWebCodecsH264Supported()`, `extractAvcCodecFromAnnexB()` (SPS NAL tipo 7 → `avc1.PPCCLL`, fallback `'avc1.42E01F'`) y clase `H264WebCodecsPlayer` (`hardwareAcceleration: 'prefer-hardware'`, `optimizeForLatency: true`, espera primer keyframe, descarte de deltas con `decodeQueueSize > 3`, `frame.close()` garantizado en `finally`, fallback único y `dispose()` cerrando `VideoDecoder`).
+    - `types/randydesk.ts`, `lib/tauri.ts` y `App.tsx`: campo `cursor?: string` en `SessionState`, `h264Passthrough` en `openSession` (enviando `isWebCodecsH264Supported()`), y wrappers `setH264Passthrough` / `setKeyboardCapture`.
+    - `views/SessionView.tsx`: recepción dual H.264 GPU (`0xFFFF_FFFE`) / RGBA con fallback automático a CPU + toast y píldora `GPU`, cursor remoto real (`style.cursor`), Zoom `Ajustar` / `1:1` scrollable manteniendo coordenadas normalizadas exactas, modo `Solo lectura` (`viewOnly`), toggle `Win / Alt+Tab` (`captureSystemKeys`, con limpieza en blur/unmount) y calidad adaptativa automática cada 3 s con restauración tras 2 ciclos estables.
+- **Verificación ejecutada:**
+  - Auditoría de integración 1:1 (cabecera binaria `0xFFFF_FFFE`, comandos IPC, `cursor`, cierre determinista de `VideoFrame`/`VideoDecoder`/`UnhookWindowsHookEx`): aprobada sin desajustes.
+  - `npm run build` (`apps/randydesk-ui/`): exit 0, 0 errores TS (`dist/assets/index-D3vGkMs4.css` 37.03 kB, `dist/assets/index-DaEUxVd3.js` 313.03 kB).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 errores, 0 warnings.
+  - `cargo test --workspace`: **89/89** pruebas aprobadas (`randydesk-client` 28, `randydesk-host` 28+1 `quic_loopback`, `randydesk-proto` 13, `randydesk-relay` 1 `relay_e2e`, `randydesk-tauri` 18).
+  - `cargo build -p randydesk-tauri --release`: OK (`target\release\RandyDesk.exe` = `20,036,096` bytes / `19.11 MB`), verificado por inspección binaria que `index.html`, `index-D3vGkMs4.css` e `index-DaEUxVd3.js` están incrustados y auditoría cero secretos aprobada.
+- **Próximos pasos:**
+  - Probar en vivo `RandyDesk v1.0.4` en Windows (sesión H.264 GPU con píldora `GPU`, atajos `Win`/`Alt+Tab`, cursor remoto, Zoom `1:1`, Solo lectura y calidad adaptativa).

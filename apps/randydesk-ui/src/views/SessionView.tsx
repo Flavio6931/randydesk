@@ -23,6 +23,8 @@ import {
   Terminal,
   ShieldAlert,
   LayoutGrid,
+  Keyboard,
+  Scan,
 } from 'lucide-react';
 import type {
   CodecKind,
@@ -37,11 +39,18 @@ import {
   sendMouseEvent,
   sendSpecialAction,
   sendWheelEvent,
+  setH264Passthrough,
+  setKeyboardCapture,
   updateSessionSettings,
   windowApi,
   type FramePacket,
 } from '../lib/tauri';
 import { codecLabel, extractErrorMessage } from '../lib/format';
+import {
+  H264_ANNEXB_MAGIC,
+  H264WebCodecsPlayer,
+  isWebCodecsH264Supported,
+} from '../lib/h264WebCodecs';
 import { FileManagerDrawer } from '../components/FileManagerDrawer';
 
 interface SessionViewProps {
@@ -57,7 +66,7 @@ interface SessionViewProps {
   onToast: (kind: ToastKind, message: string) => void;
 }
 
-/** Vista de sesión remota con canvas binario RGBA, reenvío de entrada, barra flotante 2.0 y gestor de archivos. */
+/** Vista de sesión remota con canvas GPU/RGBA, reenvío de entrada, barra flotante 2.0 y gestor de archivos. */
 export const SessionView: React.FC<SessionViewProps> = ({
   session,
   visible,
@@ -70,6 +79,11 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const lastMoveSentRef = useRef<number>(0);
+  const h264PlayerRef = useRef<H264WebCodecsPlayer | null>(null);
+  const gpuActiveRef = useRef<boolean>(false);
+  const gpuFailedRef = useRef<boolean>(false);
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
 
   const [state, setState] = useState<SessionState>({
     status: session.status,
@@ -82,15 +96,22 @@ export const SessionView: React.FC<SessionViewProps> = ({
     height: 0,
     monitors: [],
     active_monitor: 0,
+    cursor: 'default',
   });
 
-  // Barra flotante 2.0
+  // Barra flotante 2.0 y modos de sesión
   const [barExpanded, setBarExpanded] = useState(true);
   const [activePopover, setActivePopover] = useState<'none' | 'quality' | 'actions' | 'monitors'>(
     'none'
   );
   const [fileDrawerOpen, setFileDrawerOpen] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
+  const [gpuActive, setGpuActive] = useState(false);
+  const [zoomMode, setZoomMode] = useState<'fit' | 'native'>('fit');
+  const [viewOnly, setViewOnly] = useState(false);
+  const [captureSystemKeys, setCaptureSystemKeys] = useState(true);
+  const [autoQuality, setAutoQuality] = useState(true);
+  const [autoQualityDegraded, setAutoQualityDegraded] = useState(false);
 
   // Ajustes en vivo de transmisión
   const [codec, setCodec] = useState<CodecKind>(session.codec);
@@ -100,13 +121,35 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
   const [audioVolume, setAudioVolume] = useState<number>(85);
 
+  // Referencias para calidad adaptativa automática sin reiniciar intervalos
+  const userBaseConfigRef = useRef({ quality: session.quality, scalePct: 100 });
+  const adaptiveStateRef = useRef({ degraded: false, goodCycles: 0 });
+  const latestMetricsRef = useRef({
+    status: state.status,
+    rttMs: state.rtt_ms,
+    fps: state.fps,
+    targetFps: fps,
+    codec,
+  });
+  latestMetricsRef.current = {
+    status: state.status,
+    rttMs: state.rtt_ms,
+    fps: state.fps,
+    targetFps: fps,
+    codec,
+  };
+
   // Reautenticación inline si auth_required
   const [authPin, setAuthPin] = useState('');
   const [showAuthPin, setShowAuthPin] = useState(false);
 
-  // Registro del decodificador binario directo al canvas (24-byte LE header + RGBA)
+  // Registro del decodificador binario directo al canvas (H.264 Annex-B GPU o parche RGBA)
   useEffect(() => {
-    return registerFrameHandler(session.sessionId, (packet) => {
+    gpuFailedRef.current = false;
+    gpuActiveRef.current = false;
+    setGpuActive(false);
+
+    const unregister = registerFrameHandler(session.sessionId, (packet) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
 
@@ -125,11 +168,75 @@ export const SessionView: React.FC<SessionViewProps> = ({
       const dv = new DataView(bytes.buffer, bytes.byteOffset, 24);
       const frameW = dv.getUint32(0, true);
       const frameH = dv.getUint32(4, true);
-      const x = dv.getUint32(8, true);
-      const y = dv.getUint32(12, true);
-      const w = dv.getUint32(16, true);
-      const h = dv.getUint32(20, true);
+      const field2 = dv.getUint32(8, true);
+      const field3 = dv.getUint32(12, true);
+      const field4 = dv.getUint32(16, true);
+      const field5 = dv.getUint32(20, true);
 
+      // Paquete H.264 Annex-B para WebCodecs GPU
+      if (field2 === H264_ANNEXB_MAGIC) {
+        const isKeyframe = (field3 & 1) === 1;
+        const tsUs = field4;
+        const dataLen = field5;
+        if (dataLen === 0 || bytes.byteLength < 24 + dataLen) {
+          return;
+        }
+        if (gpuFailedRef.current) {
+          return;
+        }
+        if (!isWebCodecsH264Supported()) {
+          gpuFailedRef.current = true;
+          gpuActiveRef.current = false;
+          setGpuActive(false);
+          setH264Passthrough(session.sessionId, false).catch(() => {});
+          onToastRef.current(
+            'info',
+            'Decodificación GPU no disponible; cambiando a CPU.'
+          );
+          return;
+        }
+
+        if (!h264PlayerRef.current) {
+          h264PlayerRef.current = new H264WebCodecsPlayer(canvas, () => {
+            if (gpuFailedRef.current) return;
+            gpuFailedRef.current = true;
+            gpuActiveRef.current = false;
+            setGpuActive(false);
+            setH264Passthrough(session.sessionId, false).catch(() => {});
+            onToastRef.current(
+              'info',
+              'Decodificación GPU H.264 interrumpida; cambiando a CPU.'
+            );
+          });
+        }
+
+        h264PlayerRef.current.decode(
+          bytes.subarray(24, 24 + dataLen),
+          isKeyframe,
+          tsUs
+        );
+
+        if (!gpuActiveRef.current && !gpuFailedRef.current) {
+          gpuActiveRef.current = true;
+          setGpuActive(true);
+        }
+        return;
+      }
+
+      // Paquete RGBA tradicional (CPU / JPEG / LZ4)
+      if (h264PlayerRef.current) {
+        h264PlayerRef.current.dispose();
+        h264PlayerRef.current = null;
+      }
+      if (gpuActiveRef.current) {
+        gpuActiveRef.current = false;
+        setGpuActive(false);
+      }
+
+      const x = field2;
+      const y = field3;
+      const w = field4;
+      const h = field5;
       const expected = 24 + w * h * 4;
       if (
         frameW === 0 ||
@@ -154,6 +261,13 @@ export const SessionView: React.FC<SessionViewProps> = ({
       rgba.set(bytes.subarray(24, expected));
       ctx.putImageData(new ImageData(rgba, w, h), x, y);
     });
+
+    return () => {
+      unregister();
+      h264PlayerRef.current?.dispose();
+      h264PlayerRef.current = null;
+      gpuActiveRef.current = false;
+    };
   }, [session.sessionId, registerFrameHandler]);
 
   // Sondeo ligero del estado de la sesión (RTT, FPS, monitores, estado)
@@ -184,6 +298,35 @@ export const SessionView: React.FC<SessionViewProps> = ({
     }
   }, [visible, state.status, fileDrawerOpen]);
 
+  // Sincronización de captura nativa de atajos del SO (Win / Alt+Tab)
+  const shouldCaptureSystemKeys =
+    visible &&
+    state.status === 'connected' &&
+    captureSystemKeys &&
+    !viewOnly &&
+    !fileDrawerOpen;
+
+  useEffect(() => {
+    setKeyboardCapture(session.sessionId, shouldCaptureSystemKeys).catch(() => {});
+
+    const handleWindowBlur = () => {
+      setKeyboardCapture(session.sessionId, false).catch(() => {});
+    };
+    const handleWindowFocus = () => {
+      if (shouldCaptureSystemKeys) {
+        setKeyboardCapture(session.sessionId, true).catch(() => {});
+      }
+    };
+
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('focus', handleWindowFocus);
+    return () => {
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('focus', handleWindowFocus);
+      setKeyboardCapture(session.sessionId, false).catch(() => {});
+    };
+  }, [session.sessionId, shouldCaptureSystemKeys]);
+
   // Calcula coordenadas normalizadas [0.0..1.0] respecto al rectángulo exacto del canvas
   const getNormalizedCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -196,7 +339,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (state.status !== 'connected') return;
+    if (state.status !== 'connected' || viewOnly) return;
     const now = performance.now();
     if (now - lastMoveSentRef.current < 16) return;
     lastMoveSentRef.current = now;
@@ -213,7 +356,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (activePopover !== 'none') setActivePopover('none');
     stageRef.current?.focus();
-    if (state.status !== 'connected') return;
+    if (state.status !== 'connected' || viewOnly) return;
     e.preventDefault();
     const { x, y } = getNormalizedCoords(e);
     sendMouseEvent({
@@ -226,7 +369,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
   };
 
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (state.status !== 'connected') return;
+    if (state.status !== 'connected' || viewOnly) return;
     e.preventDefault();
     const { x, y } = getNormalizedCoords(e);
     sendMouseEvent({
@@ -239,7 +382,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (state.status !== 'connected') return;
+    if (state.status !== 'connected' || viewOnly) return;
     e.preventDefault();
     sendWheelEvent({
       sessionId: session.sessionId,
@@ -249,7 +392,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (state.status !== 'connected' || fileDrawerOpen) return;
+    if (state.status !== 'connected' || fileDrawerOpen || viewOnly) return;
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     e.preventDefault();
@@ -262,7 +405,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
   };
 
   const handleKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (state.status !== 'connected' || fileDrawerOpen) return;
+    if (state.status !== 'connected' || fileDrawerOpen || viewOnly) return;
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     e.preventDefault();
@@ -309,12 +452,91 @@ export const SessionView: React.FC<SessionViewProps> = ({
     [session.sessionId, codec, quality, fps, scalePct, audioEnabled, audioVolume, onToast]
   );
 
+  const pushSettingsRef = useRef(pushSettings);
+  pushSettingsRef.current = pushSettings;
+
+  // Calidad adaptativa automática: evalúa RTT y FPS cada 3 s y restaura suavemente tras 2 ciclos estables
+  useEffect(() => {
+    if (!autoQuality) return;
+
+    const timer = window.setInterval(() => {
+      const { status, rttMs, fps: curFps, targetFps, codec: curCodec } =
+        latestMetricsRef.current;
+      if (status !== 'connected') {
+        adaptiveStateRef.current.goodCycles = 0;
+        return;
+      }
+
+      const highRtt = rttMs !== null && rttMs > 180;
+      const lowFps = curFps > 0 && curFps < targetFps * 0.5;
+
+      if (highRtt || lowFps) {
+        adaptiveStateRef.current.goodCycles = 0;
+        if (!adaptiveStateRef.current.degraded) {
+          adaptiveStateRef.current.degraded = true;
+          setAutoQualityDegraded(true);
+          const base = userBaseConfigRef.current;
+
+          if (curCodec === 'Jpeg') {
+            const nextQuality = Math.max(50, base.quality - 15);
+            if (nextQuality < base.quality) {
+              setQuality(nextQuality);
+              pushSettingsRef.current({ quality: nextQuality });
+            } else if (base.scalePct > 75) {
+              setScalePct(75);
+              pushSettingsRef.current({ scalePct: 75 });
+            }
+          } else {
+            const nextScale = Math.min(base.scalePct, 75);
+            if (nextScale < base.scalePct) {
+              setScalePct(nextScale);
+              pushSettingsRef.current({ scalePct: nextScale });
+            } else {
+              const nextQuality = Math.max(50, base.quality - 15);
+              if (nextQuality < base.quality) {
+                setQuality(nextQuality);
+                pushSettingsRef.current({ quality: nextQuality });
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      const goodRtt = rttMs !== null && rttMs < 100;
+      const goodFps = curFps >= targetFps * 0.85;
+
+      if (adaptiveStateRef.current.degraded && goodRtt && goodFps) {
+        adaptiveStateRef.current.goodCycles += 1;
+        if (adaptiveStateRef.current.goodCycles >= 2) {
+          adaptiveStateRef.current.degraded = false;
+          adaptiveStateRef.current.goodCycles = 0;
+          setAutoQualityDegraded(false);
+          const base = userBaseConfigRef.current;
+          setScalePct(base.scalePct);
+          setQuality(base.quality);
+          pushSettingsRef.current({
+            scalePct: base.scalePct,
+            quality: base.quality,
+          });
+        }
+      } else {
+        adaptiveStateRef.current.goodCycles = 0;
+      }
+    }, 3000);
+
+    return () => window.clearInterval(timer);
+  }, [autoQuality]);
+
   const applyPreset = (preset: 'fluid' | 'balanced' | 'ultra') => {
     const cfg = {
       fluid: { codec: 'H264' as CodecKind, quality: 72, fps: 60, scalePct: 100 },
       balanced: { codec: 'H264' as CodecKind, quality: 82, fps: 30, scalePct: 100 },
       ultra: { codec: 'Lz4Rgba' as CodecKind, quality: 95, fps: 30, scalePct: 100 },
     }[preset];
+    userBaseConfigRef.current = { quality: cfg.quality, scalePct: cfg.scalePct };
+    adaptiveStateRef.current = { degraded: false, goodCycles: 0 };
+    setAutoQualityDegraded(false);
     setCodec(cfg.codec);
     setQuality(cfg.quality);
     setFps(cfg.fps);
@@ -365,23 +587,44 @@ export const SessionView: React.FC<SessionViewProps> = ({
       tabIndex={0}
       onKeyDown={handleKeyDown}
       onKeyUp={handleKeyUp}
-      className={`relative flex-1 w-full h-full bg-[#07090D] overflow-hidden outline-none flex items-center justify-center ${
+      className={`relative flex-1 w-full h-full bg-[#07090D] overflow-hidden outline-none ${
         visible ? 'flex' : 'hidden'
       }`}
     >
-      {/* Lienzo remoto con relación de aspecto exacta */}
-      <canvas
-        ref={canvasRef}
-        onMouseMove={handleMouseMove}
-        onMouseDown={handleMouseDown}
-        onMouseUp={handleMouseUp}
-        onWheel={handleWheel}
-        onContextMenu={(e) => e.preventDefault()}
-        className="max-w-full max-h-full block cursor-default select-none shadow-2xl"
-        style={{
-          imageRendering: scalePct === 100 ? 'auto' : 'pixelated',
-        }}
-      />
+      {/* Lienzo remoto con soporte de ajuste automático o resolución nativa 1:1 scrollable */}
+      <div
+        className={`w-full h-full ${
+          zoomMode === 'native'
+            ? 'overflow-auto flex'
+            : 'overflow-hidden flex items-center justify-center'
+        }`}
+      >
+        <canvas
+          ref={canvasRef}
+          onMouseMove={handleMouseMove}
+          onMouseDown={handleMouseDown}
+          onMouseUp={handleMouseUp}
+          onWheel={handleWheel}
+          onContextMenu={(e) => e.preventDefault()}
+          className={
+            zoomMode === 'native'
+              ? 'm-auto shrink-0 block select-none shadow-2xl'
+              : 'max-w-full max-h-full block select-none shadow-2xl'
+          }
+          style={{
+            cursor: state.cursor || 'default',
+            imageRendering: scalePct === 100 ? 'auto' : 'pixelated',
+            ...(zoomMode === 'native'
+              ? {
+                  width: state.width > 0 ? `${state.width}px` : undefined,
+                  height: state.height > 0 ? `${state.height}px` : undefined,
+                  maxWidth: 'none',
+                  maxHeight: 'none',
+                }
+              : {}),
+          }}
+        />
+      </div>
 
       {/* ================================================================= */}
       {/* Barra Flotante de Sesión 2.0                                      */}
@@ -413,6 +656,20 @@ export const SessionView: React.FC<SessionViewProps> = ({
             <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-[#1B202C] border border-[#252D3D] font-mono text-[10px] text-[#9BA6B8]">
               {codecLabel(codec)}
             </span>
+            {gpuActive && (
+              <span
+                title="Decodificación H.264 acelerada por GPU (WebCodecs)"
+                className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-[#10B981]/15 border border-[#10B981]/35 font-mono text-[9.5px] font-semibold text-[#6EE7B7] tracking-wide"
+              >
+                GPU
+              </span>
+            )}
+            {viewOnly && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#F59E0B]/15 border border-[#F59E0B]/35 text-[10.5px] font-semibold text-[#FCD34D]">
+                <Eye className="w-3 h-3" />
+                Solo lectura
+              </span>
+            )}
           </div>
 
           {barExpanded && (
@@ -567,7 +824,12 @@ export const SessionView: React.FC<SessionViewProps> = ({
                         max={100}
                         value={quality}
                         onChange={(e) => setQuality(Number(e.target.value))}
-                        onMouseUp={() => pushSettings()}
+                        onMouseUp={() => {
+                          userBaseConfigRef.current.quality = quality;
+                          adaptiveStateRef.current = { degraded: false, goodCycles: 0 };
+                          setAutoQualityDegraded(false);
+                          pushSettings();
+                        }}
                         className="w-full rd-slider"
                       />
                     </div>
@@ -583,6 +845,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
                             key={pct}
                             type="button"
                             onClick={() => {
+                              userBaseConfigRef.current.scalePct = pct;
+                              adaptiveStateRef.current = { degraded: false, goodCycles: 0 };
+                              setAutoQualityDegraded(false);
                               setScalePct(pct);
                               pushSettings({ scalePct: pct });
                             }}
@@ -596,6 +861,54 @@ export const SessionView: React.FC<SessionViewProps> = ({
                           </button>
                         ))}
                       </div>
+                    </div>
+
+                    <div className="pt-2 border-t border-[#1F2533] flex items-center justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[#E6EDF3]">
+                          <span>Calidad adaptativa</span>
+                          {autoQuality && autoQualityDegraded && (
+                            <span className="px-1.5 py-0.2 rounded bg-[#F59E0B]/15 border border-[#F59E0B]/35 text-[9.5px] font-semibold text-[#FCD34D]">
+                              Red lenta
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[10.5px] text-[#6E7681]">
+                          Ajusta escala o calidad según RTT y FPS
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={autoQuality}
+                        onClick={() => {
+                          const next = !autoQuality;
+                          setAutoQuality(next);
+                          if (!next && adaptiveStateRef.current.degraded) {
+                            const base = userBaseConfigRef.current;
+                            adaptiveStateRef.current = { degraded: false, goodCycles: 0 };
+                            setAutoQualityDegraded(false);
+                            setScalePct(base.scalePct);
+                            setQuality(base.quality);
+                            pushSettings({
+                              scalePct: base.scalePct,
+                              quality: base.quality,
+                            });
+                          }
+                        }}
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                          autoQuality
+                            ? 'bg-[#2F81F7] border-[#3B8CFF]'
+                            : 'bg-[#0B0D11] border-[#2A3347]'
+                        }`}
+                        title="Activar o desactivar calidad adaptativa automática"
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                            autoQuality ? 'translate-x-4' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
                     </div>
 
                     <div className="pt-2 border-t border-[#1F2533] space-y-1.5">
@@ -686,6 +999,68 @@ export const SessionView: React.FC<SessionViewProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Zoom Ajustar / 1:1 */}
+              <button
+                type="button"
+                onClick={() =>
+                  setZoomMode((prev) => (prev === 'fit' ? 'native' : 'fit'))
+                }
+                title={
+                  zoomMode === 'native'
+                    ? 'Cambiar a ajuste automático en ventana'
+                    : 'Ver a resolución real 1:1 con desplazamiento'
+                }
+                className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors ${
+                  zoomMode === 'native'
+                    ? 'bg-[#2F81F7]/20 text-[#79B8FF] border border-[#2F81F7]/40'
+                    : 'text-[#C9D1D9] hover:text-white hover:bg-[#1B202C]'
+                }`}
+              >
+                <Scan className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline text-[11.5px] font-medium">
+                  {zoomMode === 'native' ? '1:1' : 'Ajustar'}
+                </span>
+              </button>
+
+              {/* Modo Solo lectura */}
+              <button
+                type="button"
+                onClick={() => setViewOnly((v) => !v)}
+                title={
+                  viewOnly
+                    ? 'Desactivar modo solo lectura'
+                    : 'Activar modo solo lectura (bloquear ratón y teclado)'
+                }
+                className={`h-7 w-7 rounded-full flex items-center justify-center transition-colors ${
+                  viewOnly
+                    ? 'bg-[#F59E0B]/20 text-[#FCD34D] border border-[#F59E0B]/40'
+                    : 'text-[#C9D1D9] hover:text-white hover:bg-[#1B202C]'
+                }`}
+              >
+                <Eye className="w-3.5 h-3.5" />
+              </button>
+
+              {/* Captura de atajos del sistema operativo (Win / Alt+Tab) */}
+              <button
+                type="button"
+                onClick={() => setCaptureSystemKeys((v) => !v)}
+                title={
+                  captureSystemKeys
+                    ? 'Captura de atajos del SO (Win / Alt+Tab) activa'
+                    : 'Activar captura de atajos del SO (Win / Alt+Tab)'
+                }
+                className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors ${
+                  captureSystemKeys && !viewOnly
+                    ? 'bg-[#10B981]/15 text-[#6EE7B7] border border-[#10B981]/30'
+                    : 'text-[#8B949E] hover:text-white hover:bg-[#1B202C]'
+                }`}
+              >
+                <Keyboard className="w-3.5 h-3.5" />
+                <span className="hidden xl:inline text-[11px] font-medium">
+                  Win / Alt+Tab
+                </span>
+              </button>
 
               {/* Gestor de archivos */}
               <button

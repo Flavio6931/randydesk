@@ -551,7 +551,7 @@ pub fn apply_update_now(app: AppHandle, state: State<'_, AppState>) -> Result<()
 
 // ========================= Sesiones Remotas =========================
 
-/// Abre una sesión remota y comienza a transmitir parches binarios RGBA sobre `on_frame`.
+/// Abre una sesión remota y comienza a transmitir parches binarios RGBA o H.264 Annex-B sobre `on_frame`.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn open_session(
@@ -563,6 +563,7 @@ pub fn open_session(
     quality: u8,
     fps: u8,
     on_frame: Channel<InvokeResponseBody>,
+    h264_passthrough: Option<bool>,
 ) -> Result<OpenSessionResp, String> {
     let normalized = normalize_address(&address);
     let expected_fingerprint = load_hosts()
@@ -586,16 +587,50 @@ pub fn open_session(
         stream_scale: 100,
         monitor_index: 0,
         audio_enabled: true,
+        h264_passthrough: h264_passthrough.unwrap_or(false),
     };
 
     let session_id = state.sessions.open_session(req, title, on_frame)?;
     Ok(OpenSessionResp { session_id })
 }
 
-/// Cierra una sesión remota activa y guarda su última miniatura JPEG.
+/// Cierra una sesión remota activa, desactiva el hook de teclado si apuntaba a ella y guarda su última miniatura JPEG.
 #[tauri::command]
 pub fn close_session(state: State<'_, AppState>, session_id: String) {
+    if let Ok(mut hook) = state.keyboard_hook.lock() {
+        hook.deactivate_for_session(&session_id);
+    }
     state.sessions.close_session(&session_id);
+}
+
+/// Activa o desactiva el passthrough binario H.264 Annex-B (WebCodecs GPU) y solicita un keyframe al host.
+#[tauri::command]
+pub fn set_h264_passthrough(
+    state: State<'_, AppState>,
+    session_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    state.sessions.set_h264_passthrough(&session_id, enabled)
+}
+
+/// Activa o desactiva el hook nativo (`WH_KEYBOARD_LL`) para interceptar `Win` y `Alt+Tab` hacia la sesión remota.
+#[tauri::command]
+pub fn set_keyboard_capture(
+    state: State<'_, AppState>,
+    session_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut hook = state
+        .keyboard_hook
+        .lock()
+        .map_err(|_| "Controlador de teclado bloqueado".to_string())?;
+    if enabled {
+        let tx = state.sessions.cmd_sender(&session_id)?;
+        hook.activate_for_session(session_id, tx);
+    } else {
+        hook.deactivate_for_session(&session_id);
+    }
+    Ok(())
 }
 
 /// Devuelve el estado y métricas vivas de una sesión remota.

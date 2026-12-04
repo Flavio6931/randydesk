@@ -585,6 +585,7 @@ export async function openSession(params: {
   codec: CodecKind;
   quality: number;
   fps: number;
+  h264Passthrough?: boolean;
   onFrame: (packet: FramePacket) => void;
 }): Promise<{ session_id: string }> {
   if (!isTauriRuntime()) {
@@ -603,6 +604,7 @@ export async function openSession(params: {
         { index: 1, name: 'Monitor Secundario', width: 1920, height: 1080, primary: false },
       ],
       active_monitor: 0,
+      cursor: 'default',
     };
     const entry = { state, timer: null as number | null, frameTick: 0 };
     entry.timer = window.setInterval(() => {
@@ -625,6 +627,7 @@ export async function openSession(params: {
     codec: params.codec,
     quality: params.quality,
     fps: params.fps,
+    h264Passthrough: params.h264Passthrough ?? false,
     onFrame: channel,
   });
 }
@@ -654,6 +657,7 @@ export async function getSessionState(sessionId: string): Promise<SessionState> 
         height: 0,
         monitors: [],
         active_monitor: 0,
+        cursor: 'default',
       };
     }
     return { ...entry.state };
@@ -741,6 +745,24 @@ export async function sendSpecialAction(
 ): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>('send_special_action', { sessionId, action });
+}
+
+/** Activa o desactiva el reenvío directo de H.264 Annex-B hacia WebCodecs GPU. */
+export async function setH264Passthrough(
+  sessionId: string,
+  enabled: boolean
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('set_h264_passthrough', { sessionId, enabled });
+}
+
+/** Activa o desactiva la captura nativa de atajos del SO (Win, Alt+Tab) para una sesión. */
+export async function setKeyboardCapture(
+  sessionId: string,
+  enabled: boolean
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('set_keyboard_capture', { sessionId, enabled });
 }
 
 export async function listRemoteFiles(

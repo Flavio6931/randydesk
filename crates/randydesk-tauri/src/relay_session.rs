@@ -4,9 +4,9 @@ use crate::audio::AudioPlayer;
 use crate::decoder::FrameDecoder;
 use crate::file_transfer::SessionFileBridge;
 use crate::session::{
-    apply_decoded_frame, discover_client_stun, handle_incoming_clipboard, probe_direct_quic,
-    punch_and_connect_quic, record_recent_host, ConnectRequest, SessionCmd, SessionExit,
-    SharedSessionState,
+    cursor_kind_to_css, discover_client_stun, handle_incoming_clipboard, handle_video_frame,
+    probe_direct_quic, punch_and_connect_quic, record_recent_host, ConnectRequest, SessionCmd,
+    SessionExit, SharedSessionState,
 };
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -14,6 +14,7 @@ use randydesk_proto::{
     compute_proof, is_private_or_cgnat, ClientMsg, E2eCipher, E2eKeypair, HostMsg,
     MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -48,6 +49,7 @@ pub async fn run_relay_session(
     on_frame: &Channel<InvokeResponseBody>,
     session_start: Instant,
     audio_player: &AudioPlayer,
+    h264_passthrough: &Arc<AtomicBool>,
 ) -> Result<SessionExit> {
     let base = relay_url.trim_end_matches('/');
     let ws_endpoint = format!("{base}/ws/client/{target_id}");
@@ -274,6 +276,11 @@ pub async fn run_relay_session(
                         audio_player.set_muted(!enabled);
                         let _ = out_tx.send(OutboundClientItem::Client(ClientMsg::SetAudioEnabled(enabled))).await;
                     }
+                    Some(SessionCmd::SetH264Passthrough(enabled)) => {
+                        req.h264_passthrough = enabled;
+                        h264_passthrough.store(enabled, Ordering::Relaxed);
+                        let _ = out_tx.send(OutboundClientItem::Client(ClientMsg::RequestKeyframe)).await;
+                    }
                     Some(SessionCmd::LockWorkStation) => {
                         let _ = out_tx.send(OutboundClientItem::Client(ClientMsg::LockWorkStation)).await;
                     }
@@ -332,7 +339,11 @@ pub async fn run_relay_session(
                                     guard.active_monitor = active_index;
                                 }
                             }
-                            HostMsg::CursorShape(_) => {}
+                            HostMsg::CursorShape(kind) => {
+                                if let Ok(mut guard) = shared.lock() {
+                                    guard.cursor = cursor_kind_to_css(kind).to_string();
+                                }
+                            }
                             HostMsg::AudioData(frame) => {
                                 audio_player.push_frame(&frame);
                             }
@@ -404,16 +415,17 @@ pub async fn run_relay_session(
                                 });
                             }
                             video @ HostMsg::VideoFrame { .. } => {
-                                let update = frame_decoder.decode(&video)?;
-                                frames_in_window += 1;
-                                apply_decoded_frame(
+                                handle_video_frame(
+                                    &video,
+                                    &mut frame_decoder,
+                                    h264_passthrough,
                                     shared,
                                     on_frame,
                                     &req.original_address,
-                                    update,
+                                    session_start,
                                     &mut frames_in_window,
                                     &mut stat_window_start,
-                                );
+                                )?;
                             }
                             other => {
                                 files.handle_host_msg(other);

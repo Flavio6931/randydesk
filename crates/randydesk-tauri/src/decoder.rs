@@ -50,6 +50,9 @@ impl FrameDecoder {
     }
 }
 
+/// Número mágico en el campo `x` (offset 8) de la cabecera IPC que identifica un paquete H.264 Annex-B.
+pub const H264_ANNEXB_MAGIC: u32 = 0xFFFF_FFFE;
+
 /// Empaqueta un bloque decodificado en el formato binario IPC:
 /// cabecera de 24 bytes little-endian `[frame_w, frame_h, x, y, w, h]` (`u32`) + `w*h*4` bytes RGBA.
 pub fn pack_tile_patch_bytes(frame_w: u32, frame_h: u32, patch: &DecodedTilePatch) -> Vec<u8> {
@@ -62,6 +65,58 @@ pub fn pack_tile_patch_bytes(frame_w: u32, frame_h: u32, patch: &DecodedTilePatc
     out.extend_from_slice(&patch.height.to_le_bytes());
     out.extend_from_slice(&patch.rgba);
     out
+}
+
+/// Empaqueta un frame H.264 Annex-B para passthrough GPU (WebCodecs):
+/// cabecera de 24 bytes little-endian `[frame_w, frame_h, H264_ANNEXB_MAGIC, flags, ts_us, data_len]` + `annexb`.
+pub fn pack_h264_annexb_bytes(
+    frame_w: u32,
+    frame_h: u32,
+    is_keyframe: bool,
+    ts_us: u32,
+    annexb: &[u8],
+) -> Vec<u8> {
+    let flags: u32 = if is_keyframe { 1 } else { 0 };
+    let data_len: u32 = annexb.len() as u32;
+    let mut out = Vec::with_capacity(24 + annexb.len());
+    out.extend_from_slice(&frame_w.to_le_bytes());
+    out.extend_from_slice(&frame_h.to_le_bytes());
+    out.extend_from_slice(&H264_ANNEXB_MAGIC.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&ts_us.to_le_bytes());
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(annexb);
+    out
+}
+
+/// Detecta si un stream H.264 Annex-B contiene un NAL IDR (tipo 5) o SPS (tipo 7).
+pub fn annexb_contains_keyframe(data: &[u8]) -> bool {
+    let len = data.len();
+    let mut i = 0;
+    while i + 3 < len {
+        let nal_start = if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                Some(i + 3)
+            } else if i + 4 < len && data[i + 2] == 0 && data[i + 3] == 1 {
+                Some(i + 4)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(pos) = nal_start {
+            let nal_type = data[pos] & 0x1F;
+            if nal_type == 5 || nal_type == 7 {
+                return true;
+            }
+            i = pos + 1;
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn decode_frame_with(
@@ -238,5 +293,44 @@ mod tests {
         assert_eq!((update.width, update.height), (1920, 1080));
         assert_eq!(update.tiles.len(), 1);
         assert_eq!(update.tiles[0].rgba.len(), 8 * 8 * 4);
+    }
+
+    #[test]
+    fn packs_h264_annexb_header_for_keyframe_and_delta() {
+        let payload = [0u8, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F];
+        let key_pkt = pack_h264_annexb_bytes(1920, 1080, true, 123_456, &payload);
+        assert_eq!(key_pkt.len(), 24 + payload.len());
+        let u32_at = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+        assert_eq!(u32_at(&key_pkt, 0), 1920);
+        assert_eq!(u32_at(&key_pkt, 4), 1080);
+        assert_eq!(u32_at(&key_pkt, 8), H264_ANNEXB_MAGIC);
+        assert_eq!(u32_at(&key_pkt, 12), 1);
+        assert_eq!(u32_at(&key_pkt, 16), 123_456);
+        assert_eq!(u32_at(&key_pkt, 20), payload.len() as u32);
+        assert_eq!(&key_pkt[24..], &payload);
+
+        let delta_pkt = pack_h264_annexb_bytes(1280, 720, false, 654_321, &[0, 0, 1, 0x41]);
+        assert_eq!(u32_at(&delta_pkt, 8), H264_ANNEXB_MAGIC);
+        assert_eq!(u32_at(&delta_pkt, 12), 0);
+        assert_eq!(u32_at(&delta_pkt, 16), 654_321);
+        assert_eq!(u32_at(&delta_pkt, 20), 4);
+    }
+
+    #[test]
+    fn detects_sps_and_idr_nals_in_annexb() {
+        // SPS (type 7) con start code de 4 bytes
+        assert!(annexb_contains_keyframe(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E]));
+        // IDR (type 5) con start code de 3 bytes
+        assert!(annexb_contains_keyframe(&[0, 0, 1, 0x65, 0x88, 0x84]));
+        // PPS + IDR combinado
+        assert!(annexb_contains_keyframe(&[0, 0, 0, 1, 0x68, 0xCE, 0, 0, 1, 0x65, 0x10]));
+        // Solo P-slice (type 1) y SEI (type 6) -> no es keyframe
+        assert!(!annexb_contains_keyframe(&[0, 0, 0, 1, 0x06, 0x05, 0, 0, 0, 1, 0x41, 0x9A]));
+        // Buffers vacíos o truncados
+        assert!(!annexb_contains_keyframe(&[]));
+        assert!(!annexb_contains_keyframe(&[0, 0, 1]));
+        assert!(!annexb_contains_keyframe(&[0, 0, 0, 1]));
     }
 }

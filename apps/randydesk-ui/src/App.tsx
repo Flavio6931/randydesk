@@ -32,6 +32,7 @@ import {
   type FramePacket,
 } from './lib/tauri';
 import { extractErrorMessage } from './lib/format';
+import { isWebCodecsH264Supported } from './lib/h264WebCodecs';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
 import { ToastContainer } from './components/ToastContainer';
@@ -199,6 +200,7 @@ export const App: React.FC = () => {
           codec: opts.codec,
           quality: opts.quality,
           fps: opts.fps,
+          h264Passthrough: isWebCodecsH264Supported(),
           onFrame: (packet) => {
             if (!assignedId) {
               if (preBuffer.length < 4) preBuffer.push(packet);

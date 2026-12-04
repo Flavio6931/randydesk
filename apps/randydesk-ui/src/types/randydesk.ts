@@ -142,6 +142,7 @@ export interface SessionState {
   height: number;
   monitors: MonitorInfo[];
   active_monitor: number;
+  cursor?: string;
 }
 
 export type SpecialAction =

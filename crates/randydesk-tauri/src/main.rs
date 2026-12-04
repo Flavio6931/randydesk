@@ -17,6 +17,7 @@ mod session;
 mod state;
 mod tray;
 mod updater;
+mod win_hook;
 
 use anyhow::Result;
 use state::AppState;
@@ -143,12 +144,27 @@ fn main() -> Result<()> {
             });
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { .. } => {
                 if let Some(st) = window.app_handle().try_state::<AppState>() {
                     st.shutdown_all();
                 }
             }
+            WindowEvent::Focused(focused) => {
+                if let Some(st) = window.app_handle().try_state::<AppState>() {
+                    if let Ok(mut hook) = st.keyboard_hook.lock() {
+                        hook.set_window_focused(*focused);
+                        if !*focused {
+                            hook.suspend_on_blur();
+                        } else if let Some(sid) = hook.take_suspended_session() {
+                            if let Ok(tx) = st.sessions.cmd_sender(&sid) {
+                                hook.activate_for_session(sid, tx);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_host_info,
@@ -183,6 +199,8 @@ fn main() -> Result<()> {
             commands::apply_update_now,
             commands::open_session,
             commands::close_session,
+            commands::set_h264_passthrough,
+            commands::set_keyboard_capture,
             commands::get_session_state,
             commands::send_mouse_event,
             commands::send_wheel_event,

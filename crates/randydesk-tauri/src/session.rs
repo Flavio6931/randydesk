@@ -2,14 +2,17 @@
 
 use crate::audio::AudioPlayer;
 use crate::config::{load_hosts, normalize_address, save_host_thumbnail, save_hosts, upsert_recent};
-use crate::decoder::{pack_tile_patch_bytes, FrameDecoder, FrameUpdate};
+use crate::decoder::{
+    annexb_contains_keyframe, pack_h264_annexb_bytes, pack_tile_patch_bytes, FrameDecoder,
+    FrameUpdate,
+};
 use crate::file_transfer::{RemoteFileEntryDto, SessionFileBridge};
 use anyhow::{anyhow, Context, Result};
 use arboard::Clipboard;
 use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
 use randydesk_proto::{
     compute_proof, discover_public_addr_sync, is_private_or_cgnat, parse_numeric_id, read_msg,
-    write_msg, ClientMsg, CodecKind, HostMsg, InputEvent, MonitorInfo, StreamSettings,
+    write_msg, ClientMsg, CodecKind, CursorKind, HostMsg, InputEvent, MonitorInfo, StreamSettings,
     MIN_PROTOCOL_VERSION, P2P_PUNCH_MAGIC, PROTOCOL_VERSION,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -20,7 +23,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -42,6 +45,7 @@ pub struct ConnectRequest {
     pub stream_scale: u8,
     pub monitor_index: u8,
     pub audio_enabled: bool,
+    pub h264_passthrough: bool,
 }
 
 /// Comandos internos enviados desde los handlers IPC hacia el supervisor de sesión.
@@ -51,6 +55,7 @@ pub enum SessionCmd {
     SetStreamScale(u8),
     SelectMonitor(u8),
     SetAudioEnabled(bool),
+    SetH264Passthrough(bool),
     LockWorkStation,
     SendSas,
     RequestKeyframe,
@@ -86,6 +91,7 @@ pub struct SessionStateDto {
     pub height: u32,
     pub monitors: Vec<MonitorInfo>,
     pub active_monitor: u8,
+    pub cursor: String,
 }
 
 /// Estado compartido entre el supervisor de red y las lecturas de `get_session_state`.
@@ -100,6 +106,7 @@ pub struct SharedSessionState {
     pub height: u32,
     pub monitors: Vec<MonitorInfo>,
     pub active_monitor: u8,
+    pub cursor: String,
     pub last_frame_rgba: Vec<u8>,
     pub last_frame_w: u32,
     pub last_frame_h: u32,
@@ -119,6 +126,7 @@ impl SharedSessionState {
             height: 0,
             monitors: Vec::new(),
             active_monitor: 0,
+            cursor: "default".to_string(),
             last_frame_rgba: Vec::new(),
             last_frame_w: 0,
             last_frame_h: 0,
@@ -138,6 +146,7 @@ impl SharedSessionState {
             height: self.height,
             monitors: self.monitors.clone(),
             active_monitor: self.active_monitor,
+            cursor: self.cursor.clone(),
         }
     }
 }
@@ -148,6 +157,7 @@ struct ActiveSession {
     cmd_tx: mpsc::Sender<SessionCmd>,
     task: tokio::task::JoinHandle<()>,
     audio_player: Arc<AudioPlayer>,
+    h264_passthrough: Arc<AtomicBool>,
     last_mouse_move: Mutex<Instant>,
 }
 
@@ -181,12 +191,22 @@ impl SessionManager {
         let shared = Arc::new(Mutex::new(SharedSessionState::connecting(title)));
         let audio_player = Arc::new(AudioPlayer::new());
         audio_player.set_muted(!req.audio_enabled);
+        let h264_passthrough = Arc::new(AtomicBool::new(req.h264_passthrough));
 
         let address = req.original_address.clone();
         let shared_task = Arc::clone(&shared);
         let audio_task = Arc::clone(&audio_player);
+        let passthrough_task = Arc::clone(&h264_passthrough);
         let task = self.rt_handle.spawn(async move {
-            session_supervisor(req, cmd_rx, &shared_task, &on_frame, audio_task).await;
+            session_supervisor(
+                req,
+                cmd_rx,
+                &shared_task,
+                &on_frame,
+                audio_task,
+                passthrough_task,
+            )
+            .await;
         });
 
         let entry = ActiveSession {
@@ -195,6 +215,7 @@ impl SessionManager {
             cmd_tx,
             task,
             audio_player,
+            h264_passthrough,
             last_mouse_move: Mutex::new(Instant::now() - Duration::from_secs(1)),
         };
 
@@ -248,6 +269,7 @@ impl SessionManager {
                 height: 0,
                 monitors: Vec::new(),
                 active_monitor: 0,
+                cursor: "default".to_string(),
             });
         };
         let guard = sess
@@ -298,6 +320,23 @@ impl SessionManager {
                 sess.audio_player.set_volume(volume);
             }
         }
+    }
+
+    /// Activa o desactiva el passthrough binario H.264 (WebCodecs) y solicita un keyframe inmediato al host.
+    pub fn set_h264_passthrough(&self, session_id: &str, enabled: bool) -> Result<(), String> {
+        let tx = {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| "gestor de sesiones bloqueado".to_string())?;
+            let Some(sess) = map.get(session_id) else {
+                return Err("Sesión no encontrada o cerrada".to_string());
+            };
+            sess.h264_passthrough.store(enabled, Ordering::Relaxed);
+            sess.cmd_tx.clone()
+        };
+        let _ = tx.try_send(SessionCmd::SetH264Passthrough(enabled));
+        Ok(())
     }
 
     /// Ejecuta una acción especial remota (`sas`, `lock`, `taskmgr`, `win`, `keyframe`, `clipboard_*`).
@@ -492,6 +531,70 @@ pub(crate) fn apply_decoded_frame(
     }
 }
 
+/// Procesa un `HostMsg::VideoFrame`: usa passthrough binario H.264 Annex-B si está activo, o decodifica en CPU.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_video_frame(
+    msg: &HostMsg,
+    frame_decoder: &mut FrameDecoder,
+    h264_passthrough: &AtomicBool,
+    shared: &Arc<Mutex<SharedSessionState>>,
+    on_frame: &Channel<InvokeResponseBody>,
+    original_address: &str,
+    session_start: Instant,
+    frames_in_window: &mut u32,
+    stat_window_start: &mut Instant,
+) -> Result<()> {
+    if h264_passthrough.load(Ordering::Relaxed) {
+        if let HostMsg::VideoFrame {
+            width,
+            height,
+            full_refresh,
+            tiles,
+            ..
+        } = msg
+        {
+            if *width > 0
+                && *height > 0
+                && tiles.len() == 1
+                && tiles[0].codec == CodecKind::H264
+                && tiles[0].x == 0
+                && tiles[0].y == 0
+                && !tiles[0].data.is_empty()
+            {
+                let annexb = &tiles[0].data;
+                let is_keyframe = *full_refresh || annexb_contains_keyframe(annexb);
+                let ts_us = session_start.elapsed().as_micros() as u32;
+                let packet = pack_h264_annexb_bytes(*width, *height, is_keyframe, ts_us, annexb);
+                *frames_in_window += 1;
+                if let Ok(mut guard) = shared.lock() {
+                    guard.width = *width;
+                    guard.height = *height;
+                    let elapsed = stat_window_start.elapsed().as_secs_f32();
+                    if elapsed >= 1.0 {
+                        guard.fps = (*frames_in_window as f32) / elapsed;
+                        *frames_in_window = 0;
+                        *stat_window_start = Instant::now();
+                    }
+                }
+                let _ = on_frame.send(InvokeResponseBody::Raw(packet));
+                return Ok(());
+            }
+        }
+    }
+
+    let update = frame_decoder.decode(msg)?;
+    *frames_in_window += 1;
+    apply_decoded_frame(
+        shared,
+        on_frame,
+        original_address,
+        update,
+        frames_in_window,
+        stat_window_start,
+    );
+    Ok(())
+}
+
 fn is_password_error(reason: &str) -> bool {
     let lower = reason.to_lowercase();
     lower.contains("contraseña")
@@ -508,6 +611,7 @@ async fn session_supervisor(
     shared: &Arc<Mutex<SharedSessionState>>,
     on_frame: &Channel<InvokeResponseBody>,
     audio_player: Arc<AudioPlayer>,
+    h264_passthrough: Arc<AtomicBool>,
 ) {
     let mut attempt: u32 = 0;
     let session_start = Instant::now();
@@ -530,6 +634,7 @@ async fn session_supervisor(
             on_frame,
             session_start,
             Arc::clone(&audio_player),
+            Arc::clone(&h264_passthrough),
             prebound_ep,
         )
         .await;
@@ -596,6 +701,10 @@ async fn session_supervisor(
                             Some(SessionCmd::SetAudioEnabled(en)) => {
                                 req.audio_enabled = en;
                                 audio_player.set_muted(!en);
+                            }
+                            Some(SessionCmd::SetH264Passthrough(en)) => {
+                                req.h264_passthrough = en;
+                                h264_passthrough.store(en, Ordering::Relaxed);
                             }
                             _ => {}
                         }
@@ -809,6 +918,7 @@ pub(crate) async fn punch_and_connect_quic(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_single_session(
     req: &mut ConnectRequest,
     cmd_rx: &mut mpsc::Receiver<SessionCmd>,
@@ -816,6 +926,7 @@ async fn run_single_session(
     on_frame: &Channel<InvokeResponseBody>,
     session_start: Instant,
     audio_player: Arc<AudioPlayer>,
+    h264_passthrough: Arc<AtomicBool>,
     prebound_endpoint: Option<Endpoint>,
 ) -> Result<SessionExit> {
     if let Some(target_id) = parse_numeric_id(&req.address) {
@@ -834,6 +945,7 @@ async fn run_single_session(
             on_frame,
             session_start,
             &audio_player,
+            &h264_passthrough,
         )
         .await;
     }
@@ -992,6 +1104,11 @@ async fn run_single_session(
                         audio_player.set_muted(!enabled);
                         write_msg(&mut ctrl_send, &ClientMsg::SetAudioEnabled(enabled)).await?;
                     }
+                    Some(SessionCmd::SetH264Passthrough(enabled)) => {
+                        req.h264_passthrough = enabled;
+                        h264_passthrough.store(enabled, Ordering::Relaxed);
+                        write_msg(&mut ctrl_send, &ClientMsg::RequestKeyframe).await?;
+                    }
                     Some(SessionCmd::LockWorkStation) => {
                         write_msg(&mut ctrl_send, &ClientMsg::LockWorkStation).await?;
                     }
@@ -1046,7 +1163,11 @@ async fn run_single_session(
                             guard.active_monitor = active_index;
                         }
                     }
-                    HostMsg::CursorShape(_) => {}
+                    HostMsg::CursorShape(kind) => {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.cursor = cursor_kind_to_css(kind).to_string();
+                        }
+                    }
                     HostMsg::AudioData(frame) => {
                         audio_player.push_frame(&frame);
                     }
@@ -1057,22 +1178,42 @@ async fn run_single_session(
             }
             video_msg = read_msg::<_, HostMsg>(&mut video_recv) => {
                 let msg = video_msg?;
-                let update = frame_decoder.decode(&msg)?;
-                frames_in_window += 1;
-                apply_decoded_frame(
+                handle_video_frame(
+                    &msg,
+                    &mut frame_decoder,
+                    &h264_passthrough,
                     shared,
                     on_frame,
                     &req.original_address,
-                    update,
+                    session_start,
                     &mut frames_in_window,
                     &mut stat_window_start,
-                );
+                )?;
             }
             _ = ping_ticker.tick() => {
                 let now_ms = session_start.elapsed().as_millis() as u64;
                 write_msg(&mut ctrl_send, &ClientMsg::Ping(now_ms)).await?;
             }
         }
+    }
+}
+
+/// Mapea una forma de cursor del protocolo (`CursorKind`) al nombre CSS estándar.
+pub fn cursor_kind_to_css(kind: CursorKind) -> &'static str {
+    match kind {
+        CursorKind::Default => "default",
+        CursorKind::Text => "text",
+        CursorKind::PointingHand => "pointer",
+        CursorKind::Crosshair => "crosshair",
+        CursorKind::Move => "move",
+        CursorKind::ResizeHorizontal => "ew-resize",
+        CursorKind::ResizeVertical => "ns-resize",
+        CursorKind::ResizeNeSw => "nesw-resize",
+        CursorKind::ResizeNwSe => "nwse-resize",
+        CursorKind::NotAllowed => "not-allowed",
+        CursorKind::Wait => "wait",
+        CursorKind::Progress => "progress",
+        CursorKind::Hidden => "none",
     }
 }
 
@@ -1092,4 +1233,31 @@ fn format_sha256(der: &[u8]) -> String {
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
         .join(":")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_all_cursor_kinds_to_standard_css() {
+        let cases = [
+            (CursorKind::Default, "default"),
+            (CursorKind::Text, "text"),
+            (CursorKind::PointingHand, "pointer"),
+            (CursorKind::Crosshair, "crosshair"),
+            (CursorKind::Move, "move"),
+            (CursorKind::ResizeHorizontal, "ew-resize"),
+            (CursorKind::ResizeVertical, "ns-resize"),
+            (CursorKind::ResizeNeSw, "nesw-resize"),
+            (CursorKind::ResizeNwSe, "nwse-resize"),
+            (CursorKind::NotAllowed, "not-allowed"),
+            (CursorKind::Wait, "wait"),
+            (CursorKind::Progress, "progress"),
+            (CursorKind::Hidden, "none"),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(cursor_kind_to_css(kind), expected);
+        }
+    }
 }
