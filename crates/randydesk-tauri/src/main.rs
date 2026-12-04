@@ -1,0 +1,181 @@
+//! Punto de entrada unificado de RandyDesk v2 (Tauri v2 GUI, servicio Windows SYSTEM, worker y CLI).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod access;
+mod audio;
+mod commands;
+mod config;
+mod decoder;
+mod file_transfer;
+mod host_service;
+mod keymap;
+mod presence;
+mod relay_session;
+mod session;
+mod state;
+mod tray;
+mod updater;
+
+use anyhow::Result;
+use state::AppState;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::{Manager, RunEvent, WindowEvent};
+
+fn init_logging() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+}
+
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].clone())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--service") {
+        init_logging();
+        return randydesk_host::win_service::run_windows_service();
+    }
+
+    if args.iter().any(|a| a == "--install-service") {
+        init_logging();
+        let host_id = arg_value(&args, "--host-id");
+        let source_dir = arg_value(&args, "--source-dir").map(PathBuf::from);
+        return randydesk_host::win_service::install_service_now(
+            host_id.as_deref(),
+            source_dir.as_deref(),
+        );
+    }
+
+    if args.iter().any(|a| a == "--uninstall-service") {
+        init_logging();
+        return randydesk_host::win_service::uninstall_service_now();
+    }
+
+    if args.iter().any(|a| a == "--apply-update") {
+        init_logging();
+        let target = arg_value(&args, "--target")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("falta --target en --apply-update"))?;
+        let wait_pid = arg_value(&args, "--wait-pid")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let reinstall_service = args.iter().any(|a| a == "--reinstall-service");
+        return updater::run_apply_update(&target, wait_pid, reinstall_service);
+    }
+
+    if let Some(cleanup_path) = arg_value(&args, "--cleanup-file") {
+        updater::run_cleanup_temp_file(PathBuf::from(cleanup_path));
+    }
+
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("no se pudo instalar el proveedor criptográfico ring"))?;
+
+    init_logging();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    if args.iter().any(|a| a == "--host-worker") {
+        return randydesk_host::win_service::run_host_worker(
+            runtime.handle(),
+            env!("CARGO_PKG_VERSION"),
+        );
+    }
+
+    let retry_ms = if arg_value(&args, "--cleanup-file").is_some() {
+        2500
+    } else {
+        0
+    };
+    let Some(_single_instance) = tray::acquire_single_instance_or_restore(retry_ms) else {
+        return Ok(());
+    };
+
+    let app_state = AppState::new(runtime.handle().clone());
+    let tray_stop = Arc::clone(&app_state.tray_stop);
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(app_state)
+        .setup(move |app| {
+            let handle = app.handle();
+            tray::setup_tray_and_restore_listener(handle, Arc::clone(&tray_stop), |app_handle| {
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    st.shutdown_all();
+                }
+                app_handle.exit(0);
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { .. } = event {
+                if let Some(st) = window.app_handle().try_state::<AppState>() {
+                    st.shutdown_all();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_host_info,
+            commands::copy_text,
+            commands::set_host_password,
+            commands::set_host_port,
+            commands::toggle_host_running,
+            commands::install_or_update_service,
+            commands::start_system_service,
+            commands::uninstall_system_service,
+            commands::relaunch_as_admin,
+            commands::list_hosts,
+            commands::save_host,
+            commands::delete_host,
+            commands::toggle_favorite,
+            commands::get_presence,
+            commands::get_settings,
+            commands::save_relay_url,
+            commands::get_access_me,
+            commands::save_access_key,
+            commands::clear_access_key,
+            commands::admin_list_users,
+            commands::admin_create_user,
+            commands::admin_patch_user,
+            commands::admin_delete_user,
+            commands::admin_update_policy,
+            commands::get_update_state,
+            commands::check_update_now,
+            commands::apply_update_now,
+            commands::open_session,
+            commands::close_session,
+            commands::get_session_state,
+            commands::send_mouse_event,
+            commands::send_wheel_event,
+            commands::send_key_event,
+            commands::update_session_settings,
+            commands::send_special_action,
+            commands::list_remote_files,
+            commands::download_remote_file,
+            commands::upload_remote_file,
+        ])
+        .build(tauri::generate_context!())
+        .map_err(|e| anyhow::anyhow!("error construyendo aplicación Tauri: {e}"))?;
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(st) = app_handle.try_state::<AppState>() {
+                st.shutdown_all();
+            }
+        }
+    });
+
+    Ok(())
+}

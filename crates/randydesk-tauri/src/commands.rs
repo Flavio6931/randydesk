@@ -1,0 +1,787 @@
+//! Comandos IPC de Tauri v2 para host/servicio, equipos, presencia, roles, updater y sesiones remotas.
+
+use crate::access::{
+    api_create_user, api_delete_user, api_patch_user, api_update_policy, fetch_admin_users,
+    fetch_me, AccessIdentityDto, AccessPolicy, AdminUsersResp, CreateUserResp, PatchUserResp,
+};
+use crate::config::{
+    display_address, load_host_thumbnail_data_url, load_hosts, normalize_address, save_hosts,
+    save_settings, SavedHost,
+};
+use crate::file_transfer::RemoteFileEntryDto;
+use crate::host_service::HostInfoDto;
+use crate::keymap::{map_dom_key_event, map_js_mouse_button};
+use crate::presence::fetch_presence;
+use crate::session::{parse_codec, ConnectRequest, SessionCmd, SessionStateDto};
+use crate::state::AppState;
+use crate::updater::UpdateStateDto;
+use arboard::Clipboard;
+use randydesk_proto::{
+    normalize_relay_ws_url, CodecKind, InputEvent, StreamSettings, DEFAULT_RELAY_URL,
+};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::time::Duration;
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_dialog::DialogExt;
+use tokio::sync::oneshot;
+
+/// Equipo guardado expuesto por `list_hosts`.
+#[derive(Debug, Clone, Serialize)]
+pub struct HostItemDto {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub display_address: String,
+    pub favorite: bool,
+    pub color_idx: u8,
+    pub last_connected: u64,
+    pub codec: CodecKind,
+    pub quality: u8,
+    pub fps: u8,
+    pub thumbnail_data_url: Option<String>,
+}
+
+/// Ajustes globales expuestos por `get_settings`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingsDto {
+    pub relay_url: String,
+    pub relay_disabled: bool,
+    pub default_relay_url: String,
+    pub version: String,
+}
+
+/// Resultado de actualizar la URL del servidor Relay.
+#[derive(Debug, Clone, Serialize)]
+pub struct SaveRelayResultDto {
+    pub message: String,
+    pub relay_disabled: bool,
+    pub relay_url: String,
+}
+
+/// Resultado de `open_session`.
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenSessionResp {
+    pub session_id: String,
+}
+
+/// Resultado de `download_remote_file`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadFileResp {
+    pub saved_to: String,
+}
+
+/// Resultado de `upload_remote_file`.
+#[derive(Debug, Clone, Serialize)]
+pub struct UploadFileResp {
+    pub uploaded: String,
+}
+
+// ========================= Host / Servicio SYSTEM =========================
+
+/// Devuelve el estado vivo del host local y del servicio Windows `SYSTEM`.
+#[tauri::command]
+pub fn get_host_info(state: State<'_, AppState>) -> Result<HostInfoDto, String> {
+    let mut host = state
+        .host
+        .lock()
+        .map_err(|_| "Controlador de host bloqueado".to_string())?;
+    Ok(host.snapshot())
+}
+
+/// Copia texto al portapapeles local de Windows.
+#[tauri::command]
+pub fn copy_text(text: String) -> Result<(), String> {
+    let mut cb = Clipboard::new().map_err(|e| format!("No se pudo abrir el portapapeles: {e}"))?;
+    cb.set_text(text)
+        .map_err(|e| format!("No se pudo copiar al portapapeles: {e}"))
+}
+
+/// Configura o limpia la contraseña opcional (PIN) del equipo local.
+#[tauri::command]
+pub fn set_host_password(state: State<'_, AppState>, password: String) -> Result<(), String> {
+    let mut host = state
+        .host
+        .lock()
+        .map_err(|_| "Controlador de host bloqueado".to_string())?;
+    host.set_password(password)
+}
+
+/// Actualiza el puerto UDP QUIC de recepción local.
+#[tauri::command]
+pub fn set_host_port(state: State<'_, AppState>, port: u16) -> Result<(), String> {
+    let mut host = state
+        .host
+        .lock()
+        .map_err(|_| "Controlador de host bloqueado".to_string())?;
+    host.set_port(port)
+}
+
+/// Inicia o pausa la recepción remota en este equipo.
+#[tauri::command]
+pub fn toggle_host_running(state: State<'_, AppState>, run: bool) -> Result<(), String> {
+    let mut host = state
+        .host
+        .lock()
+        .map_err(|_| "Controlador de host bloqueado".to_string())?;
+    host.toggle_running(run)
+}
+
+/// Instala o actualiza el servicio Windows `SYSTEM` (bajo demanda con soporte UAC/SAS).
+#[tauri::command]
+pub fn install_or_update_service(state: State<'_, AppState>) -> Result<(), String> {
+    let mut host = state
+        .host
+        .lock()
+        .map_err(|_| "Controlador de host bloqueado".to_string())?;
+    host.install_or_update_service()
+}
+
+/// Inicia el servicio `SYSTEM` instalado bajo demanda sin pedir UAC.
+#[tauri::command]
+pub fn start_system_service(state: State<'_, AppState>) -> Result<(), String> {
+    let mut host = state
+        .host
+        .lock()
+        .map_err(|_| "Controlador de host bloqueado".to_string())?;
+    host.start_system_service()
+}
+
+/// Desinstala el servicio Windows `SYSTEM`.
+#[tauri::command]
+pub fn uninstall_system_service(state: State<'_, AppState>) -> Result<(), String> {
+    let mut host = state
+        .host
+        .lock()
+        .map_err(|_| "Controlador de host bloqueado".to_string())?;
+    host.uninstall_system_service()
+}
+
+/// Relanza RandyDesk con privilegios de Administrador y cierra la instancia actual.
+#[tauri::command]
+pub fn relaunch_as_admin(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    randydesk_host::input::relaunch_as_admin().map_err(|e| format!("{e}"))?;
+    state.shutdown_all();
+    app.exit(0);
+    Ok(())
+}
+
+// ========================= Equipos & Presencia =========================
+
+/// Lista los equipos guardados con su dirección legible y miniatura JPEG en Data URL.
+#[tauri::command]
+pub fn list_hosts() -> Vec<HostItemDto> {
+    load_hosts()
+        .into_iter()
+        .map(|h| {
+            let disp = display_address(&h.address);
+            let thumb = load_host_thumbnail_data_url(&h.address);
+            HostItemDto {
+                id: h.id,
+                name: h.name,
+                address: h.address,
+                display_address: disp,
+                favorite: h.favorite,
+                color_idx: h.color_idx,
+                last_connected: h.last_connected,
+                codec: h.codec,
+                quality: h.quality,
+                fps: h.fps,
+                thumbnail_data_url: thumb,
+            }
+        })
+        .collect()
+}
+
+/// Crea o actualiza un equipo en `hosts.json`.
+#[tauri::command]
+pub fn save_host(
+    id: Option<String>,
+    name: String,
+    address: String,
+    color_idx: u8,
+) -> Result<(), String> {
+    let trimmed_addr = address.trim();
+    if trimmed_addr.is_empty() {
+        return Err("Ingresa un ID de 9 dígitos o una IP local válida.".to_string());
+    }
+    let normalized = normalize_address(trimmed_addr);
+    let label = if name.trim().is_empty() {
+        display_address(&normalized)
+    } else {
+        name.trim().to_string()
+    };
+
+    let mut hosts = load_hosts();
+    let target_id = id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(existing_id) = target_id {
+        if let Some(h) = hosts.iter_mut().find(|h| h.id == existing_id) {
+            h.name = label;
+            h.address = normalized;
+            h.color_idx = color_idx % 7;
+            return save_hosts(&hosts).map_err(|e| format!("{e}"));
+        }
+    }
+
+    if let Some(h) = hosts.iter_mut().find(|h| h.address == normalized) {
+        h.name = label;
+        h.color_idx = color_idx % 7;
+    } else {
+        let mut created = SavedHost::new(label, normalized);
+        created.color_idx = color_idx % 7;
+        hosts.push(created);
+    }
+    save_hosts(&hosts).map_err(|e| format!("{e}"))
+}
+
+/// Elimina un equipo guardado por dirección normalizada.
+#[tauri::command]
+pub fn delete_host(address: String) -> Result<(), String> {
+    let normalized = normalize_address(&address);
+    let mut hosts = load_hosts();
+    hosts.retain(|h| h.address != normalized && h.address != address);
+    save_hosts(&hosts).map_err(|e| format!("{e}"))
+}
+
+/// Alterna el marcador de favorito de un equipo guardado.
+#[tauri::command]
+pub fn toggle_favorite(address: String) -> Result<(), String> {
+    let normalized = normalize_address(&address);
+    let mut hosts = load_hosts();
+    if let Some(h) = hosts
+        .iter_mut()
+        .find(|h| h.address == normalized || h.address == address)
+    {
+        h.favorite = !h.favorite;
+        save_hosts(&hosts).map_err(|e| format!("{e}"))?;
+    }
+    Ok(())
+}
+
+/// Consulta el estado Online/Offline de una lista de direcciones/IDs contra el servidor Relay.
+#[tauri::command]
+pub async fn get_presence(
+    state: State<'_, AppState>,
+    addresses: Vec<String>,
+) -> Result<HashMap<String, bool>, String> {
+    let (relay_url, access_key) = {
+        let s = state
+            .settings
+            .lock()
+            .map_err(|_| "Ajustes bloqueados".to_string())?;
+        (s.normalized_relay_url(), s.trimmed_access_key())
+    };
+    Ok(fetch_presence(relay_url.as_deref(), access_key.as_deref(), &addresses).await)
+}
+
+// ========================= Ajustes & Relay =========================
+
+/// Devuelve la configuración de servidor Relay y la versión actual de la aplicación.
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> Result<SettingsDto, String> {
+    let s = state
+        .settings
+        .lock()
+        .map_err(|_| "Ajustes bloqueados".to_string())?;
+    Ok(SettingsDto {
+        relay_url: s.relay_url.clone(),
+        relay_disabled: s.relay_disabled,
+        default_relay_url: DEFAULT_RELAY_URL.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    })
+}
+
+/// Valida, guarda y aplica una nueva URL de servidor Relay (vacía = modo solo LAN).
+#[tauri::command]
+pub fn save_relay_url(
+    state: State<'_, AppState>,
+    relay_url: String,
+) -> Result<SaveRelayResultDto, String> {
+    let trimmed = relay_url.trim();
+    let (next_url, disabled, message) = if trimmed.is_empty() {
+        (
+            String::new(),
+            true,
+            "Relay desactivado (modo solo LAN).".to_string(),
+        )
+    } else {
+        let Some(norm) = normalize_relay_ws_url(trimmed) else {
+            return Err("URL inválida: usa wss://... o ws://...".to_string());
+        };
+        (norm, false, "Servidor Relay actualizado.".to_string())
+    };
+
+    let normalized_for_host = {
+        let mut s = state
+            .settings
+            .lock()
+            .map_err(|_| "Ajustes bloqueados".to_string())?;
+        s.relay_url = next_url.clone();
+        s.relay_disabled = disabled;
+        save_settings(&s).map_err(|e| format!("{e}"))?;
+        s.normalized_relay_url()
+    };
+
+    if let Ok(mut host) = state.host.lock() {
+        host.set_relay_url(normalized_for_host);
+    }
+
+    Ok(SaveRelayResultDto {
+        message,
+        relay_disabled: disabled,
+        relay_url: next_url,
+    })
+}
+
+// ========================= Roles y Acceso (Cloudflare AccessControlDO) =========================
+
+fn read_relay_and_key(state: &State<'_, AppState>) -> Result<(Option<String>, Option<String>), String> {
+    let s = state
+        .settings
+        .lock()
+        .map_err(|_| "Ajustes bloqueados".to_string())?;
+    Ok((s.normalized_relay_url(), s.trimmed_access_key()))
+}
+
+fn require_access_key(state: &State<'_, AppState>) -> Result<(Option<String>, String), String> {
+    let (relay_url, key_opt) = read_relay_and_key(state)?;
+    let key = key_opt.ok_or_else(|| "Configura tu clave Senior primero.".to_string())?;
+    Ok((relay_url, key))
+}
+
+/// Consulta `GET /api/me` para validar el rol actual (`senior` / `junior` / sin clave).
+#[tauri::command]
+pub async fn get_access_me(state: State<'_, AppState>) -> Result<AccessIdentityDto, String> {
+    let (relay_url, access_key) = read_relay_and_key(&state)?;
+    let has_saved = access_key.is_some();
+    if relay_url.is_none() {
+        return Ok(AccessIdentityDto::local_only(has_saved));
+    }
+    let id = fetch_me(relay_url.as_deref(), access_key.as_deref()).await?;
+    Ok(AccessIdentityDto::from_identity(id, has_saved))
+}
+
+/// Guarda la clave personal en `settings.json` y la valida contra `GET /api/me`.
+#[tauri::command]
+pub async fn save_access_key(
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<AccessIdentityDto, String> {
+    let cleaned = key.trim().to_string();
+    let relay_url = {
+        let mut s = state
+            .settings
+            .lock()
+            .map_err(|_| "Ajustes bloqueados".to_string())?;
+        s.access_key = cleaned.clone();
+        save_settings(&s).map_err(|e| format!("{e}"))?;
+        s.normalized_relay_url()
+    };
+    let has_saved = !cleaned.is_empty();
+    if relay_url.is_none() {
+        return Ok(AccessIdentityDto::local_only(has_saved));
+    }
+    let key_ref = if has_saved {
+        Some(cleaned.as_str())
+    } else {
+        None
+    };
+    let id = fetch_me(relay_url.as_deref(), key_ref).await?;
+    Ok(AccessIdentityDto::from_identity(id, has_saved))
+}
+
+/// Elimina la clave personal guardada en `settings.json` y refresca la identidad anónima.
+#[tauri::command]
+pub async fn clear_access_key(state: State<'_, AppState>) -> Result<AccessIdentityDto, String> {
+    let relay_url = {
+        let mut s = state
+            .settings
+            .lock()
+            .map_err(|_| "Ajustes bloqueados".to_string())?;
+        s.access_key.clear();
+        save_settings(&s).map_err(|e| format!("{e}"))?;
+        s.normalized_relay_url()
+    };
+    if relay_url.is_none() {
+        return Ok(AccessIdentityDto::local_only(false));
+    }
+    let id = fetch_me(relay_url.as_deref(), None).await?;
+    Ok(AccessIdentityDto::from_identity(id, false))
+}
+
+/// Lista usuarios autorizados y política global (solo rol `senior`).
+#[tauri::command]
+pub async fn admin_list_users(state: State<'_, AppState>) -> Result<AdminUsersResp, String> {
+    let (relay_url, key) = require_access_key(&state)?;
+    fetch_admin_users(relay_url.as_deref(), &key).await
+}
+
+/// Crea una nueva clave `senior` o `junior` (aleatoria o personalizada).
+#[tauri::command]
+pub async fn admin_create_user(
+    state: State<'_, AppState>,
+    label: String,
+    role: String,
+    custom_key: Option<String>,
+) -> Result<CreateUserResp, String> {
+    let clean_label = label.trim();
+    if clean_label.is_empty() {
+        return Err("Ingresa un nombre para la clave.".to_string());
+    }
+    let (relay_url, key) = require_access_key(&state)?;
+    api_create_user(
+        relay_url.as_deref(),
+        &key,
+        clean_label,
+        role.trim(),
+        custom_key.as_deref(),
+    )
+    .await
+}
+
+/// Revoca, reactiva o cambia el rol de un usuario existente.
+#[tauri::command]
+pub async fn admin_patch_user(
+    state: State<'_, AppState>,
+    id: String,
+    active: Option<bool>,
+    role: Option<String>,
+) -> Result<PatchUserResp, String> {
+    let (relay_url, key) = require_access_key(&state)?;
+    api_patch_user(
+        relay_url.as_deref(),
+        &key,
+        id.trim(),
+        active,
+        role.as_deref(),
+    )
+    .await
+}
+
+/// Elimina permanentemente un usuario autorizado.
+#[tauri::command]
+pub async fn admin_delete_user(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let (relay_url, key) = require_access_key(&state)?;
+    api_delete_user(relay_url.as_deref(), &key, id.trim()).await
+}
+
+/// Actualiza la política global de autenticación de clientes y hosts.
+#[tauri::command]
+pub async fn admin_update_policy(
+    state: State<'_, AppState>,
+    require_client_auth: bool,
+    require_host_auth: bool,
+) -> Result<AccessPolicy, String> {
+    let (relay_url, key) = require_access_key(&state)?;
+    let policy = AccessPolicy {
+        require_client_auth,
+        require_host_auth,
+    };
+    api_update_policy(relay_url.as_deref(), &key, &policy).await
+}
+
+// ========================= Actualizador en vivo =========================
+
+/// Devuelve el estado actual del ciclo de actualización desde GitHub Releases.
+#[tauri::command]
+pub fn get_update_state(state: State<'_, AppState>) -> UpdateStateDto {
+    state.updater.snapshot()
+}
+
+/// Dispara una comprobación inmediata de nuevas versiones.
+#[tauri::command]
+pub fn check_update_now(state: State<'_, AppState>, silent: bool) {
+    state.updater.check_now(silent);
+}
+
+/// Descarga, verifica y aplica la actualización disponible cerrando la instancia actual.
+#[tauri::command]
+pub fn apply_update_now(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let reinstall_service = state
+        .host
+        .lock()
+        .map(|mut h| h.is_service_installed())
+        .unwrap_or(false);
+    let app_clone = app.clone();
+    state.updater.apply_now(reinstall_service, move || {
+        if let Some(st) = app_clone.try_state::<AppState>() {
+            st.shutdown_all();
+        }
+        app_clone.exit(0);
+    })
+}
+
+// ========================= Sesiones Remotas =========================
+
+/// Abre una sesión remota y comienza a transmitir parches binarios RGBA sobre `on_frame`.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn open_session(
+    state: State<'_, AppState>,
+    address: String,
+    title: String,
+    password: String,
+    codec: String,
+    quality: u8,
+    fps: u8,
+    on_frame: Channel<InvokeResponseBody>,
+) -> Result<OpenSessionResp, String> {
+    let normalized = normalize_address(&address);
+    let expected_fingerprint = load_hosts()
+        .into_iter()
+        .find(|h| h.address == normalized)
+        .and_then(|h| h.fingerprint_sha256);
+
+    let (relay_url, access_key) = read_relay_and_key(&state)?;
+    let req = ConnectRequest {
+        original_address: normalized.clone(),
+        address: normalized,
+        password,
+        expected_fingerprint,
+        relay_url,
+        access_key,
+        settings: StreamSettings {
+            codec: parse_codec(&codec),
+            jpeg_quality: quality.clamp(35, 95),
+            target_fps: fps.clamp(5, 60),
+        },
+        stream_scale: 100,
+        monitor_index: 0,
+        audio_enabled: true,
+    };
+
+    let session_id = state.sessions.open_session(req, title, on_frame)?;
+    Ok(OpenSessionResp { session_id })
+}
+
+/// Cierra una sesión remota activa y guarda su última miniatura JPEG.
+#[tauri::command]
+pub fn close_session(state: State<'_, AppState>, session_id: String) {
+    state.sessions.close_session(&session_id);
+}
+
+/// Devuelve el estado y métricas vivas de una sesión remota.
+#[tauri::command]
+pub fn get_session_state(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<SessionStateDto, String> {
+    state.sessions.get_state(&session_id)
+}
+
+/// Inyecta un evento de puntero (`move`, `down`, `up`) con coordenadas normalizadas `[0..1]`.
+#[tauri::command]
+pub fn send_mouse_event(
+    state: State<'_, AppState>,
+    session_id: String,
+    kind: String,
+    x: f32,
+    y: f32,
+    button: u8,
+) -> Result<(), String> {
+    let x_norm = x.clamp(0.0, 1.0);
+    let y_norm = y.clamp(0.0, 1.0);
+    match kind.as_str() {
+        "move" => state
+            .sessions
+            .send_input(&session_id, InputEvent::MouseMove { x_norm, y_norm }),
+        "down" | "up" => {
+            let _ = state
+                .sessions
+                .send_input(&session_id, InputEvent::MouseMove { x_norm, y_norm });
+            if let Some(btn) = map_js_mouse_button(button) {
+                state.sessions.send_input(
+                    &session_id,
+                    InputEvent::MouseButton {
+                        button: btn,
+                        down: kind == "down",
+                    },
+                )?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Inyecta un evento de rueda del ratón vertical/horizontal.
+#[tauri::command]
+pub fn send_wheel_event(
+    state: State<'_, AppState>,
+    session_id: String,
+    delta_x: f32,
+    delta_y: f32,
+) -> Result<(), String> {
+    let dx = delta_x.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    let dy = delta_y.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    state
+        .sessions
+        .send_input(&session_id, InputEvent::MouseWheel { delta_x: dx, delta_y: dy })
+}
+
+/// Inyecta una tecla física o carácter Unicode (`ñ`, tildes) desde un evento DOM.
+#[tauri::command]
+pub fn send_key_event(
+    state: State<'_, AppState>,
+    session_id: String,
+    code: String,
+    key: String,
+    down: bool,
+) -> Result<(), String> {
+    if let Some(ev) = map_dom_key_event(&code, &key, down) {
+        state.sessions.send_input(&session_id, ev)?;
+    }
+    Ok(())
+}
+
+/// Actualiza en vivo códec, calidad, FPS, escala de transmisión, monitor y audio de la sesión.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn update_session_settings(
+    state: State<'_, AppState>,
+    session_id: String,
+    codec: String,
+    quality: u8,
+    fps: u8,
+    scale_pct: u8,
+    monitor: Option<u8>,
+    audio_enabled: bool,
+    audio_volume: f32,
+) -> Result<(), String> {
+    let tx = state.sessions.cmd_sender(&session_id)?;
+    let _ = tx.try_send(SessionCmd::UpdateSettings(StreamSettings {
+        codec: parse_codec(&codec),
+        jpeg_quality: quality.clamp(35, 95),
+        target_fps: fps.clamp(5, 60),
+    }));
+    let _ = tx.try_send(SessionCmd::SetStreamScale(scale_pct.clamp(50, 100)));
+    if let Some(idx) = monitor {
+        let _ = tx.try_send(SessionCmd::SelectMonitor(idx));
+    }
+    let vol_pct = if audio_volume <= 1.0 {
+        (audio_volume.clamp(0.0, 1.0) * 100.0).round() as u8
+    } else {
+        audio_volume.clamp(0.0, 100.0).round() as u8
+    };
+    state
+        .sessions
+        .set_audio_local(&session_id, audio_enabled, vol_pct);
+    let _ = tx.try_send(SessionCmd::SetAudioEnabled(audio_enabled));
+    Ok(())
+}
+
+/// Envía una acción especial remota (`sas`, `lock`, `taskmgr`, `win`, `keyframe`, `clipboard_*`).
+#[tauri::command]
+pub fn send_special_action(
+    state: State<'_, AppState>,
+    session_id: String,
+    action: String,
+) -> Result<(), String> {
+    state.sessions.send_special_action(&session_id, &action)
+}
+
+/// Lista archivos y carpetas de una ruta remota (vacío = escritorio remoto por defecto).
+#[tauri::command]
+pub async fn list_remote_files(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<Vec<RemoteFileEntryDto>, String> {
+    let tx = state.sessions.cmd_sender(&session_id)?;
+    let (reply_tx, reply_rx) = oneshot::channel();
+    tx.send(SessionCmd::ListFiles {
+        path,
+        reply: reply_tx,
+    })
+    .await
+    .map_err(|_| "Sesión remota cerrada".to_string())?;
+
+    tokio::time::timeout(Duration::from_secs(15), reply_rx)
+        .await
+        .map_err(|_| "Tiempo de espera agotado al listar archivos remotos".to_string())?
+        .map_err(|_| "Canal de respuesta cerrado".to_string())?
+}
+
+/// Pide carpeta local al usuario y descarga el archivo remoto cifrado en bloques de `128 KiB`.
+#[tauri::command]
+pub async fn download_remote_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    remote_path: String,
+) -> Result<DownloadFileResp, String> {
+    let (pick_tx, pick_rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Seleccionar carpeta de destino")
+        .pick_folder(move |folder| {
+            let _ = pick_tx.send(folder);
+        });
+
+    let picked = pick_rx
+        .await
+        .map_err(|_| "No se pudo abrir el selector de carpeta".to_string())?
+        .ok_or_else(|| "Descarga cancelada por el usuario".to_string())?;
+
+    let local_dir = picked
+        .into_path()
+        .map_err(|e| format!("Ruta local inválida: {e}"))?;
+
+    let tx = state.sessions.cmd_sender(&session_id)?;
+    let (reply_tx, reply_rx) = oneshot::channel();
+    tx.send(SessionCmd::DownloadFile {
+        remote_path,
+        local_dir,
+        reply: reply_tx,
+    })
+    .await
+    .map_err(|_| "Sesión remota cerrada".to_string())?;
+
+    let saved_to = reply_rx
+        .await
+        .map_err(|_| "Transferencia interrumpida".to_string())??;
+    Ok(DownloadFileResp { saved_to })
+}
+
+/// Pide un archivo local al usuario y lo sube cifrado hacia `remote_dir`.
+#[tauri::command]
+pub async fn upload_remote_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    remote_dir: String,
+) -> Result<UploadFileResp, String> {
+    let (pick_tx, pick_rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Seleccionar archivo para subir al equipo remoto")
+        .pick_file(move |file| {
+            let _ = pick_tx.send(file);
+        });
+
+    let picked = pick_rx
+        .await
+        .map_err(|_| "No se pudo abrir el selector de archivo".to_string())?
+        .ok_or_else(|| "Subida cancelada por el usuario".to_string())?;
+
+    let local_path = picked
+        .into_path()
+        .map_err(|e| format!("Ruta de archivo inválida: {e}"))?;
+
+    let tx = state.sessions.cmd_sender(&session_id)?;
+    let (reply_tx, reply_rx) = oneshot::channel();
+    tx.send(SessionCmd::UploadFile {
+        local_path,
+        remote_dir,
+        reply: reply_tx,
+    })
+    .await
+    .map_err(|_| "Sesión remota cerrada".to_string())?;
+
+    let uploaded = reply_rx
+        .await
+        .map_err(|_| "Transferencia interrumpida".to_string())??;
+    Ok(UploadFileResp { uploaded })
+}

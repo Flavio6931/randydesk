@@ -1,0 +1,174 @@
+/**
+ * Tipos del contrato IPC entre el frontend React y el backend Tauri v2 (`randydesk-tauri`).
+ */
+
+export type CodecKind = 'Jpeg' | 'H264' | 'Lz4Rgba';
+
+export type ServiceStatus = 'running' | 'stopped' | 'pending' | 'not_installed';
+
+export interface HostInfo {
+  running: boolean;
+  host_id: string;
+  formatted_id: string;
+  port: number;
+  lan_ip: string | null;
+  tailscale_ip: string | null;
+  relay_url: string | null;
+  relay_connected: boolean;
+  fingerprint_sha256: string;
+  active_clients: number;
+  has_password: boolean;
+  is_elevated: boolean;
+  is_system: boolean;
+  service_status: ServiceStatus;
+  service_on_demand: boolean;
+  service_needs_update: boolean;
+  status_msg: string | null;
+}
+
+export interface SavedHost {
+  id: string;
+  name: string;
+  address: string;
+  display_address: string;
+  favorite: boolean;
+  color_idx: number;
+  last_connected: number;
+  codec: CodecKind;
+  quality: number;
+  fps: number;
+  thumbnail_data_url: string | null;
+}
+
+export interface AppSettings {
+  relay_url: string;
+  relay_disabled: boolean;
+  default_relay_url: string;
+  version: string;
+}
+
+export interface SaveRelayResult {
+  message: string;
+  relay_disabled: boolean;
+  relay_url: string;
+}
+
+export type AccessRole = 'senior' | 'junior';
+
+export interface AccessIdentity {
+  authenticated: boolean;
+  revoked: boolean;
+  role: AccessRole | null;
+  label: string | null;
+  can_control: boolean;
+  is_senior: boolean;
+  require_client_auth: boolean;
+  require_host_auth: boolean;
+  has_saved_key: boolean;
+}
+
+export interface ManagedUser {
+  id: string;
+  label: string;
+  role: AccessRole;
+  active: boolean;
+  last_used_at: number | null;
+}
+
+export interface AccessPolicy {
+  require_client_auth: boolean;
+  require_host_auth: boolean;
+}
+
+export interface AdminListUsersResult {
+  users: ManagedUser[];
+  policy: AccessPolicy;
+}
+
+export interface AdminCreateUserResult {
+  user: ManagedUser;
+  access_key: string;
+}
+
+export type UpdateStateKind =
+  | 'checking'
+  | 'idle'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'applying'
+  | 'error';
+
+export interface UpdateState {
+  kind: UpdateStateKind;
+  version?: string;
+  percent?: number;
+  error?: string;
+  mandatory: boolean;
+}
+
+export type SessionStatus =
+  | 'connecting'
+  | 'connected'
+  | 'auth_required'
+  | 'reconnecting'
+  | 'disconnected';
+
+export interface MonitorInfo {
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
+export interface SessionState {
+  status: SessionStatus;
+  host_name: string;
+  error?: string | null;
+  transport: string;
+  rtt_ms: number | null;
+  fps: number;
+  width: number;
+  height: number;
+  monitors: MonitorInfo[];
+  active_monitor: number;
+}
+
+export type SpecialAction =
+  | 'sas'
+  | 'lock'
+  | 'taskmgr'
+  | 'win'
+  | 'keyframe'
+  | 'clipboard_send'
+  | 'clipboard_fetch';
+
+export interface RemoteFileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface SessionTabItem {
+  sessionId: string;
+  address: string;
+  title: string;
+  codec: CodecKind;
+  quality: number;
+  fps: number;
+  status: SessionStatus;
+  transport: string;
+  rttMs: number | null;
+}
+
+export type NavSection = 'hosts' | 'access' | 'settings';
+
+export type ToastKind = 'info' | 'success' | 'warning' | 'error';
+
+export interface ToastItem {
+  id: number;
+  kind: ToastKind;
+  message: string;
+}

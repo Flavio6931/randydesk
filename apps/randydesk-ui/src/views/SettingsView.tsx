@@ -1,0 +1,614 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Globe,
+  Server,
+  Shield,
+  Copy,
+  Check,
+  Eye,
+  EyeOff,
+  Power,
+  Wrench,
+  Play,
+  Trash2,
+  RotateCcw,
+  KeyRound,
+  Cpu,
+  Wifi,
+  BookOpen,
+  Lock,
+} from 'lucide-react';
+import type { AppSettings, HostInfo, ToastKind } from '../types/randydesk';
+import {
+  copyText,
+  installOrUpdateService,
+  relaunchAsAdmin,
+  saveRelayUrl,
+  setHostPassword,
+  setHostPort,
+  startSystemService,
+  toggleHostRunning,
+  uninstallSystemService,
+} from '../lib/tauri';
+import { extractErrorMessage } from '../lib/format';
+
+interface SettingsViewProps {
+  hostInfo: HostInfo | null;
+  settings: AppSettings | null;
+  onRefreshAll: () => Promise<void>;
+  onToast: (kind: ToastKind, message: string) => void;
+}
+
+/** Vista Ajustes: Servidor Relay (Internet), Servicio Windows SYSTEM y Guía rápida. */
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  hostInfo,
+  settings,
+  onRefreshAll,
+  onToast,
+}) => {
+  const [relayInput, setRelayInput] = useState('');
+  const [savingRelay, setSavingRelay] = useState(false);
+  const [relayFeedback, setRelayFeedback] = useState<string | null>(null);
+
+  const [pinInput, setPinInput] = useState('');
+  const [showPin, setShowPin] = useState(false);
+  const [savingPin, setSavingPin] = useState(false);
+
+  const [portInput, setPortInput] = useState('21118');
+  const [savingPort, setSavingPort] = useState(false);
+
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (settings) {
+      setRelayInput(settings.relay_url || '');
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    if (hostInfo?.port) {
+      setPortInput(String(hostInfo.port));
+    }
+  }, [hostInfo?.port]);
+
+  const handleCopyValue = async (key: string, value: string | null | undefined, label: string) => {
+    if (!value) return;
+    await copyText(value);
+    setCopiedField(key);
+    onToast('success', `${label} copiado al portapapeles.`);
+    window.setTimeout(() => setCopiedField(null), 1800);
+  };
+
+  const handleSaveRelay = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingRelay(true);
+    setRelayFeedback(null);
+    try {
+      const res = await saveRelayUrl(relayInput.trim());
+      setRelayFeedback(res.message);
+      onToast('success', res.message);
+      await onRefreshAll();
+    } catch (err) {
+      onToast('error', `Error al guardar Relay: ${extractErrorMessage(err)}`);
+    } finally {
+      setSavingRelay(false);
+    }
+  };
+
+  const handleSavePin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingPin(true);
+    try {
+      await setHostPassword(pinInput);
+      setPinInput('');
+      onToast(
+        'success',
+        pinInput.trim()
+          ? 'Contraseña / PIN de recepción actualizado.'
+          : 'PIN eliminado: este equipo acepta conexiones sin contraseña local.'
+      );
+      await onRefreshAll();
+    } catch (err) {
+      onToast('error', extractErrorMessage(err));
+    } finally {
+      setSavingPin(false);
+    }
+  };
+
+  const handleClearPin = async () => {
+    setSavingPin(true);
+    try {
+      await setHostPassword('');
+      setPinInput('');
+      onToast('info', 'PIN eliminado de este equipo.');
+      await onRefreshAll();
+    } catch (err) {
+      onToast('error', extractErrorMessage(err));
+    } finally {
+      setSavingPin(false);
+    }
+  };
+
+  const handleSavePort = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = Number(portInput);
+    if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+      onToast('warning', 'Ingresa un puerto válido entre 1024 y 65535.');
+      return;
+    }
+    setSavingPort(true);
+    try {
+      await setHostPort(parsed);
+      onToast('success', `Puerto local QUIC actualizado a ${parsed}.`);
+      await onRefreshAll();
+    } catch (err) {
+      onToast('error', extractErrorMessage(err));
+    } finally {
+      setSavingPort(false);
+    }
+  };
+
+  const runServiceAction = async (
+    key: string,
+    fn: () => Promise<void>,
+    successMsg: string
+  ) => {
+    setBusyAction(key);
+    try {
+      await fn();
+      onToast('success', successMsg);
+      await onRefreshAll();
+    } catch (err) {
+      onToast('error', extractErrorMessage(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const serviceStatusBadge = (() => {
+    switch (hostInfo?.service_status) {
+      case 'running':
+        return {
+          text: 'En ejecución',
+          cls: 'bg-[#10B981]/15 text-[#6EE7B7] border-[#10B981]/30',
+        };
+      case 'pending':
+        return {
+          text: 'Pendiente',
+          cls: 'bg-[#F59E0B]/15 text-[#FCD34D] border-[#F59E0B]/30',
+        };
+      case 'stopped':
+        return {
+          text: 'Detenido',
+          cls: 'bg-[#1B202C] text-[#9BA6B8] border-[#2A3347]',
+        };
+      default:
+        return {
+          text: 'No instalado',
+          cls: 'bg-[#EF4444]/10 text-[#FCA5A5] border-[#EF4444]/25',
+        };
+    }
+  })();
+
+  return (
+    <div className="flex-1 overflow-y-auto p-6 space-y-5">
+      <div>
+        <h1 className="text-[18px] font-semibold text-white tracking-tight">Ajustes</h1>
+        <p className="text-[12.5px] text-[#8B949E]">
+          Configura el servidor Relay de Internet, el servicio Windows SYSTEM y la seguridad de este equipo.
+        </p>
+      </div>
+
+      {/* Grid de 2 columnas */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start">
+        {/* Columna 1: Servidor Relay (Internet) */}
+        <section className="bg-[#141821] border border-[#1F2533] rounded-2xl p-5 shadow-card space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#2F81F7]/15 border border-[#2F81F7]/30 flex items-center justify-center text-[#79B8FF]">
+                <Globe className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-[14.5px] font-semibold text-white">
+                  Servidor Relay (Internet)
+                </h2>
+                <p className="text-[12px] text-[#8B949E]">
+                  Puente cifrado E2E para conectar equipos fuera de tu red local.
+                </p>
+              </div>
+            </div>
+            <span
+              className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border shrink-0 ${
+                settings?.relay_disabled
+                  ? 'bg-[#1B202C] text-[#8B949E] border-[#2A3347]'
+                  : hostInfo?.relay_connected
+                  ? 'bg-[#10B981]/15 text-[#6EE7B7] border-[#10B981]/30'
+                  : 'bg-[#F59E0B]/15 text-[#FCD34D] border-[#F59E0B]/30'
+              }`}
+            >
+              {settings?.relay_disabled
+                ? 'Desactivado'
+                : hostInfo?.relay_connected
+                ? 'Conectado'
+                : 'Reconectando'}
+            </span>
+          </div>
+
+          <form onSubmit={handleSaveRelay} className="space-y-3">
+            <div className="space-y-1.5">
+              <label className="block text-[12px] font-medium text-[#C9D1D9]">
+                URL del servidor WebSocket (`wss://`)
+              </label>
+              <input
+                type="text"
+                value={relayInput}
+                onChange={(e) => setRelayInput(e.target.value)}
+                placeholder="wss://randydesk-relay... (vacío para solo LAN/P2P)"
+                className="w-full h-10 px-3 rounded-lg bg-[#0B0D11] border border-[#1F2533] focus:border-[#2F81F7] font-mono text-[12.5px] text-white placeholder-[#6E7681] outline-none"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {settings?.default_relay_url && (
+                  <button
+                    type="button"
+                    onClick={() => setRelayInput(settings.default_relay_url)}
+                    className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[#1B202C] hover:bg-[#232A3A] border border-[#252D3D] text-[11.5px] text-[#C9D1D9]"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Usar oficial</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setRelayInput('')}
+                  className="h-8 px-2.5 rounded-lg bg-[#1B202C] hover:bg-[#232A3A] border border-[#252D3D] text-[11.5px] text-[#8B949E] hover:text-white"
+                >
+                  Solo LAN
+                </button>
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingRelay}
+                className="h-9 px-4 rounded-lg bg-[#2F81F7] hover:bg-[#3B8CFF] disabled:opacity-45 text-[12.5px] font-semibold text-white transition-colors"
+              >
+                {savingRelay ? 'Guardando...' : 'Guardar Relay'}
+              </button>
+            </div>
+          </form>
+
+          {relayFeedback && (
+            <div className="px-3 py-2 rounded-lg bg-[#10B981]/10 border border-[#10B981]/25 text-[12px] text-[#6EE7B7]">
+              {relayFeedback}
+            </div>
+          )}
+
+          {/* Datos de red e identidad TLS */}
+          <div className="pt-3 border-t border-[#1F2533] space-y-2.5">
+            <h3 className="text-[12px] font-semibold uppercase tracking-wider text-[#8B949E]">
+              Identidad de red de este equipo
+            </h3>
+
+            {[
+              { key: 'lan', label: 'IP LAN local', value: hostInfo?.lan_ip || 'No detectada' },
+              {
+                key: 'ts',
+                label: 'IP Tailscale',
+                value: hostInfo?.tailscale_ip || 'No detectada',
+              },
+              {
+                key: 'tls',
+                label: 'Huella TLS (SHA-256)',
+                value: hostInfo?.fingerprint_sha256 || 'No disponible',
+              },
+            ].map((row) => {
+              const hasValue =
+                row.value !== 'No detectada' && row.value !== 'No disponible';
+              return (
+                <div
+                  key={row.key}
+                  className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-[#0B0D11] border border-[#1F2533]"
+                >
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-[#6E7681]">{row.label}</div>
+                    <div
+                      data-selectable="true"
+                      className="font-mono text-[12px] text-[#E6EDF3] truncate"
+                    >
+                      {row.value}
+                    </div>
+                  </div>
+                  {hasValue && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopyValue(row.key, row.value, row.label)}
+                      className="p-1.5 rounded-md bg-[#1B202C] hover:bg-[#2F81F7] text-[#C9D1D9] hover:text-white transition-colors shrink-0"
+                      title={`Copiar ${row.label}`}
+                    >
+                      {copiedField === row.key ? (
+                        <Check className="w-3.5 h-3.5 text-[#10B981]" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Columna 2: Servicio Windows SYSTEM + PIN + Puerto */}
+        <section className="bg-[#141821] border border-[#1F2533] rounded-2xl p-5 shadow-card space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#10B981]/15 border border-[#10B981]/30 flex items-center justify-center text-[#6EE7B7]">
+                <Server className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-[14.5px] font-semibold text-white">
+                  Servicio Windows SYSTEM
+                </h2>
+                <p className="text-[12px] text-[#8B949E]">
+                  Permite controlar ventanas UAC, pantalla de bloqueo y Ctrl+Alt+Supr.
+                </p>
+              </div>
+            </div>
+            <span
+              className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border shrink-0 ${serviceStatusBadge.cls}`}
+            >
+              {serviceStatusBadge.text}
+            </span>
+          </div>
+
+          {/* Estado de recepción y controles principales */}
+          <div className="p-3.5 rounded-xl bg-[#0B0D11] border border-[#1F2533] flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2 text-[13px] font-medium text-white">
+                <span>Recepción remota</span>
+                {hostInfo?.service_on_demand && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#1B202C] border border-[#252D3D] text-[10px] font-mono text-[#9BA6B8]">
+                    Bajo demanda
+                  </span>
+                )}
+              </div>
+              <p className="text-[11.5px] text-[#8B949E]">
+                {hostInfo?.status_msg ||
+                  (hostInfo?.running
+                    ? 'Escuchando conexiones entrantes en segundo plano.'
+                    : 'Recepción pausada en este equipo.')}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() =>
+                runServiceAction(
+                  'toggle',
+                  () => toggleHostRunning(!hostInfo?.running),
+                  hostInfo?.running
+                    ? 'Recepción detenida en este equipo.'
+                    : 'Recepción activada y lista para conexiones.'
+                )
+              }
+              className={`inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg text-[12.5px] font-semibold transition-colors disabled:opacity-50 ${
+                hostInfo?.running
+                  ? 'bg-[#EF4444]/15 hover:bg-[#EF4444]/25 border border-[#EF4444]/35 text-[#FCA5A5]'
+                  : 'bg-[#10B981] hover:bg-[#059669] text-[#051B14]'
+              }`}
+            >
+              <Power className="w-3.5 h-3.5" />
+              <span>{hostInfo?.running ? 'Detener recepción' : 'Activar recepción'}</span>
+            </button>
+          </div>
+
+          {/* Botonera del servicio SYSTEM */}
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() =>
+                runServiceAction(
+                  'install',
+                  installOrUpdateService,
+                  'Servicio RandyDeskService instalado/actualizado.'
+                )
+              }
+              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-[#2F81F7] hover:bg-[#3B8CFF] disabled:opacity-50 text-[12px] font-semibold text-white transition-colors"
+            >
+              <Wrench className="w-3.5 h-3.5" />
+              <span>
+                {hostInfo?.service_needs_update
+                  ? 'Actualizar servicio'
+                  : 'Instalar / Actualizar servicio'}
+              </span>
+            </button>
+
+            {hostInfo?.service_status !== 'not_installed' &&
+              hostInfo?.service_status !== 'running' && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    runServiceAction(
+                      'start',
+                      startSystemService,
+                      'Servicio SYSTEM iniciado.'
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-[#10B981]/15 hover:bg-[#10B981]/25 border border-[#10B981]/35 text-[12px] font-semibold text-[#6EE7B7] transition-colors disabled:opacity-50"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>Iniciar servicio</span>
+                </button>
+              )}
+
+            {hostInfo?.service_status !== 'not_installed' && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() =>
+                  runServiceAction(
+                    'uninstall',
+                    uninstallSystemService,
+                    'Servicio SYSTEM desinstalado.'
+                  )
+                }
+                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-[#1B202C] hover:bg-[#EF4444]/15 border border-[#2A3347] hover:border-[#EF4444]/35 text-[12px] font-medium text-[#C9D1D9] hover:text-[#FCA5A5] transition-colors disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Desinstalar</span>
+              </button>
+            )}
+
+            {hostInfo && !hostInfo.is_elevated && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() =>
+                  runServiceAction(
+                    'admin',
+                    relaunchAsAdmin,
+                    'Solicitando elevación de Administrador...'
+                  )
+                }
+                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 border border-[#F59E0B]/35 text-[12px] font-semibold text-[#FCD34D] transition-colors disabled:opacity-50"
+              >
+                <Shield className="w-3.5 h-3.5" />
+                <span>Reiniciar como Administrador</span>
+              </button>
+            )}
+          </div>
+
+          {/* Editor de PIN / Contraseña local */}
+          <form
+            onSubmit={handleSavePin}
+            className="pt-3 border-t border-[#1F2533] space-y-2.5"
+          >
+            <div className="flex items-center justify-between">
+              <label className="text-[12px] font-medium text-[#C9D1D9] flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-[#F59E0B]" />
+                <span>Contraseña / PIN de acceso local</span>
+              </label>
+              <span className="text-[11px] text-[#8B949E]">
+                {hostInfo?.has_password ? 'PIN configurado' : 'Sin PIN activo'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <input
+                  type={showPin ? 'text' : 'password'}
+                  value={pinInput}
+                  onChange={(e) => setPinInput(e.target.value)}
+                  placeholder="Nueva contraseña o PIN para este equipo"
+                  className="w-full h-9 pl-3 pr-9 rounded-lg bg-[#0B0D11] border border-[#1F2533] focus:border-[#2F81F7] text-[12.5px] text-white placeholder-[#6E7681] outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPin((v) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#6E7681] hover:text-white"
+                >
+                  {showPin ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+              <button
+                type="submit"
+                disabled={savingPin || !pinInput.trim()}
+                className="h-9 px-3.5 rounded-lg bg-[#1B202C] hover:bg-[#2F81F7] disabled:opacity-45 border border-[#2A3347] text-[12px] font-semibold text-white transition-colors"
+              >
+                Guardar PIN
+              </button>
+              {hostInfo?.has_password && (
+                <button
+                  type="button"
+                  disabled={savingPin}
+                  onClick={handleClearPin}
+                  className="h-9 px-2.5 rounded-lg bg-[#1B202C] hover:bg-[#EF4444]/15 border border-[#2A3347] text-[12px] text-[#8B949E] hover:text-[#FCA5A5] transition-colors"
+                >
+                  Quitar
+                </button>
+              )}
+            </div>
+          </form>
+
+          {/* Puerto QUIC */}
+          <form
+            onSubmit={handleSavePort}
+            className="pt-3 border-t border-[#1F2533] flex flex-wrap items-end justify-between gap-3"
+          >
+            <div className="space-y-1 flex-1 min-w-[160px]">
+              <label className="block text-[12px] font-medium text-[#C9D1D9]">
+                Puerto local QUIC (UDP)
+              </label>
+              <input
+                type="number"
+                min={1024}
+                max={65535}
+                value={portInput}
+                onChange={(e) => setPortInput(e.target.value)}
+                className="w-full h-9 px-3 rounded-lg bg-[#0B0D11] border border-[#1F2533] focus:border-[#2F81F7] font-mono text-[12.5px] text-white outline-none"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={savingPort}
+              className="h-9 px-4 rounded-lg bg-[#1B202C] hover:bg-[#232A3A] border border-[#2A3347] text-[12px] font-semibold text-[#E6EDF3] transition-colors"
+            >
+              {savingPort ? 'Aplicando...' : 'Aplicar puerto'}
+            </button>
+          </form>
+        </section>
+      </div>
+
+      {/* Guía rápida */}
+      <section className="bg-[#141821] border border-[#1F2533] rounded-2xl p-5 shadow-card space-y-3.5">
+        <div className="flex items-center gap-2">
+          <BookOpen className="w-4 h-4 text-[#2F81F7]" />
+          <h2 className="text-[14px] font-semibold text-white">Guía rápida</h2>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+          {[
+            {
+              icon: Wifi,
+              title: 'Promoción automática P2P',
+              body: 'Las sesiones por ID intentan conexión directa QUIC/STUN y caen automáticamente a Relay E2E si hay NAT estricto.',
+            },
+            {
+              icon: Cpu,
+              title: 'Servicio SYSTEM bajo demanda',
+              body: 'Al instalar el servicio Windows, RandyDesk lo enciende al abrir la app y lo detiene al cerrar para consumir cero recursos.',
+            },
+            {
+              icon: Lock,
+              title: 'Privacidad E2E real',
+              body: 'Video, audio, teclado y archivos viajan cifrados con X25519 + ChaCha20-Poly1305; el Relay nunca ve tus datos.',
+            },
+            {
+              icon: Shield,
+              title: 'Control de accesos Senior',
+              body: 'Desde Roles y Accesos puedes emitir llaves Junior o Senior, revocarlas al instante y auditar su último uso.',
+            },
+          ].map((tip) => {
+            const Icon = tip.icon;
+            return (
+              <div
+                key={tip.title}
+                className="p-3.5 rounded-xl bg-[#0B0D11] border border-[#1F2533] space-y-1.5"
+              >
+                <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[#E6EDF3]">
+                  <Icon className="w-3.5 h-3.5 text-[#79B8FF] shrink-0" />
+                  <span>{tip.title}</span>
+                </div>
+                <p className="text-[11.5px] text-[#8B949E] leading-relaxed">{tip.body}</p>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+    </div>
+  );
+};

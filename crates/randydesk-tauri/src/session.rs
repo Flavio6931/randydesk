@@ -1,0 +1,1080 @@
+//! Gestor de sesiones remotas concurrentes (QUIC TLS 1.3 TOFU + Relay E2E + streaming binario IPC).
+
+use crate::audio::AudioPlayer;
+use crate::config::{load_hosts, normalize_address, save_host_thumbnail, save_hosts, upsert_recent};
+use crate::decoder::{pack_tile_patch_bytes, FrameDecoder, FrameUpdate};
+use crate::file_transfer::{RemoteFileEntryDto, SessionFileBridge};
+use anyhow::{anyhow, Context, Result};
+use arboard::Clipboard;
+use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
+use randydesk_proto::{
+    compute_proof, discover_public_addr_sync, is_private_or_cgnat, parse_numeric_id, read_msg,
+    write_msg, ClientMsg, CodecKind, HostMsg, InputEvent, MonitorInfo, StreamSettings,
+    MIN_PROTOCOL_VERSION, P2P_PUNCH_MAGIC, PROTOCOL_VERSION,
+};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{info, warn};
+
+const ALPN_PROTOCOL: &[u8] = b"randydesk-v1";
+
+/// Parámetros de apertura de una sesión remota.
+#[derive(Debug, Clone)]
+pub struct ConnectRequest {
+    pub original_address: String,
+    pub address: String,
+    pub password: String,
+    pub expected_fingerprint: Option<String>,
+    pub relay_url: Option<String>,
+    pub access_key: Option<String>,
+    pub settings: StreamSettings,
+    pub stream_scale: u8,
+    pub monitor_index: u8,
+    pub audio_enabled: bool,
+}
+
+/// Comandos internos enviados desde los handlers IPC hacia el supervisor de sesión.
+pub enum SessionCmd {
+    Input(InputEvent),
+    UpdateSettings(StreamSettings),
+    SetStreamScale(u8),
+    SelectMonitor(u8),
+    SetAudioEnabled(bool),
+    LockWorkStation,
+    SendSas,
+    RequestKeyframe,
+    ClipboardSet(String),
+    ClipboardGet,
+    ListFiles {
+        path: String,
+        reply: oneshot::Sender<Result<Vec<RemoteFileEntryDto>, String>>,
+    },
+    DownloadFile {
+        remote_path: String,
+        local_dir: PathBuf,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    UploadFile {
+        local_path: PathBuf,
+        remote_dir: String,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    Disconnect,
+}
+
+/// Instantánea JSON devuelta por `get_session_state`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionStateDto {
+    pub status: String,
+    pub host_name: String,
+    pub error: Option<String>,
+    pub transport: String,
+    pub rtt_ms: Option<u64>,
+    pub fps: f32,
+    pub width: u32,
+    pub height: u32,
+    pub monitors: Vec<MonitorInfo>,
+    pub active_monitor: u8,
+}
+
+/// Estado compartido entre el supervisor de red y las lecturas de `get_session_state`.
+pub struct SharedSessionState {
+    pub status: String,
+    pub host_name: String,
+    pub error: Option<String>,
+    pub transport: String,
+    pub rtt_ms: Option<u64>,
+    pub fps: f32,
+    pub width: u32,
+    pub height: u32,
+    pub monitors: Vec<MonitorInfo>,
+    pub active_monitor: u8,
+    pub last_frame_rgba: Vec<u8>,
+    pub last_frame_w: u32,
+    pub last_frame_h: u32,
+    pub last_thumb_save: Instant,
+}
+
+impl SharedSessionState {
+    fn connecting(title: String) -> Self {
+        Self {
+            status: "connecting".to_string(),
+            host_name: title,
+            error: None,
+            transport: String::new(),
+            rtt_ms: None,
+            fps: 0.0,
+            width: 0,
+            height: 0,
+            monitors: Vec::new(),
+            active_monitor: 0,
+            last_frame_rgba: Vec::new(),
+            last_frame_w: 0,
+            last_frame_h: 0,
+            last_thumb_save: Instant::now() - Duration::from_secs(40),
+        }
+    }
+
+    fn to_dto(&self) -> SessionStateDto {
+        SessionStateDto {
+            status: self.status.clone(),
+            host_name: self.host_name.clone(),
+            error: self.error.clone(),
+            transport: self.transport.clone(),
+            rtt_ms: self.rtt_ms,
+            fps: self.fps,
+            width: self.width,
+            height: self.height,
+            monitors: self.monitors.clone(),
+            active_monitor: self.active_monitor,
+        }
+    }
+}
+
+struct ActiveSession {
+    address: String,
+    shared: Arc<Mutex<SharedSessionState>>,
+    cmd_tx: mpsc::Sender<SessionCmd>,
+    task: tokio::task::JoinHandle<()>,
+    audio_player: Arc<AudioPlayer>,
+    last_mouse_move: Mutex<Instant>,
+}
+
+/// Administrador central de todas las pestañas de sesión remota activas.
+pub struct SessionManager {
+    rt_handle: tokio::runtime::Handle,
+    next_id: AtomicU64,
+    sessions: Mutex<HashMap<String, ActiveSession>>,
+}
+
+impl SessionManager {
+    /// Inicializa un gestor vacío acoplado al runtime Tokio compartido.
+    pub fn new(rt_handle: tokio::runtime::Handle) -> Self {
+        Self {
+            rt_handle,
+            next_id: AtomicU64::new(1),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Abre una sesión remota y devuelve su `session_id` único.
+    pub fn open_session(
+        &self,
+        req: ConnectRequest,
+        title: String,
+        on_frame: Channel<InvokeResponseBody>,
+    ) -> Result<String, String> {
+        let num = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("sess-{num}");
+        let (cmd_tx, cmd_rx) = mpsc::channel(256);
+        let shared = Arc::new(Mutex::new(SharedSessionState::connecting(title)));
+        let audio_player = Arc::new(AudioPlayer::new());
+        audio_player.set_muted(!req.audio_enabled);
+
+        let address = req.original_address.clone();
+        let shared_task = Arc::clone(&shared);
+        let audio_task = Arc::clone(&audio_player);
+        let task = self.rt_handle.spawn(async move {
+            session_supervisor(req, cmd_rx, &shared_task, &on_frame, audio_task).await;
+        });
+
+        let entry = ActiveSession {
+            address,
+            shared,
+            cmd_tx,
+            task,
+            audio_player,
+            last_mouse_move: Mutex::new(Instant::now() - Duration::from_secs(1)),
+        };
+
+        let mut map = self
+            .sessions
+            .lock()
+            .map_err(|_| "gestor de sesiones bloqueado".to_string())?;
+        map.insert(session_id.clone(), entry);
+        Ok(session_id)
+    }
+
+    /// Cierra una sesión individual guardando primero su última miniatura JPEG.
+    pub fn close_session(&self, session_id: &str) {
+        let removed = self.sessions.lock().ok().and_then(|mut m| m.remove(session_id));
+        if let Some(sess) = removed {
+            save_session_thumbnail(&sess.address, &sess.shared);
+            let _ = sess.cmd_tx.try_send(SessionCmd::Disconnect);
+            sess.task.abort();
+        }
+    }
+
+    /// Cierra todas las sesiones abiertas y persiste sus miniaturas al cerrar la app.
+    pub fn close_all(&self) {
+        let all: Vec<ActiveSession> = self
+            .sessions
+            .lock()
+            .map(|mut m| m.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for sess in all {
+            save_session_thumbnail(&sess.address, &sess.shared);
+            let _ = sess.cmd_tx.try_send(SessionCmd::Disconnect);
+            sess.task.abort();
+        }
+    }
+
+    /// Devuelve el estado actual de una sesión para `get_session_state`.
+    pub fn get_state(&self, session_id: &str) -> Result<SessionStateDto, String> {
+        let map = self
+            .sessions
+            .lock()
+            .map_err(|_| "gestor de sesiones bloqueado".to_string())?;
+        let Some(sess) = map.get(session_id) else {
+            return Ok(SessionStateDto {
+                status: "disconnected".to_string(),
+                host_name: String::new(),
+                error: Some("Sesión cerrada".to_string()),
+                transport: String::new(),
+                rtt_ms: None,
+                fps: 0.0,
+                width: 0,
+                height: 0,
+                monitors: Vec::new(),
+                active_monitor: 0,
+            });
+        };
+        let guard = sess
+            .shared
+            .lock()
+            .map_err(|_| "estado de sesión bloqueado".to_string())?;
+        Ok(guard.to_dto())
+    }
+
+    /// Envía un `InputEvent` aplicando throttle de ~90 Hz para `MouseMove`.
+    pub fn send_input(&self, session_id: &str, ev: InputEvent) -> Result<(), String> {
+        let map = self
+            .sessions
+            .lock()
+            .map_err(|_| "gestor de sesiones bloqueado".to_string())?;
+        let Some(sess) = map.get(session_id) else {
+            return Ok(());
+        };
+        if matches!(ev, InputEvent::MouseMove { .. }) {
+            if let Ok(mut last) = sess.last_mouse_move.lock() {
+                let now = Instant::now();
+                if now.duration_since(*last) < Duration::from_millis(11) {
+                    return Ok(());
+                }
+                *last = now;
+            }
+        }
+        let _ = sess.cmd_tx.try_send(SessionCmd::Input(ev));
+        Ok(())
+    }
+
+    /// Obtiene un clon del canal de comandos de la sesión.
+    pub fn cmd_sender(&self, session_id: &str) -> Result<mpsc::Sender<SessionCmd>, String> {
+        let map = self
+            .sessions
+            .lock()
+            .map_err(|_| "gestor de sesiones bloqueado".to_string())?;
+        map.get(session_id)
+            .map(|s| s.cmd_tx.clone())
+            .ok_or_else(|| "Sesión no encontrada o cerrada".to_string())
+    }
+
+    /// Actualiza volumen y estado de silencio del reproductor WASAPI local de la sesión.
+    pub fn set_audio_local(&self, session_id: &str, enabled: bool, volume: u8) {
+        if let Ok(map) = self.sessions.lock() {
+            if let Some(sess) = map.get(session_id) {
+                sess.audio_player.set_muted(!enabled);
+                sess.audio_player.set_volume(volume);
+            }
+        }
+    }
+
+    /// Ejecuta una acción especial remota (`sas`, `lock`, `taskmgr`, `win`, `keyframe`, `clipboard_*`).
+    pub fn send_special_action(&self, session_id: &str, action: &str) -> Result<(), String> {
+        let tx = self.cmd_sender(session_id)?;
+        match action {
+            "sas" => {
+                let _ = tx.try_send(SessionCmd::SendSas);
+            }
+            "lock" => {
+                let _ = tx.try_send(SessionCmd::LockWorkStation);
+            }
+            "keyframe" => {
+                let _ = tx.try_send(SessionCmd::RequestKeyframe);
+            }
+            "clipboard_send" => {
+                if let Ok(text) = Clipboard::new().and_then(|mut c| c.get_text()) {
+                    let _ = tx.try_send(SessionCmd::ClipboardSet(text));
+                }
+            }
+            "clipboard_fetch" => {
+                let _ = tx.try_send(SessionCmd::ClipboardGet);
+            }
+            "win" => {
+                self.rt_handle.spawn(async move {
+                    let _ = tx
+                        .send(SessionCmd::Input(InputEvent::Key {
+                            vk: 0x5B,
+                            scan: 0x5B,
+                            extended: true,
+                            down: true,
+                        }))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    let _ = tx
+                        .send(SessionCmd::Input(InputEvent::Key {
+                            vk: 0x5B,
+                            scan: 0x5B,
+                            extended: true,
+                            down: false,
+                        }))
+                        .await;
+                });
+            }
+            "taskmgr" => {
+                self.rt_handle.spawn(async move {
+                    for (vk, scan) in [(0xA2u16, 0x1Du16), (0xA0, 0x2A), (0x1B, 0x01)] {
+                        let _ = tx
+                            .send(SessionCmd::Input(InputEvent::Key {
+                                vk,
+                                scan,
+                                extended: false,
+                                down: true,
+                            }))
+                            .await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    for (vk, scan) in [(0x1Bu16, 0x01u16), (0xA0, 0x2A), (0xA2, 0x1D)] {
+                        let _ = tx
+                            .send(SessionCmd::Input(InputEvent::Key {
+                                vk,
+                                scan,
+                                extended: false,
+                                down: false,
+                            }))
+                            .await;
+                    }
+                });
+            }
+            other => return Err(format!("Acción remota desconocida: {other}")),
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum SessionExit {
+    UserRequested,
+    AuthFailed(String),
+    SwitchToDirect {
+        addr: String,
+        prebound_endpoint: Option<Endpoint>,
+    },
+}
+
+fn save_session_thumbnail(address: &str, shared: &Arc<Mutex<SharedSessionState>>) {
+    let snapshot = shared.lock().ok().and_then(|g| {
+        if g.last_frame_w > 0 && g.last_frame_h > 0 && !g.last_frame_rgba.is_empty() {
+            Some((
+                g.last_frame_rgba.clone(),
+                g.last_frame_w as usize,
+                g.last_frame_h as usize,
+            ))
+        } else {
+            None
+        }
+    });
+    if let Some((rgba, w, h)) = snapshot {
+        let _ = save_host_thumbnail(address, &rgba, w, h);
+    }
+}
+
+pub(crate) fn handle_incoming_clipboard(text: &str) {
+    if let Ok(mut cb) = Clipboard::new() {
+        let _ = cb.set_text(text.to_string());
+    }
+}
+
+pub(crate) fn record_recent_host(
+    address: &str,
+    host_name: &str,
+    fingerprint: Option<&str>,
+    settings: StreamSettings,
+) {
+    let mut hosts = load_hosts();
+    upsert_recent(
+        &mut hosts,
+        address,
+        host_name,
+        fingerprint,
+        settings.codec,
+        settings.jpeg_quality,
+        settings.target_fps,
+    );
+    let _ = save_hosts(&hosts);
+}
+
+pub(crate) fn apply_decoded_frame(
+    shared: &Arc<Mutex<SharedSessionState>>,
+    on_frame: &Channel<InvokeResponseBody>,
+    original_address: &str,
+    update: FrameUpdate,
+    frames_in_window: &mut u32,
+    stat_window_start: &mut Instant,
+) {
+    let fw = update.width;
+    let fh = update.height;
+    let mut thumb_to_save: Option<(Vec<u8>, usize, usize)> = None;
+
+    if let Ok(mut guard) = shared.lock() {
+        guard.width = fw;
+        guard.height = fh;
+        if guard.last_frame_w != fw || guard.last_frame_h != fh {
+            guard.last_frame_w = fw;
+            guard.last_frame_h = fh;
+            guard
+                .last_frame_rgba
+                .resize((fw as usize) * (fh as usize) * 4, 0);
+        }
+
+        let fwu = fw as usize;
+        let fhu = fh as usize;
+        for tile in &update.tiles {
+            let tw = tile.width as usize;
+            let th = tile.height as usize;
+            let tx = tile.x as usize;
+            let ty = tile.y as usize;
+            if tx + tw <= fwu && ty + th <= fhu && tile.rgba.len() >= tw * th * 4 {
+                for row in 0..th {
+                    let src_off = row * tw * 4;
+                    let dst_off = ((ty + row) * fwu + tx) * 4;
+                    guard.last_frame_rgba[dst_off..dst_off + tw * 4]
+                        .copy_from_slice(&tile.rgba[src_off..src_off + tw * 4]);
+                }
+            }
+        }
+
+        if guard.last_thumb_save.elapsed() >= Duration::from_secs(30)
+            && !guard.last_frame_rgba.is_empty()
+        {
+            guard.last_thumb_save = Instant::now();
+            thumb_to_save = Some((guard.last_frame_rgba.clone(), fwu, fhu));
+        }
+
+        let elapsed = stat_window_start.elapsed().as_secs_f32();
+        if elapsed >= 1.0 {
+            guard.fps = (*frames_in_window as f32) / elapsed;
+            *frames_in_window = 0;
+            *stat_window_start = Instant::now();
+        }
+    }
+
+    for tile in &update.tiles {
+        let packet = pack_tile_patch_bytes(fw, fh, tile);
+        let _ = on_frame.send(InvokeResponseBody::Raw(packet));
+    }
+
+    if let Some((rgba, w, h)) = thumb_to_save {
+        let addr = normalize_address(original_address);
+        std::thread::spawn(move || {
+            let _ = save_host_thumbnail(&addr, &rgba, w, h);
+        });
+    }
+}
+
+fn is_password_error(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    lower.contains("contraseña")
+        || lower.contains("contrasena")
+        || lower.contains("pin")
+        || lower.contains("password")
+        || lower.contains("autenticación")
+        || lower.contains("autenticacion")
+}
+
+async fn session_supervisor(
+    mut req: ConnectRequest,
+    mut cmd_rx: mpsc::Receiver<SessionCmd>,
+    shared: &Arc<Mutex<SharedSessionState>>,
+    on_frame: &Channel<InvokeResponseBody>,
+    audio_player: Arc<AudioPlayer>,
+) {
+    let mut attempt: u32 = 0;
+    let session_start = Instant::now();
+    let original_address = req.original_address.clone();
+    let mut direct_override: Option<(String, Option<Endpoint>)> = None;
+
+    loop {
+        let prebound_ep = if let Some((ref direct, ref mut ep_opt)) = direct_override {
+            req.address = direct.clone();
+            ep_opt.take()
+        } else {
+            req.address = original_address.clone();
+            None
+        };
+
+        let res = run_single_session(
+            &mut req,
+            &mut cmd_rx,
+            shared,
+            on_frame,
+            session_start,
+            Arc::clone(&audio_player),
+            prebound_ep,
+        )
+        .await;
+
+        match res {
+            Ok(SessionExit::UserRequested) => {
+                if let Ok(mut guard) = shared.lock() {
+                    guard.status = "disconnected".to_string();
+                }
+                break;
+            }
+            Ok(SessionExit::SwitchToDirect {
+                addr: direct_addr,
+                prebound_endpoint,
+            }) => {
+                info!("Promoviendo sesión Relay a ruta directa en {direct_addr}");
+                direct_override = Some((direct_addr, prebound_endpoint));
+                attempt = 0;
+                continue;
+            }
+            Ok(SessionExit::AuthFailed(reason)) => {
+                if let Ok(mut guard) = shared.lock() {
+                    guard.status = if is_password_error(&reason) {
+                        "auth_required".to_string()
+                    } else {
+                        "disconnected".to_string()
+                    };
+                    guard.error = Some(reason);
+                }
+                break;
+            }
+            Err(err) => {
+                if direct_override.take().is_some() {
+                    warn!("Ruta directa QUIC caída ({err:#}); regresando a Relay automático");
+                    attempt = 0;
+                    continue;
+                }
+                attempt += 1;
+                let backoff_secs = match attempt {
+                    1 => 1,
+                    2 => 2,
+                    _ => 5,
+                };
+                warn!("Conexión interrumpida ({err:#}); reintentando en {backoff_secs}s");
+                if let Ok(mut guard) = shared.lock() {
+                    guard.status = "reconnecting".to_string();
+                    guard.error = Some(format!("{err}"));
+                }
+
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(SessionCmd::Disconnect) | None => {
+                                if let Ok(mut guard) = shared.lock() {
+                                    guard.status = "disconnected".to_string();
+                                }
+                                break;
+                            }
+                            Some(SessionCmd::UpdateSettings(s)) => req.settings = s,
+                            Some(SessionCmd::SetStreamScale(s)) => req.stream_scale = s.clamp(50, 100),
+                            Some(SessionCmd::SelectMonitor(m)) => req.monitor_index = m,
+                            Some(SessionCmd::SetAudioEnabled(en)) => {
+                                req.audio_enabled = en;
+                                audio_player.set_muted(!en);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TofuCertVerifier {
+    expected_fingerprint: Option<String>,
+    observed_fingerprint: Arc<Mutex<Option<String>>>,
+}
+
+impl ServerCertVerifier for TofuCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let fp = format_sha256(end_entity.as_ref());
+        if let Some(expected) = &self.expected_fingerprint {
+            if !expected.eq_ignore_ascii_case(&fp) {
+                return Err(rustls::Error::General(format!(
+                    "Huella TLS cambió (posible MITM). Esperada: {expected}, recibida: {fp}"
+                )));
+            }
+        }
+        if let Ok(mut guard) = self.observed_fingerprint.lock() {
+            *guard = Some(fp);
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn build_quic_client_config(
+    expected_fingerprint: Option<String>,
+    observed_fp: Arc<Mutex<Option<String>>>,
+) -> Result<ClientConfig> {
+    let verifier = Arc::new(TofuCertVerifier {
+        expected_fingerprint,
+        observed_fingerprint: observed_fp,
+    });
+
+    let mut tls = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+    let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
+    let mut transport = TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    transport.max_idle_timeout(Some(VarInt::from_u32(60_000).into()));
+    transport.receive_window(VarInt::from_u32(8 * 1024 * 1024));
+    transport.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
+    client_cfg.transport_config(Arc::new(transport));
+    Ok(client_cfg)
+}
+
+/// Prueba en paralelo rutas directas LAN/Tailscale anunciadas por el host.
+pub(crate) async fn probe_direct_quic(
+    candidates: &[String],
+    expected_fingerprint: Option<String>,
+) -> Option<String> {
+    let mut set = tokio::task::JoinSet::new();
+    for raw in candidates {
+        let Ok(addr) = raw.parse::<SocketAddr>() else {
+            continue;
+        };
+        if addr.ip().is_loopback() {
+            continue;
+        }
+        let raw_owned = raw.clone();
+        let fp = expected_fingerprint.clone();
+        set.spawn(async move {
+            let observed = Arc::new(Mutex::new(None));
+            let client_cfg = build_quic_client_config(fp, observed).ok()?;
+            let bind_addr = match addr {
+                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                SocketAddr::V6(_) => {
+                    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+                }
+            };
+            let mut ep = Endpoint::client(bind_addr).ok()?;
+            ep.set_default_client_config(client_cfg);
+            let connecting = ep.connect(addr, "randydesk.local").ok()?;
+            if let Ok(Ok(conn)) =
+                tokio::time::timeout(Duration::from_millis(1400), connecting).await
+            {
+                conn.close(0u32.into(), b"probe");
+                return Some(raw_owned);
+            }
+            None
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(winner)) = res {
+            set.abort_all();
+            return Some(winner);
+        }
+    }
+    None
+}
+
+/// Descubre la IP:puerto pública STUN del cliente para coordinar hole punching P2P.
+pub(crate) async fn discover_client_stun() -> Option<(std::net::UdpSocket, SocketAddr)> {
+    tokio::task::spawn_blocking(|| {
+        let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        let pub_addr = discover_public_addr_sync(&sock, Duration::from_millis(350))?;
+        Some((sock, pub_addr))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Envía paquetes de hole punch desde `sock` hacia candidatos públicos y reutiliza el socket en Quinn.
+pub(crate) async fn punch_and_connect_quic(
+    sock: std::net::UdpSocket,
+    candidates: &[String],
+    expected_fingerprint: Option<String>,
+) -> Option<(String, Endpoint)> {
+    let addrs: Vec<(String, SocketAddr)> = candidates
+        .iter()
+        .filter_map(|raw| raw.parse::<SocketAddr>().ok().map(|sa| (raw.clone(), sa)))
+        .filter(|(_, sa)| !sa.ip().is_loopback() && !is_private_or_cgnat(sa.ip()))
+        .collect();
+    if addrs.is_empty() {
+        return None;
+    }
+
+    for _ in 0..6 {
+        for (_, target) in &addrs {
+            let _ = sock.send_to(P2P_PUNCH_MAGIC, *target);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let observed = Arc::new(Mutex::new(None));
+    let client_cfg = build_quic_client_config(expected_fingerprint, observed).ok()?;
+    let mut ep = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        sock,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .ok()?;
+    ep.set_default_client_config(client_cfg);
+
+    for (raw, addr) in addrs {
+        let Ok(connecting) = ep.connect(addr, "randydesk.local") else {
+            continue;
+        };
+        if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_millis(2200), connecting).await {
+            conn.close(0u32.into(), b"p2p-probe");
+            return Some((raw, ep));
+        }
+    }
+    None
+}
+
+async fn run_single_session(
+    req: &mut ConnectRequest,
+    cmd_rx: &mut mpsc::Receiver<SessionCmd>,
+    shared: &Arc<Mutex<SharedSessionState>>,
+    on_frame: &Channel<InvokeResponseBody>,
+    session_start: Instant,
+    audio_player: Arc<AudioPlayer>,
+    prebound_endpoint: Option<Endpoint>,
+) -> Result<SessionExit> {
+    if let Some(target_id) = parse_numeric_id(&req.address) {
+        let Some(relay_url) = req.relay_url.clone() else {
+            return Ok(SessionExit::AuthFailed(
+                "Para conectar con un ID de 9 dígitos, configura primero la URL del servidor Relay en Ajustes."
+                    .to_string(),
+            ));
+        };
+        return crate::relay_session::run_relay_session(
+            &relay_url,
+            &target_id,
+            req,
+            cmd_rx,
+            shared,
+            on_frame,
+            session_start,
+            &audio_player,
+        )
+        .await;
+    }
+
+    let addr: SocketAddr = tokio::net::lookup_host(&req.address)
+        .await
+        .with_context(|| format!("no se pudo resolver {}", req.address))?
+        .next()
+        .ok_or_else(|| anyhow!("dirección sin resultados DNS: {}", req.address))?;
+
+    let observed_fp = Arc::new(Mutex::new(None));
+    let client_cfg = build_quic_client_config(
+        req.expected_fingerprint.clone(),
+        Arc::clone(&observed_fp),
+    )?;
+
+    let mut endpoint = if let Some(ep) = prebound_endpoint {
+        ep
+    } else {
+        let bind_addr = match addr {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
+        };
+        Endpoint::client(bind_addr)?
+    };
+    endpoint.set_default_client_config(client_cfg);
+
+    let conn = endpoint
+        .connect(addr, "randydesk.local")?
+        .await
+        .with_context(|| {
+            format!(
+                "sin respuesta en {addr} (si está en otra red usa su ID numérico vía Relay o revisa Firewall UDP)"
+            )
+        })?;
+
+    let fingerprint = observed_fp.lock().ok().and_then(|g| g.clone());
+    if req.expected_fingerprint.is_none() {
+        req.expected_fingerprint = fingerprint.clone();
+    }
+
+    let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
+    write_msg(
+        &mut ctrl_send,
+        &ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )
+    .await?;
+
+    let (host_name, width, height, nonce) = match read_msg::<_, HostMsg>(&mut ctrl_recv).await? {
+        HostMsg::AuthChallenge {
+            version,
+            nonce,
+            host_name,
+            width,
+            height,
+        } => {
+            if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) {
+                return Ok(SessionExit::AuthFailed(format!(
+                    "Versión incompatible del host: {version}"
+                )));
+            }
+            (host_name, width, height, nonce)
+        }
+        other => return Err(anyhow!("respuesta inesperada al Hello: {other:?}")),
+    };
+
+    let proof = compute_proof(&nonce, &req.password);
+    write_msg(&mut ctrl_send, &ClientMsg::AuthResponse { proof }).await?;
+
+    match read_msg::<_, HostMsg>(&mut ctrl_recv).await? {
+        HostMsg::AuthResult { ok: true, .. } => {}
+        HostMsg::AuthResult {
+            ok: false, reason, ..
+        } => {
+            return Ok(SessionExit::AuthFailed(
+                reason.unwrap_or_else(|| "Contraseña o PIN incorrecto".to_string()),
+            ));
+        }
+        other => return Err(anyhow!("respuesta inesperada a AuthResponse: {other:?}")),
+    }
+
+    write_msg(&mut ctrl_send, &ClientMsg::UpdateSettings(req.settings)).await?;
+    let initial_scale = req.stream_scale.clamp(50, 100);
+    if initial_scale != 100 {
+        write_msg(&mut ctrl_send, &ClientMsg::SetStreamScale(initial_scale)).await?;
+    }
+    if req.monitor_index != 0 {
+        write_msg(&mut ctrl_send, &ClientMsg::SelectMonitor(req.monitor_index)).await?;
+    }
+    if !req.audio_enabled {
+        write_msg(&mut ctrl_send, &ClientMsg::SetAudioEnabled(false)).await?;
+    }
+
+    let mut video_recv = conn
+        .accept_uni()
+        .await
+        .context("el host no abrió stream de video")?;
+
+    record_recent_host(
+        &req.original_address,
+        &host_name,
+        fingerprint.as_deref(),
+        req.settings,
+    );
+
+    let is_wan_p2p = !is_private_or_cgnat(addr.ip()) && !addr.ip().is_loopback();
+    if let Ok(mut guard) = shared.lock() {
+        guard.status = "connected".to_string();
+        guard.host_name = host_name;
+        guard.error = None;
+        guard.width = width;
+        guard.height = height;
+        guard.transport = if is_wan_p2p {
+            "P2P directo".to_string()
+        } else {
+            "QUIC directo".to_string()
+        };
+    }
+    info!("Sesión QUIC autenticada con {}", req.address);
+
+    let mut frame_decoder = FrameDecoder::new();
+    let mut files = SessionFileBridge::new();
+    let (xfer_tx, mut xfer_rx) = mpsc::channel::<ClientMsg>(32);
+    let mut ping_ticker = tokio::time::interval(Duration::from_secs(2));
+    let mut stat_window_start = Instant::now();
+    let mut frames_in_window: u32 = 0;
+
+    loop {
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SessionCmd::Input(ev)) => {
+                        write_msg(&mut ctrl_send, &ClientMsg::Input(ev)).await?;
+                    }
+                    Some(SessionCmd::UpdateSettings(settings)) => {
+                        req.settings = settings;
+                        write_msg(&mut ctrl_send, &ClientMsg::UpdateSettings(settings)).await?;
+                    }
+                    Some(SessionCmd::SetStreamScale(scale)) => {
+                        let clamped = scale.clamp(50, 100);
+                        req.stream_scale = clamped;
+                        write_msg(&mut ctrl_send, &ClientMsg::SetStreamScale(clamped)).await?;
+                    }
+                    Some(SessionCmd::SelectMonitor(idx)) => {
+                        req.monitor_index = idx;
+                        write_msg(&mut ctrl_send, &ClientMsg::SelectMonitor(idx)).await?;
+                    }
+                    Some(SessionCmd::SetAudioEnabled(enabled)) => {
+                        req.audio_enabled = enabled;
+                        audio_player.set_muted(!enabled);
+                        write_msg(&mut ctrl_send, &ClientMsg::SetAudioEnabled(enabled)).await?;
+                    }
+                    Some(SessionCmd::LockWorkStation) => {
+                        write_msg(&mut ctrl_send, &ClientMsg::LockWorkStation).await?;
+                    }
+                    Some(SessionCmd::SendSas) => {
+                        write_msg(&mut ctrl_send, &ClientMsg::SendSas).await?;
+                    }
+                    Some(SessionCmd::RequestKeyframe) => {
+                        write_msg(&mut ctrl_send, &ClientMsg::RequestKeyframe).await?;
+                    }
+                    Some(SessionCmd::ClipboardSet(text)) => {
+                        write_msg(&mut ctrl_send, &ClientMsg::ClipboardSet(text)).await?;
+                    }
+                    Some(SessionCmd::ClipboardGet) => {
+                        write_msg(&mut ctrl_send, &ClientMsg::ClipboardGet).await?;
+                    }
+                    Some(SessionCmd::ListFiles { path, reply }) => {
+                        let msg = files.begin_list(path, reply);
+                        write_msg(&mut ctrl_send, &msg).await?;
+                    }
+                    Some(SessionCmd::DownloadFile { remote_path, local_dir, reply }) => {
+                        let msg = files.begin_download(remote_path, local_dir, reply);
+                        write_msg(&mut ctrl_send, &msg).await?;
+                    }
+                    Some(SessionCmd::UploadFile { local_path, remote_dir, reply }) => {
+                        files.begin_upload(local_path, remote_dir, xfer_tx.clone(), reply);
+                    }
+                    Some(SessionCmd::Disconnect) | None => {
+                        let _ = write_msg(&mut ctrl_send, &ClientMsg::Disconnect).await;
+                        conn.close(0u32.into(), b"cierre de usuario");
+                        return Ok(SessionExit::UserRequested);
+                    }
+                }
+            }
+            Some(fmsg) = xfer_rx.recv() => {
+                write_msg(&mut ctrl_send, &fmsg).await?;
+            }
+            ctrl_msg = read_msg::<_, HostMsg>(&mut ctrl_recv) => {
+                match ctrl_msg? {
+                    HostMsg::Pong(sent_ms) => {
+                        let now_ms = session_start.elapsed().as_millis() as u64;
+                        let rtt = now_ms.saturating_sub(sent_ms);
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.rtt_ms = Some(rtt);
+                        }
+                    }
+                    HostMsg::ClipboardData(text) => {
+                        handle_incoming_clipboard(&text);
+                    }
+                    HostMsg::MonitorList { monitors, active_index } => {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.monitors = monitors;
+                            guard.active_monitor = active_index;
+                        }
+                    }
+                    HostMsg::CursorShape(_) => {}
+                    HostMsg::AudioData(frame) => {
+                        audio_player.push_frame(&frame);
+                    }
+                    other => {
+                        files.handle_host_msg(other);
+                    }
+                }
+            }
+            video_msg = read_msg::<_, HostMsg>(&mut video_recv) => {
+                let msg = video_msg?;
+                let update = frame_decoder.decode(&msg)?;
+                frames_in_window += 1;
+                apply_decoded_frame(
+                    shared,
+                    on_frame,
+                    &req.original_address,
+                    update,
+                    &mut frames_in_window,
+                    &mut stat_window_start,
+                );
+            }
+            _ = ping_ticker.tick() => {
+                let now_ms = session_start.elapsed().as_millis() as u64;
+                write_msg(&mut ctrl_send, &ClientMsg::Ping(now_ms)).await?;
+            }
+        }
+    }
+}
+
+/// Parsea el nombre de códec enviado desde la UI (`"Jpeg"`, `"H264"`, `"Lz4Rgba"`).
+pub fn parse_codec(raw: &str) -> CodecKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "h264" => CodecKind::H264,
+        "lz4rgba" | "lz4" => CodecKind::Lz4Rgba,
+        _ => CodecKind::Jpeg,
+    }
+}
+
+fn format_sha256(der: &[u8]) -> String {
+    let digest = Sha256::digest(der);
+    digest
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}

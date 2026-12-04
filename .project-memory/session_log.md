@@ -323,3 +323,17 @@
   - `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (70/70 OK), `cargo build --workspace --release` (OK).
 - **Próximos pasos:**
   - Validación visual en vivo de `RandyDesk v0.9.9` en el equipo de Flavio.
+
+
+## 2026-12-03 — `v1.0.0`: Migración completa de UI a Tauri v2 + React/Tailwind (`Obsidian Craft 2.0`)
+- **Resumen técnico:**
+  - **`crates/randydesk-tauri/` (nuevo):** backend completo en Tauri v2 (`RandyDesk.exe`, 18.89 MB) que reutiliza `randydesk-proto` y `randydesk-host` e implementa los **38 comandos IPC** (host/servicio `SYSTEM` bajo demanda, libreta de equipos retrocompatible con `%APPDATA%\RandyDesk\RandyDesk\config\`, miniaturas JPEG Data URL, presencia, cliente Cloudflare `AccessControlDO`, actualizador obligatorio en vivo desde GitHub, sesiones QUIC + Relay E2E con promoción LAN/P2P y streaming binario de parches RGBA en `tauri::ipc::Channel<InvokeResponseBody>` con cabecera LE de 24 bytes, audio WASAPI 48 kHz, transferencia cifrada de archivos, bandeja Tauri v2 + guardia de instancia única y todos los flags CLI `--service`, `--install-service`, `--uninstall-service`, `--apply-update`, `--cleanup-file`, `--host-worker`).
+  - **`apps/randydesk-ui/` (nuevo):** frontend React + TypeScript + Vite + Tailwind CSS + `lucide-react` con estética **Obsidian Craft 2.0** 100% en español: barra superior *frameless* con pestañas integradas y píldora de rol, barra lateral fija con tarjeta **Este equipo**, vistas **Equipos** (Command Bar + Cuadrícula / Lista compacta + modales), **Roles y Accesos** (Panel Senior + clave personalizada + switches de política), **Ajustes** (Relay + Servicio `SYSTEM` + PIN/puerto/LAN/Tailscale/TLS), vista de **Sesión Remota** (`<canvas>` binario + Barra Flotante 2.0 + Gestor de Archivos) y pantalla bloqueante de actualización obligatoria.
+  - **`Cargo.toml` (+ `Cargo.lock`):** versión incrementada `0.9.9` → `1.0.0`, añadido `"crates/randydesk-tauri"` a `members` y configurado `default-members` excluyendo `randydesk-client` legado para que `cargo build --release` genere exclusivamente el ejecutable Tauri `RandyDesk.exe`.
+- **Verificación ejecutada:**
+  - `npm run build` (`apps/randydesk-ui/`): exit 0, 0 errores TypeScript/Vite (`dist/assets/index-*.js` 298 kB).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 errores, 0 warnings.
+  - `cargo test --workspace`: **80/80** pruebas aprobadas (`randydesk-client` 28, `randydesk-host` 27+1 `quic_loopback`, `randydesk-proto` 13, `randydesk-relay` 1 `relay_e2e`, `randydesk-tauri` 10).
+  - `cargo build --release`: `target\release\RandyDesk.exe` = `19,809,792` bytes (`18.89 MB`), auditoría de cero secretos aprobada y Release `v1.0.0` publicado en `Flavio6931/randydesk`.
+- **Próximos pasos:**
+  - Prueba visual e interactiva en vivo de `RandyDesk v1.0.0` en el equipo de Flavio.

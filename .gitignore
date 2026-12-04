@@ -7,3 +7,6 @@
 .env.*
 hosts.json
 **/*.rs.bk
+node_modules/
+apps/randydesk-ui/node_modules/
+crates/randydesk-tauri/gen/

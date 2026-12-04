@@ -1,0 +1,467 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  AccessIdentity,
+  AppSettings,
+  CodecKind,
+  HostInfo,
+  NavSection,
+  SavedHost,
+  SessionState,
+  SessionTabItem,
+  ToastItem,
+  ToastKind,
+  UpdateState,
+} from './types/randydesk';
+import {
+  applyUpdateNow,
+  checkUpdateNow,
+  closeSession,
+  copyText,
+  deleteHost,
+  getAccessMe,
+  getHostInfo,
+  getPresence,
+  getSettings,
+  getUpdateState,
+  listHosts,
+  openSession,
+  saveHost,
+  toggleFavorite,
+  type FramePacket,
+} from './lib/tauri';
+import { extractErrorMessage } from './lib/format';
+import { TitleBar } from './components/TitleBar';
+import { Sidebar } from './components/Sidebar';
+import { ToastContainer } from './components/ToastContainer';
+import { MandatoryUpdateScreen } from './components/MandatoryUpdateScreen';
+import { HostModal } from './components/modals/HostModal';
+import { PasswordModal } from './components/modals/PasswordModal';
+import { HostsView } from './views/HostsView';
+import { AccessView } from './views/AccessView';
+import { SettingsView } from './views/SettingsView';
+import { SessionView } from './views/SessionView';
+
+/** Aplicación principal RandyDesk — Obsidian Craft 2.0. */
+export const App: React.FC = () => {
+  const [activeTab, setActiveTab] = useState<'home' | string>('home');
+  const [activeSection, setActiveSection] = useState<NavSection>('hosts');
+
+  const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [identity, setIdentity] = useState<AccessIdentity | null>(null);
+  const [hosts, setHosts] = useState<SavedHost[]>([]);
+  const [presence, setPresence] = useState<Record<string, boolean>>({});
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null);
+
+  const [sessions, setSessions] = useState<SessionTabItem[]>([]);
+  const [copiedId, setCopiedId] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  // Modales
+  const [hostModalOpen, setHostModalOpen] = useState(false);
+  const [editingHost, setEditingHost] = useState<SavedHost | null>(null);
+  const [prefillAddress, setPrefillAddress] = useState('');
+
+  const [passwordModalTarget, setPasswordModalTarget] = useState<{
+    address: string;
+    title: string;
+    codec: CodecKind;
+    quality: number;
+    fps: number;
+  } | null>(null);
+
+  // Registro imperativo de handlers de frames binarios por sessionId (cero re-renders por frame)
+  const frameHandlersRef = useRef<Map<string, (packet: FramePacket) => void>>(new Map());
+  const pendingFramesRef = useRef<Map<string, FramePacket[]>>(new Map());
+  const toastSeqRef = useRef<number>(1);
+
+  const addToast = useCallback((kind: ToastKind, message: string) => {
+    const id = toastSeqRef.current++;
+    setToasts((prev) => [...prev.slice(-4), { id, kind, message }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const registerFrameHandler = useCallback(
+    (sessionId: string, handler: (packet: FramePacket) => void) => {
+      frameHandlersRef.current.set(sessionId, handler);
+      const queued = pendingFramesRef.current.get(sessionId);
+      if (queued && queued.length > 0) {
+        queued.forEach((pkt) => handler(pkt));
+        pendingFramesRef.current.delete(sessionId);
+      }
+      return () => {
+        frameHandlersRef.current.delete(sessionId);
+      };
+    },
+    []
+  );
+
+  // Carga inicial y refresco general
+  const refreshAll = useCallback(async () => {
+    const [infoRes, settingsRes, hostsRes, accessRes, updRes] = await Promise.allSettled([
+      getHostInfo(),
+      getSettings(),
+      listHosts(),
+      getAccessMe(),
+      getUpdateState(),
+    ]);
+
+    if (infoRes.status === 'fulfilled') setHostInfo(infoRes.value);
+    if (settingsRes.status === 'fulfilled') setSettings(settingsRes.value);
+    if (hostsRes.status === 'fulfilled') setHosts(hostsRes.value);
+    if (accessRes.status === 'fulfilled') setIdentity(accessRes.value);
+    if (updRes.status === 'fulfilled') setUpdateState(updRes.value);
+  }, []);
+
+  useEffect(() => {
+    refreshAll();
+    checkUpdateNow(true).catch(() => {});
+
+    const hostPoll = window.setInterval(() => {
+      getHostInfo().then(setHostInfo).catch(() => {});
+      getUpdateState().then(setUpdateState).catch(() => {});
+    }, 3500);
+
+    return () => window.clearInterval(hostPoll);
+  }, [refreshAll]);
+
+  // Sondeo de presencia en línea para equipos guardados
+  useEffect(() => {
+    if (hosts.length === 0) return;
+    let active = true;
+    const addresses = hosts.map((h) => h.address);
+
+    const pollPresence = async () => {
+      try {
+        const res = await getPresence(addresses);
+        if (active) setPresence(res);
+      } catch {
+        // Ignorar fallo transitorio de red
+      }
+    };
+
+    pollPresence();
+    const timer = window.setInterval(pollPresence, 10000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [hosts]);
+
+  const handleCopyLocalId = async () => {
+    const idText = hostInfo?.formatted_id || hostInfo?.host_id;
+    if (!idText) return;
+    await copyText(idText);
+    setCopiedId(true);
+    addToast('success', `ID ${idText} copiado al portapapeles.`);
+    window.setTimeout(() => setCopiedId(false), 1800);
+  };
+
+  const handleConnect = useCallback(
+    async (opts: {
+      address: string;
+      title: string;
+      codec: CodecKind;
+      quality: number;
+      fps: number;
+      password?: string;
+    }) => {
+      if (identity && identity.require_client_auth && !identity.can_control) {
+        addToast(
+          'warning',
+          'La política activa exige una clave válida en Roles y Accesos para controlar equipos.'
+        );
+        setActiveTab('home');
+        setActiveSection('access');
+        return;
+      }
+
+      try {
+        let assignedId = '';
+        const preBuffer: FramePacket[] = [];
+
+        const res = await openSession({
+          address: opts.address,
+          title: opts.title,
+          password: opts.password ?? '',
+          codec: opts.codec,
+          quality: opts.quality,
+          fps: opts.fps,
+          onFrame: (packet) => {
+            if (!assignedId) {
+              if (preBuffer.length < 4) preBuffer.push(packet);
+              return;
+            }
+            const handler = frameHandlersRef.current.get(assignedId);
+            if (handler) {
+              handler(packet);
+            } else {
+              const list = pendingFramesRef.current.get(assignedId) ?? [];
+              if (list.length < 4) {
+                list.push(packet);
+                pendingFramesRef.current.set(assignedId, list);
+              }
+            }
+          },
+        });
+
+        assignedId = res.session_id;
+        if (preBuffer.length > 0) {
+          pendingFramesRef.current.set(assignedId, preBuffer);
+        }
+
+        const newTab: SessionTabItem = {
+          sessionId: assignedId,
+          address: opts.address,
+          title: opts.title,
+          codec: opts.codec,
+          quality: opts.quality,
+          fps: opts.fps,
+          status: 'connecting',
+          transport: 'Conectando',
+          rttMs: null,
+        };
+
+        setSessions((prev) => [...prev, newTab]);
+        setActiveTab(assignedId);
+        listHosts().then(setHosts).catch(() => {});
+      } catch (err) {
+        addToast('error', `No se pudo iniciar la sesión: ${extractErrorMessage(err)}`);
+      }
+    },
+    [identity, addToast]
+  );
+
+  const handleCloseSession = useCallback(
+    async (sessionId: string) => {
+      frameHandlersRef.current.delete(sessionId);
+      pendingFramesRef.current.delete(sessionId);
+      setSessions((prev) => prev.filter((s) => s.sessionId !== sessionId));
+      setActiveTab((curr) => (curr === sessionId ? 'home' : curr));
+      await closeSession(sessionId).catch(() => {});
+      listHosts().then(setHosts).catch(() => {});
+    },
+    []
+  );
+
+  const handleReconnectWithPassword = useCallback(
+    async (session: SessionTabItem, password: string) => {
+      await handleCloseSession(session.sessionId);
+      await handleConnect({
+        address: session.address,
+        title: session.title,
+        codec: session.codec,
+        quality: session.quality,
+        fps: session.fps,
+        password,
+      });
+    },
+    [handleCloseSession, handleConnect]
+  );
+
+  const handleSessionStateSync = useCallback((sessionId: string, state: SessionState) => {
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.sessionId === sessionId
+          ? {
+              ...s,
+              status: state.status,
+              transport: state.transport,
+              rttMs: state.rtt_ms,
+              title: state.host_name || s.title,
+            }
+          : s
+      )
+    );
+  }, []);
+
+  const handleSaveHost = async (data: {
+    id?: string | null;
+    name: string;
+    address: string;
+    color_idx: number;
+  }) => {
+    await saveHost(data);
+    const updated = await listHosts();
+    setHosts(updated);
+    addToast('success', `Equipo "${data.name}" guardado correctamente.`);
+  };
+
+  const handleDeleteHost = async (host: SavedHost) => {
+    try {
+      await deleteHost(host.address);
+      setHosts((prev) => prev.filter((h) => h.address !== host.address));
+      addToast('info', `Equipo "${host.name}" eliminado.`);
+    } catch (err) {
+      addToast('error', extractErrorMessage(err));
+    }
+  };
+
+  const handleToggleFavorite = async (host: SavedHost) => {
+    try {
+      await toggleFavorite(host.address);
+      setHosts((prev) =>
+        prev.map((h) =>
+          h.address === host.address ? { ...h, favorite: !h.favorite } : h
+        )
+      );
+    } catch (err) {
+      addToast('error', extractErrorMessage(err));
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    try {
+      await checkUpdateNow(false);
+      const next = await getUpdateState();
+      setUpdateState(next);
+      if (next.kind === 'up_to_date') {
+        addToast('success', 'RandyDesk ya se encuentra en la última versión.');
+      }
+    } catch (err) {
+      addToast('error', extractErrorMessage(err));
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    try {
+      await applyUpdateNow();
+      const next = await getUpdateState();
+      setUpdateState(next);
+    } catch (err) {
+      addToast('error', extractErrorMessage(err));
+    }
+  };
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#0B0D11] text-[#E6EDF3] overflow-hidden">
+      {/* Barra de título personalizada sin bordes (42px) */}
+      <TitleBar
+        activeTab={activeTab}
+        sessions={sessions}
+        identity={identity}
+        onSelectHome={() => setActiveTab('home')}
+        onSelectSession={(id) => setActiveTab(id)}
+        onCloseSession={handleCloseSession}
+        onClickRolePill={() => {
+          setActiveTab('home');
+          setActiveSection('access');
+        }}
+      />
+
+      {/* Cuerpo principal */}
+      <div className="flex-1 flex min-h-0 relative overflow-hidden">
+        {/* Vista Inicio (Sidebar + contenido de sección) */}
+        <div className={`flex-1 flex min-h-0 ${activeTab === 'home' ? 'flex' : 'hidden'}`}>
+          <Sidebar
+            activeSection={activeSection}
+            onSelectSection={setActiveSection}
+            hostInfo={hostInfo}
+            settings={settings}
+            identity={identity}
+            updateState={updateState}
+            onCopyId={handleCopyLocalId}
+            copiedId={copiedId}
+            onCheckUpdate={handleCheckUpdate}
+            onApplyUpdate={handleApplyUpdate}
+          />
+
+          <main className="flex-1 flex flex-col min-w-0 bg-[#0B0D11] overflow-hidden">
+            {activeSection === 'hosts' && (
+              <HostsView
+                hosts={hosts}
+                presence={presence}
+                onConnect={handleConnect}
+                onConnectWithPassword={(target) => setPasswordModalTarget(target)}
+                onOpenAddModal={(prefill) => {
+                  setEditingHost(null);
+                  setPrefillAddress(prefill || '');
+                  setHostModalOpen(true);
+                }}
+                onOpenEditModal={(host) => {
+                  setEditingHost(host);
+                  setPrefillAddress('');
+                  setHostModalOpen(true);
+                }}
+                onDeleteHost={handleDeleteHost}
+                onToggleFavorite={handleToggleFavorite}
+              />
+            )}
+
+            {activeSection === 'access' && (
+              <AccessView
+                identity={identity}
+                onIdentityChange={setIdentity}
+                onToast={addToast}
+              />
+            )}
+
+            {activeSection === 'settings' && (
+              <SettingsView
+                hostInfo={hostInfo}
+                settings={settings}
+                onRefreshAll={refreshAll}
+                onToast={addToast}
+              />
+            )}
+          </main>
+        </div>
+
+        {/* Sesiones remotas mantenidas montadas para preservar el canvas al cambiar pestañas */}
+        {sessions.map((sess) => (
+          <SessionView
+            key={sess.sessionId}
+            session={sess}
+            visible={activeTab === sess.sessionId}
+            registerFrameHandler={registerFrameHandler}
+            onSessionStateSync={handleSessionStateSync}
+            onDisconnect={handleCloseSession}
+            onReconnectWithPassword={handleReconnectWithPassword}
+            onToast={addToast}
+          />
+        ))}
+      </div>
+
+      {/* Modales */}
+      <HostModal
+        open={hostModalOpen}
+        editingHost={editingHost}
+        initialAddress={prefillAddress}
+        onClose={() => setHostModalOpen(false)}
+        onSave={handleSaveHost}
+      />
+
+      <PasswordModal
+        open={passwordModalTarget !== null}
+        hostTitle={passwordModalTarget?.title || ''}
+        hostAddress={passwordModalTarget?.address || ''}
+        onClose={() => setPasswordModalTarget(null)}
+        onConfirm={(password) => {
+          if (!passwordModalTarget) return;
+          handleConnect({ ...passwordModalTarget, password });
+        }}
+      />
+
+      {/* Pantalla bloqueante de actualización obligatoria */}
+      {updateState?.mandatory && (
+        <MandatoryUpdateScreen
+          updateState={updateState}
+          currentVersion={settings?.version || '1.0.0'}
+          onApply={handleApplyUpdate}
+          onRetryCheck={handleCheckUpdate}
+        />
+      )}
+
+      {/* Toasts */}
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+};
+
+export default App;

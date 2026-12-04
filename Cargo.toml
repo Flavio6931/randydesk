@@ -5,10 +5,18 @@ members = [
     "crates/randydesk-host",
     "crates/randydesk-client",
     "crates/randydesk-relay",
+    "crates/randydesk-tauri",
+]
+# `randydesk-client` (egui legado) y `randydesk-tauri` producen ambos `RandyDesk.exe`: el release por defecto solo compila Tauri.
+default-members = [
+    "crates/randydesk-proto",
+    "crates/randydesk-host",
+    "crates/randydesk-relay",
+    "crates/randydesk-tauri",
 ]
 
 [workspace.package]
-version = "0.9.9"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 
