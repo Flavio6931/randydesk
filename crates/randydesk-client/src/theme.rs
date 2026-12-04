@@ -3,6 +3,7 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Rounding, Shape, Stroke, Vec2};
 
 pub const BG_MAIN: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x11);
+pub const BG_TITLEBAR: Color32 = Color32::from_rgb(0x0E, 0x11, 0x17);
 pub const BG_SIDEBAR: Color32 = Color32::from_rgb(0x10, 0x13, 0x19);
 pub const BG_CARD: Color32 = Color32::from_rgb(0x14, 0x18, 0x21);
 pub const BG_SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x1B, 0x20, 0x2C);
@@ -62,16 +63,32 @@ pub const BANNER_GRADIENTS: [(Color32, Color32); 7] = [
 /// Aplica el tema Obsidian Craft sobre todo el contexto `egui`.
 pub fn apply_rustdesk_theme(ctx: &egui::Context) {
     #[cfg(target_os = "windows")]
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+    {
         let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert(
-            "segoe_ui".to_owned(),
-            egui::FontData::from_owned(bytes),
-        );
-        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            family.insert(0, "segoe_ui".to_owned());
+        let mut changed = false;
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+            fonts
+                .font_data
+                .insert("segoe_ui".to_owned(), egui::FontData::from_owned(bytes));
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.insert(0, "segoe_ui".to_owned());
+            }
+            changed = true;
         }
-        ctx.set_fonts(fonts);
+        let mono_bytes = std::fs::read(r"C:\Windows\Fonts\CascadiaMono.ttf")
+            .or_else(|_| std::fs::read(r"C:\Windows\Fonts\consola.ttf"));
+        if let Ok(bytes) = mono_bytes {
+            fonts
+                .font_data
+                .insert("win_mono".to_owned(), egui::FontData::from_owned(bytes));
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                family.insert(0, "win_mono".to_owned());
+            }
+            changed = true;
+        }
+        if changed {
+            ctx.set_fonts(fonts);
+        }
     }
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
@@ -285,5 +302,191 @@ pub fn styled_text_input(
     if box_resp.clicked() && !resp.has_focus() {
         resp.request_focus();
     }
+    resp
+}
+
+/// Dibuja el isotipo vectorial minimalista de RandyDesk (marco azul + base esmeralda + nodo central).
+pub fn draw_logo_mark(painter: &egui::Painter, center: Pos2, size: f32) {
+    let w = size * 0.88;
+    let h = size * 0.62;
+    let screen = Rect::from_center_size(center - Vec2::new(0.0, size * 0.08), Vec2::new(w, h));
+    painter.rect_stroke(screen, Rounding::same(2.5), Stroke::new(1.8_f32, ACCENT_BLUE));
+    painter.circle_filled(screen.center(), (size * 0.11).max(1.8), TEXT_PRIMARY);
+    let stem_top = Pos2::new(center.x, screen.max.y);
+    let stem_bot = Pos2::new(center.x, center.y + size * 0.40);
+    painter.line_segment([stem_top, stem_bot], Stroke::new(1.7_f32, ACCENT_TEAL));
+    painter.line_segment(
+        [
+            Pos2::new(center.x - size * 0.24, stem_bot.y),
+            Pos2::new(center.x + size * 0.24, stem_bot.y),
+        ],
+        Stroke::new(1.7_f32, ACCENT_TEAL),
+    );
+}
+
+/// Dibuja icono vectorial de monitor para la navegación y barra de conexión.
+pub fn draw_monitor_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let screen = Rect::from_center_size(
+        center - Vec2::new(0.0, size * 0.10),
+        Vec2::new(size * 0.88, size * 0.58),
+    );
+    painter.rect_stroke(screen, Rounding::same(2.0), Stroke::new(1.5_f32, color));
+    let base_y = center.y + size * 0.36;
+    painter.line_segment(
+        [Pos2::new(center.x, screen.max.y), Pos2::new(center.x, base_y)],
+        Stroke::new(1.5_f32, color),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x - size * 0.24, base_y),
+            Pos2::new(center.x + size * 0.24, base_y),
+        ],
+        Stroke::new(1.5_f32, color),
+    );
+}
+
+/// Dibuja icono vectorial de escudo para la sección de Roles y Accesos.
+pub fn draw_shield_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.44;
+    let pts = vec![
+        Pos2::new(center.x, center.y - r),
+        Pos2::new(center.x + r * 0.86, center.y - r * 0.58),
+        Pos2::new(center.x + r * 0.78, center.y + r * 0.18),
+        Pos2::new(center.x, center.y + r),
+        Pos2::new(center.x - r * 0.78, center.y + r * 0.18),
+        Pos2::new(center.x - r * 0.86, center.y - r * 0.58),
+        Pos2::new(center.x, center.y - r),
+    ];
+    painter.add(Shape::line(pts, Stroke::new(1.5_f32, color)));
+}
+
+/// Dibuja icono vectorial de controles deslizantes para la sección de Ajustes.
+pub fn draw_sliders_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let half = size * 0.40;
+    let rows = [(-0.28_f32, -0.14_f32), (0.0_f32, 0.18_f32), (0.28_f32, -0.06_f32)];
+    for (y_off, x_dot) in rows {
+        let y = center.y + size * y_off;
+        painter.line_segment(
+            [Pos2::new(center.x - half, y), Pos2::new(center.x + half, y)],
+            Stroke::new(1.4_f32, color),
+        );
+        painter.circle_filled(Pos2::new(center.x + size * x_dot, y), 2.1, color);
+    }
+}
+
+/// Dibuja icono vectorial de copiar (dos hojas superpuestas).
+pub fn draw_copy_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size * 0.52;
+    let front = Rect::from_center_size(center + Vec2::new(size * 0.11, size * 0.11), Vec2::splat(s));
+    let back = Rect::from_center_size(center - Vec2::new(size * 0.11, size * 0.11), Vec2::splat(s));
+    painter.rect_stroke(back, Rounding::same(1.5), Stroke::new(1.3_f32, color));
+    painter.rect_filled(front, Rounding::same(1.5), BG_SURFACE_ELEVATED);
+    painter.rect_stroke(front, Rounding::same(1.5), Stroke::new(1.3_f32, color));
+}
+
+/// Dibuja icono vectorial de cuadrícula 2x2 para el selector de vista de Equipos.
+pub fn draw_grid_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let cell = size * 0.34;
+    let gap = size * 0.12;
+    let off = (cell + gap) * 0.5;
+    for (dx, dy) in [(-off, -off), (off, -off), (-off, off), (off, off)] {
+        let r = Rect::from_center_size(center + Vec2::new(dx, dy), Vec2::splat(cell));
+        painter.rect_stroke(r, Rounding::same(1.4), Stroke::new(1.4_f32, color));
+    }
+}
+
+/// Dibuja icono vectorial de lista compacta para el selector de vista de Equipos.
+pub fn draw_list_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let half = size * 0.38;
+    for y_off in [-0.28_f32, 0.0_f32, 0.28_f32] {
+        let y = center.y + size * y_off;
+        painter.circle_filled(Pos2::new(center.x - half, y), 1.3, color);
+        painter.line_segment(
+            [
+                Pos2::new(center.x - half + 4.0, y),
+                Pos2::new(center.x + half, y),
+            ],
+            Stroke::new(1.5_f32, color),
+        );
+    }
+}
+
+/// Tipo de botón de control de ventana para la barra superior *frameless*.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinBtnKind {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// Dibuja los iconos geométricos de minimizar, maximizar/restaurar y cerrar.
+pub fn draw_window_control_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    kind: WinBtnKind,
+    color: Color32,
+) {
+    let s = 4.5_f32;
+    match kind {
+        WinBtnKind::Minimize => {
+            painter.line_segment(
+                [Pos2::new(center.x - s, center.y), Pos2::new(center.x + s, center.y)],
+                Stroke::new(1.4_f32, color),
+            );
+        }
+        WinBtnKind::Maximize => {
+            let r = Rect::from_center_size(center, Vec2::splat(s * 1.9));
+            painter.rect_stroke(r, Rounding::same(1.5), Stroke::new(1.3_f32, color));
+        }
+        WinBtnKind::Restore => {
+            let front = Rect::from_center_size(center + Vec2::new(-1.0, 1.0), Vec2::splat(s * 1.6));
+            let back = Rect::from_center_size(center + Vec2::new(1.4, -1.4), Vec2::splat(s * 1.6));
+            painter.rect_stroke(back, Rounding::same(1.2), Stroke::new(1.2_f32, color));
+            painter.rect_filled(front, Rounding::same(1.2), BG_TITLEBAR);
+            painter.rect_stroke(front, Rounding::same(1.2), Stroke::new(1.2_f32, color));
+        }
+        WinBtnKind::Close => {
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - s, center.y - s),
+                    Pos2::new(center.x + s, center.y + s),
+                ],
+                Stroke::new(1.5_f32, color),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + s, center.y - s),
+                    Pos2::new(center.x - s, center.y + s),
+                ],
+                Stroke::new(1.5_f32, color),
+            );
+        }
+    }
+}
+
+/// Renderiza un interruptor deslizante estilo Obsidian Craft (`36x20`) y actualiza `*on` al hacer clic.
+pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let desired = Vec2::new(36.0, 20.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let bg = if *on { ACCENT_TEAL } else { BG_SURFACE_ELEVATED };
+    let border = if *on {
+        ACCENT_TEAL
+    } else if resp.hovered() {
+        ACCENT_BLUE
+    } else {
+        BORDER_HOVER
+    };
+    ui.painter().rect_filled(rect, Rounding::same(10.0), bg);
+    ui.painter()
+        .rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0_f32, border));
+    let knob_x = egui::lerp((rect.min.x + 10.0)..=(rect.max.x - 10.0), how_on);
+    ui.painter()
+        .circle_filled(Pos2::new(knob_x, rect.center().y), 7.0, Color32::WHITE);
     resp
 }

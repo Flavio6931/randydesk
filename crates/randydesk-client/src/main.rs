@@ -110,6 +110,8 @@ fn main() -> Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_decorations(false)
+            .with_resizable(true)
             .with_inner_size([1240.0, 740.0])
             .with_min_inner_size([920.0, 580.0])
             .with_icon(tray::build_egui_icon()),

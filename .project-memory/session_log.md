@@ -309,3 +309,17 @@
   - Añadido campo retrocompatible `access_key` en `config.rs` (`AppSettings`), cabecera `X-RandyDesk-Access-Key` en `relay_client.rs`, `net.rs`, `session_tab.rs` y `presence.rs`.
   - Creado `access_panel.rs` e integrado en `app.rs` y `main.rs`: badge dinámico de rol en el pie del Lobby (`Rol: Senior · Gestionar`, `Rol: Junior`, `Solo recibir · Ingresar clave`), bloqueo preventivo al intentar controlar un ID sin clave autorizada, y modal completo para validar clave personal y (si eres `Senior`) crear claves `Junior`/`Senior`, copiarlas, revocar/reactivar, cambiar rol, eliminar y alternar la política global.
 - **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (69/69 OK), `cargo build --workspace --release` OK. Publicado Release `v0.9.8` en `Flavio6931/randydesk`.
+
+## 2026-12-03 — `v0.9.9`: Rediseño Obsidian Craft 2.0 (Frameless + Navegación Integrada + Clave Personalizada + HUD 2.0)
+- **Resumen técnico:**
+  - **Figma (`05 · Obsidian Craft 2.0 (v0.9.9)`):** diseñadas y validadas visualmente 4 pantallas desktop (`1240x740`) en `8cPEueVwbe7tsD2wJ5Gq6G` reutilizando las variables de color locales.
+  - **`main.rs` y `theme.rs`:** habilitada ventana *frameless* (`with_decorations(false)`), carga de fuente monoespaciada (`CascadiaMono`/`consola`), iconos vectoriales nítidos (`draw_logo_mark`, `draw_monitor_icon`, `draw_shield_icon`, `draw_sliders_icon`, `draw_copy_icon`, `draw_grid_icon`, `draw_list_icon`, `draw_window_control_icon`) y `toggle_switch` animado.
+  - **`app.rs` y `host_panel.rs`:** barra superior *frameless* integrada con drag, doble-clic para maximizar, redimensionamiento en los 8 bordes, pestañas de sesión, pill clicable de rol y controles propios de ventana; navegación lateral integrada (`Equipos`, `Roles y Accesos`, `Ajustes`) con tarjeta compacta fija **Este equipo**, Command Bar con selector de códec y vista integrada de **Ajustes** (Relay + Servicio `SYSTEM` + guía rápida).
+  - **`cards.rs`:** tarjetas Obsidian Craft 2.0 con píldora flotante de estado y CTA hover **Conectar ahora**, más nuevo modo **Lista compacta** alternable en 1 clic.
+  - **`access_panel.rs`:** vista integrada a ancho completo de **Roles y Control de Acceso** con campo **Clave personalizada (opcional)** (`custom_key`), visualización de **Último uso** (`last_used_at`) y switches de política global.
+  - **`session_bar.rs`:** barra flotante de sesión refinada (píldora colapsada con métricas + barra expandida con píldoras de transporte/RTT/FPS y códec).
+  - **`Cargo.toml`:** versión incrementada `0.9.8` → `0.9.9`.
+- **Verificación ejecutada:**
+  - `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (70/70 OK), `cargo build --workspace --release` (OK).
+- **Próximos pasos:**
+  - Validación visual en vivo de `RandyDesk v0.9.9` en el equipo de Flavio.

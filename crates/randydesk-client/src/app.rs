@@ -1,7 +1,7 @@
 //! Interfaz gráfica unificada de RandyDesk (bandeja, hook tecla Win, multi-sesión por pestañas y GPU parcial).
 
 use crate::access_panel::{AccessModalAction, AccessPanelState};
-use crate::cards::{render_host_cards, CardAction, HostTab};
+use crate::cards::{render_host_cards, CardAction, HostTab, HostViewMode};
 use crate::config::{
     display_address, load_host_thumbnail, load_hosts, load_settings, normalize_address, save_hosts,
     save_settings, upsert_recent, AppSettings, SavedHost,
@@ -12,9 +12,12 @@ use crate::presence::PresenceTracker;
 use crate::session_bar::QualityPreset;
 use crate::session_tab::{RemoteSessionTab, SessionTabOutcome, TabLaunchParams, TabPollSnapshot};
 use crate::theme::{
-    apply_rustdesk_theme, styled_text_input, ACCENT_BLUE, ACCENT_TEAL, ACCENT_TEAL_SOLID,
-    BANNER_COLORS, BG_CARD, BG_INPUT, BG_MAIN, BG_SIDEBAR, BG_SURFACE_ELEVATED, BORDER_HOVER,
-    BORDER_SUBTLE, STATUS_ORANGE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    apply_rustdesk_theme, draw_grid_icon, draw_list_icon, draw_lock_icon, draw_logo_mark,
+    draw_monitor_icon, draw_shield_icon, draw_sliders_icon, draw_window_control_icon,
+    styled_text_input, WinBtnKind, ACCENT_BLUE, ACCENT_TEAL, ACCENT_TEAL_SOLID, BANNER_COLORS,
+    BG_CARD, BG_MAIN, BG_SIDEBAR, BG_SURFACE_ELEVATED, BG_TITLEBAR, BORDER_HOVER,
+    BORDER_SUBTLE, PILL_BLUE_BORDER, PILL_GREEN_BG, PILL_GREEN_BORDER, PILL_GREEN_TEXT,
+    PILL_RED_BG, STATUS_ORANGE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::tray::TrayController;
 use crate::updater::{ReleaseInfo, UpdateState, UpdaterHandle};
@@ -23,6 +26,15 @@ use eframe::egui::{self, Color32, Rounding, Stroke, Vec2};
 use randydesk_proto::{normalize_relay_ws_url, parse_numeric_id, CodecKind, DEFAULT_RELAY_URL};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+/// Sección activa en la barra lateral de navegación integrada (`Obsidian Craft 2.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum NavSection {
+    #[default]
+    Equipos,
+    Roles,
+    Ajustes,
+}
 
 /// Datos para pedir contraseña solo si el host remoto tiene contraseña opcional activada.
 #[derive(Clone)]
@@ -68,7 +80,9 @@ pub struct RandyDeskApp {
     hidden_to_tray: bool,
     restored_at: Instant,
 
-    // Estado de vista principal (Lobby)
+    // Estado de vista principal (Lobby / Navegación Obsidian Craft 2.0)
+    active_nav: NavSection,
+    view_mode: HostViewMode,
     quick_address: String,
     active_tab: HostTab,
     search_query: String,
@@ -77,14 +91,12 @@ pub struct RandyDeskApp {
     fps_input: u8,
     ui_notice: Option<String>,
 
-    // Modales
+    // Modales y estado de ajustes
     last_attempt: Option<PasswordPrompt>,
     password_prompt: Option<PasswordPrompt>,
     host_editor: Option<HostEditor>,
-    show_relay_modal: bool,
     relay_url_input: String,
     relay_modal_msg: Option<String>,
-    show_guide: bool,
 
     // Preferencias por defecto aplicadas a cada nueva pestaña
     stream_scale: u8,
@@ -134,6 +146,8 @@ impl RandyDeskApp {
             next_tab_id: 1,
             hidden_to_tray: false,
             restored_at: Instant::now() - Duration::from_secs(5),
+            active_nav: NavSection::Equipos,
+            view_mode: HostViewMode::Grid,
             quick_address: String::new(),
             active_tab: HostTab::Recent,
             search_query: String::new(),
@@ -144,10 +158,8 @@ impl RandyDeskApp {
             last_attempt: None,
             password_prompt: None,
             host_editor: None,
-            show_relay_modal: false,
             relay_url_input,
             relay_modal_msg: None,
-            show_guide: false,
             stream_scale: 100,
             quality_preset: QualityPreset::Balanced,
             show_remote_cursor: true,
@@ -243,7 +255,9 @@ impl RandyDeskApp {
 
     fn launch_connection(&mut self, prompt: PasswordPrompt, ctx: &egui::Context) {
         if parse_numeric_id(&prompt.address).is_some() && self.access_panel.blocks_remote_control() {
-            self.access_panel.open_modal(
+            self.active_session_tab = None;
+            self.active_nav = NavSection::Roles;
+            self.access_panel.sync_for_view(
                 self.settings.normalized_relay_url().as_deref(),
                 &self.settings.access_key,
                 Some(
@@ -362,130 +376,340 @@ impl RandyDeskApp {
         }
     }
 
-    fn render_tab_strip(&mut self, ctx: &egui::Context) {
-        if self.tabs.is_empty() {
+    /// Habilita redimensionamiento nativo por los 8 bordes en ventana *frameless* (cuando no está maximizada).
+    fn handle_frameless_resize(&self, ctx: &egui::Context) {
+        let is_max_or_full = ctx.input(|i| {
+            i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)
+        });
+        if is_max_or_full {
             return;
         }
+        let rect = ctx.screen_rect();
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        let border = 5.0_f32;
+        let left = pos.x <= rect.min.x + border;
+        let right = pos.x >= rect.max.x - border;
+        let top = pos.y <= rect.min.y + border;
+        let bottom = pos.y >= rect.max.y - border;
+
+        let dir = match (left, right, top, bottom) {
+            (true, false, true, false) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+            (false, true, true, false) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+            (true, false, false, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+            (false, true, false, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+            (true, false, false, false) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+            (false, true, false, false) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+            (false, false, true, false) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+            (false, false, false, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+            _ => None,
+        };
+
+        if let Some((resize_dir, icon)) = dir {
+            ctx.set_cursor_icon(icon);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+            }
+        }
+    }
+
+    /// Renderiza la barra superior *frameless* Obsidian Craft 2.0 con logo, pestañas, rol y botones de ventana.
+    fn render_titlebar(&mut self, ctx: &egui::Context, show_tabs_and_role: bool) {
         if let Some(active) = self.active_session_tab {
             if self.tabs.get(active).is_some_and(|t| t.fullscreen) {
                 return;
             }
         }
 
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let mut next_active = self.active_session_tab;
         let mut close_idx: Option<usize> = None;
+        let mut jump_to_roles = false;
+        let mut want_close_app = false;
 
-        egui::TopBottomPanel::top("session_tabs_bar")
-            .exact_height(34.0)
+        egui::TopBottomPanel::top("frameless_titlebar")
+            .exact_height(40.0)
             .frame(
                 egui::Frame::none()
-                    .fill(BG_SIDEBAR)
+                    .fill(BG_TITLEBAR)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(10.0, 4.0)),
+                    .inner_margin(egui::Margin::symmetric(12.0, 5.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let lobby_active = self.active_session_tab.is_none();
-                    let lobby_btn = egui::Button::new(
-                        egui::RichText::new("Inicio").size(12.0).color(if lobby_active {
-                            Color32::WHITE
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    // Logotipo + marca RandyDesk
+                    let (logo_r, _) =
+                        ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                    draw_logo_mark(ui.painter(), logo_r.center(), 18.0);
+                    ui.label(
+                        egui::RichText::new("RandyDesk")
+                            .size(13.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+
+                    if show_tabs_and_role {
+                        ui.add_space(6.0);
+                        let lobby_active = self.active_session_tab.is_none();
+                        let lobby_btn = egui::Button::new(
+                            egui::RichText::new("Inicio").size(11.5).strong().color(
+                                if lobby_active {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_SECONDARY
+                                },
+                            ),
+                        )
+                        .fill(if lobby_active {
+                            BG_SURFACE_ELEVATED
                         } else {
-                            TEXT_SECONDARY
-                        }),
-                    )
-                    .fill(if lobby_active { ACCENT_BLUE } else { BG_CARD })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if lobby_active { ACCENT_BLUE } else { BORDER_SUBTLE },
-                    ))
-                    .rounding(Rounding::same(6.0))
-                    .min_size(Vec2::new(58.0, 24.0));
-                    if ui.add(lobby_btn).clicked() {
-                        next_active = None;
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if lobby_active {
+                                BORDER_HOVER
+                            } else {
+                                Color32::TRANSPARENT
+                            },
+                        ))
+                        .rounding(Rounding::same(7.0))
+                        .min_size(Vec2::new(56.0, 26.0));
+                        if ui.add(lobby_btn).clicked() {
+                            next_active = None;
+                        }
+
+                        for (idx, tab) in self.tabs.iter().enumerate() {
+                            let selected = self.active_session_tab == Some(idx);
+                            egui::Frame::none()
+                                .fill(if selected {
+                                    BG_SURFACE_ELEVATED
+                                } else {
+                                    BG_CARD
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if selected { ACCENT_BLUE } else { BORDER_SUBTLE },
+                                ))
+                                .rounding(Rounding::same(7.0))
+                                .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (dot_r, _) = ui.allocate_exact_size(
+                                            Vec2::splat(8.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot_r.center(),
+                                            3.4,
+                                            tab.tab_dot_color(),
+                                        );
+                                        let short_title = if tab.title.chars().count() > 16 {
+                                            let head: String =
+                                                tab.title.chars().take(15).collect();
+                                            format!("{head}...")
+                                        } else {
+                                            tab.title.clone()
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(short_title)
+                                                        .size(11.5)
+                                                        .color(if selected {
+                                                            TEXT_PRIMARY
+                                                        } else {
+                                                            TEXT_SECONDARY
+                                                        }),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            next_active = Some(idx);
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("x")
+                                                        .size(11.0)
+                                                        .color(TEXT_MUTED),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text("Cerrar sesión")
+                                            .clicked()
+                                        {
+                                            close_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                        }
                     }
 
-                    egui::ScrollArea::horizontal()
-                        .id_salt("tabs_scroll")
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                for (idx, tab) in self.tabs.iter().enumerate() {
-                                    let selected = self.active_session_tab == Some(idx);
-                                    let bg = if selected {
-                                        BG_SURFACE_ELEVATED
-                                    } else {
-                                        BG_CARD
-                                    };
-                                    let border = if selected {
-                                        ACCENT_BLUE
-                                    } else {
-                                        BORDER_SUBTLE
-                                    };
-                                    egui::Frame::none()
-                                        .fill(bg)
-                                        .stroke(Stroke::new(1.0_f32, border))
-                                        .rounding(Rounding::same(6.0))
-                                        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                let (dot_r, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(8.0),
-                                                    egui::Sense::hover(),
-                                                );
-                                                ui.painter().circle_filled(
-                                                    dot_r.center(),
-                                                    3.5,
-                                                    tab.tab_dot_color(),
-                                                );
-                                                let short_title = if tab.title.chars().count() > 18
-                                                {
-                                                    let head: String =
-                                                        tab.title.chars().take(17).collect();
-                                                    format!("{head}...")
-                                                } else {
-                                                    tab.title.clone()
-                                                };
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new(short_title)
-                                                                .size(12.0)
-                                                                .color(if selected {
-                                                                    TEXT_PRIMARY
-                                                                } else {
-                                                                    TEXT_SECONDARY
-                                                                }),
-                                                        )
-                                                        .frame(false),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    next_active = Some(idx);
-                                                }
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new("x")
-                                                                .size(11.5)
-                                                                .color(TEXT_MUTED),
-                                                        )
-                                                        .frame(false),
-                                                    )
-                                                    .on_hover_text("Cerrar sesion")
-                                                    .clicked()
-                                                {
-                                                    close_idx = Some(idx);
-                                                }
-                                            });
-                                        });
-                                }
-                            });
-                        });
+                    // Zona arrastrable central (drag + doble clic maximizar)
+                    let controls_reserve = if show_tabs_and_role { 196.0 } else { 108.0 };
+                    let drag_w = (ui.available_width() - controls_reserve).max(24.0);
+                    let (_drag_rect, drag_resp) = ui.allocate_exact_size(
+                        Vec2::new(drag_w, 28.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if drag_resp.double_clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                    }
+
+                    // Derecha: controles de ventana + pill de rol
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+
+                        // Botón Cerrar
+                        let (close_r, close_resp) = ui.allocate_exact_size(
+                            Vec2::new(30.0, 26.0),
+                            egui::Sense::click(),
+                        );
+                        ui.painter().rect_filled(
+                            close_r,
+                            Rounding::same(6.0),
+                            if close_resp.hovered() {
+                                Color32::from_rgb(0xC9, 0x2A, 0x36)
+                            } else {
+                                PILL_RED_BG.gamma_multiply(0.55)
+                            },
+                        );
+                        draw_window_control_icon(
+                            ui.painter(),
+                            close_r.center(),
+                            WinBtnKind::Close,
+                            if close_resp.hovered() {
+                                Color32::WHITE
+                            } else {
+                                TEXT_SECONDARY
+                            },
+                        );
+                        if close_resp.on_hover_text("Cerrar RandyDesk").clicked() {
+                            want_close_app = true;
+                        }
+
+                        // Botón Maximizar / Restaurar
+                        let (max_r, max_resp) = ui.allocate_exact_size(
+                            Vec2::new(30.0, 26.0),
+                            egui::Sense::click(),
+                        );
+                        if max_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(max_r, Rounding::same(6.0), BG_SURFACE_ELEVATED);
+                        }
+                        draw_window_control_icon(
+                            ui.painter(),
+                            max_r.center(),
+                            if is_maximized {
+                                WinBtnKind::Restore
+                            } else {
+                                WinBtnKind::Maximize
+                            },
+                            if max_resp.hovered() {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            },
+                        );
+                        if max_resp
+                            .on_hover_text(if is_maximized { "Restaurar" } else { "Maximizar" })
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
+
+                        // Botón Minimizar (a bandeja)
+                        let (min_r, min_resp) = ui.allocate_exact_size(
+                            Vec2::new(30.0, 26.0),
+                            egui::Sense::click(),
+                        );
+                        if min_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(min_r, Rounding::same(6.0), BG_SURFACE_ELEVATED);
+                        }
+                        draw_window_control_icon(
+                            ui.painter(),
+                            min_r.center(),
+                            WinBtnKind::Minimize,
+                            if min_resp.hovered() {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            },
+                        );
+                        if min_resp.on_hover_text("Minimizar").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+
+                        if show_tabs_and_role {
+                            ui.add_space(6.0);
+                            let (badge_txt, bg, bd, fg, dot) =
+                                self.access_panel.role_badge_spec();
+                            let pill_resp = egui::Frame::none()
+                                .fill(bg)
+                                .stroke(Stroke::new(1.0_f32, bd))
+                                .rounding(Rounding::same(99.0))
+                                .inner_margin(egui::Margin::symmetric(9.0, 3.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let (dr, _) = ui.allocate_exact_size(
+                                            Vec2::splat(7.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dr.center(), 3.0, dot);
+                                        ui.label(
+                                            egui::RichText::new(badge_txt)
+                                                .size(10.0)
+                                                .strong()
+                                                .color(fg),
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if pill_resp
+                                .on_hover_text("Abrir Roles y Control de Acceso")
+                                .clicked()
+                            {
+                                jump_to_roles = true;
+                            }
+                        }
+                    });
                 });
             });
 
+        if want_close_app {
+            self.kb_hook.set_capture(false, None);
+            for mut tab in self.tabs.drain(..) {
+                let _ = tab.close_and_save(ctx);
+            }
+            self.host_panel.shutdown_on_exit();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if jump_to_roles {
+            self.release_all_tabs_modifiers();
+            self.kb_hook.set_capture(false, None);
+            self.active_session_tab = None;
+            self.active_nav = NavSection::Roles;
+            self.access_panel.sync_for_view(
+                self.settings.normalized_relay_url().as_deref(),
+                &self.settings.access_key,
+                None,
+                ctx,
+            );
+            return;
+        }
         if next_active != self.active_session_tab {
             self.release_all_tabs_modifiers();
             self.kb_hook.set_capture(false, None);
@@ -493,6 +717,30 @@ impl RandyDeskApp {
         }
         if let Some(idx) = close_idx {
             self.close_tab(idx, ctx);
+        }
+    }
+
+    fn apply_access_action(&mut self, action: AccessModalAction, ctx: &egui::Context) {
+        match action {
+            AccessModalAction::None => {}
+            AccessModalAction::SaveAccessKey(new_key) => {
+                self.settings.access_key = new_key;
+                let _ = save_settings(&self.settings);
+                self.access_panel.refresh_me(
+                    self.settings.normalized_relay_url().as_deref(),
+                    self.settings.trimmed_access_key(),
+                    ctx,
+                );
+            }
+            AccessModalAction::ClearAccessKey => {
+                self.settings.access_key.clear();
+                let _ = save_settings(&self.settings);
+                self.access_panel.refresh_me(
+                    self.settings.normalized_relay_url().as_deref(),
+                    None,
+                    ctx,
+                );
+            }
         }
     }
 }
@@ -544,6 +792,8 @@ impl eframe::App for RandyDeskApp {
                 self.active_session_tab = None;
             }
             if !self.hidden_to_tray {
+                self.handle_frameless_resize(ctx);
+                self.render_titlebar(ctx, false);
                 self.render_mandatory_update_screen(ctx, &info);
             }
             return;
@@ -551,6 +801,8 @@ impl eframe::App for RandyDeskApp {
 
         if self.updater.is_initial_check_pending() {
             if !self.hidden_to_tray {
+                self.handle_frameless_resize(ctx);
+                self.render_titlebar(ctx, false);
                 self.render_checking_update_screen(ctx);
             }
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -629,8 +881,9 @@ impl eframe::App for RandyDeskApp {
             return;
         }
 
-        // 4. Barra superior de pestañas (visible en cuanto haya >= 1 sesión)
-        self.render_tab_strip(ctx);
+        // 4. Redimensionamiento frameless + barra superior integrada (logo, pestañas, rol, controles)
+        self.handle_frameless_resize(ctx);
+        self.render_titlebar(ctx, true);
 
         // 5. Renderizado de vista activa (Lobby o Pestaña remota)
         if let Some(active) = self.active_session_tab {
@@ -907,206 +1160,238 @@ impl RandyDeskApp {
     }
 
     fn render_lobby(&mut self, ctx: &egui::Context) {
+        let mut switched_to_roles = false;
+
         egui::SidePanel::left("este_equipo_panel")
             .resizable(false)
-            .exact_width(272.0)
+            .exact_width(264.0)
             .frame(
                 egui::Frame::none()
                     .fill(BG_SIDEBAR)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(16.0, 14.0)),
+                    .inner_margin(egui::Margin::symmetric(14.0, 14.0)),
             )
             .show(ctx, |ui| {
-                self.host_panel.ui(ui, &self.rt_handle);
-            });
+                // 1. Tarjeta fija compacta "ESTE EQUIPO"
+                self.host_panel.render_compact_host_card(ui, &self.rt_handle);
 
-        egui::TopBottomPanel::bottom("status_footer")
-            .exact_height(38.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(16.0, 7.0)),
-            )
-            .show(ctx, |ui| {
-                let info = self.host_panel.runtime_info();
-                let running = info.as_ref().is_some_and(|i| i.running);
-                let relay_ok = info.as_ref().is_some_and(|i| i.relay_connected);
-                let has_relay = info.as_ref().and_then(|i| i.relay_url.as_ref()).is_some();
+                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new("NAVEGACIÓN")
+                        .size(10.0)
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
 
-                ui.horizontal(|ui| {
-                    let dot_color = if relay_ok {
-                        ACCENT_TEAL
-                    } else if running {
-                        STATUS_ORANGE
+                // 2. Menú de navegación integrada (Equipos · Roles y Accesos · Ajustes)
+                let (role_txt, role_bg, role_bd, role_fg, _) = self.access_panel.role_badge_spec();
+                let nav_items = [
+                    (NavSection::Equipos, "Equipos", false),
+                    (NavSection::Roles, "Roles y Accesos", true),
+                    (NavSection::Ajustes, "Ajustes", false),
+                ];
+                for (section, label, show_role_pill) in nav_items {
+                    let active = self.active_nav == section;
+                    let fill = if active {
+                        Color32::from_rgb(0x18, 0x22, 0x35)
                     } else {
-                        TEXT_MUTED
+                        Color32::TRANSPARENT
                     };
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
-
-                    let state_txt = if relay_ok && info.as_ref().is_some_and(|i| i.is_system) {
-                        "Listo · Internet (Relay E2E) y red local · SYSTEM"
-                    } else if relay_ok {
-                        "Listo · Internet (Relay E2E) y red local"
-                    } else if has_relay {
-                        "Conectando al servidor Relay..."
-                    } else if running {
-                        "Solo red local"
+                    let stroke = if active {
+                        Stroke::new(1.0_f32, PILL_BLUE_BORDER)
                     } else {
-                        "Recepción detenida"
+                        Stroke::NONE
                     };
-                    ui.label(
-                        egui::RichText::new(state_txt)
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
-                    );
-
-                    ui.label(egui::RichText::new("|").size(11.5).color(BORDER_SUBTLE));
-
-                    if ui
-                        .link(
-                            egui::RichText::new("Servidor Relay")
-                                .size(11.5)
-                                .color(ACCENT_BLUE),
-                        )
-                        .clicked()
-                    {
-                        self.relay_url_input = self.settings.relay_url.clone();
-                        self.relay_modal_msg = None;
-                        self.show_relay_modal = true;
-                    }
-
-                    ui.label(egui::RichText::new("|").size(11.5).color(BORDER_SUBTLE));
-
-                    let (role_label, role_color) = self.access_panel.footer_badge();
-                    if ui
-                        .link(
-                            egui::RichText::new(role_label)
-                                .size(11.5)
-                                .strong()
-                                .color(role_color),
-                        )
-                        .clicked()
-                    {
-                        self.access_panel.open_modal(
-                            self.settings.normalized_relay_url().as_deref(),
-                            &self.settings.access_key,
-                            None,
-                            ctx,
-                        );
-                    }
-
-                    ui.label(egui::RichText::new("|").size(11.5).color(BORDER_SUBTLE));
-
-                    if ui
-                        .link(
-                            egui::RichText::new("Guía rápida")
-                                .size(11.5)
-                                .color(ACCENT_BLUE),
-                        )
-                        .clicked()
-                    {
-                        self.show_guide = true;
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!("RandyDesk v{}", env!("CARGO_PKG_VERSION")))
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                        );
-
-                        ui.label(egui::RichText::new("|").size(11.5).color(BORDER_SUBTLE));
-
-                        match self.updater.state() {
-                            UpdateState::Idle => {
-                                if ui
-                                    .link(
-                                        egui::RichText::new("Buscar actualización")
-                                            .size(11.5)
-                                            .color(ACCENT_BLUE),
-                                    )
-                                    .clicked()
-                                {
-                                    self.updater.check_now(false);
-                                }
-                            }
-                            UpdateState::Checking => {
-                                ui.label(
-                                    egui::RichText::new("Buscando...")
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
+                    let resp = egui::Frame::none()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                let (ic_r, _) = ui.allocate_exact_size(
+                                    Vec2::splat(16.0),
+                                    egui::Sense::hover(),
                                 );
-                            }
-                            UpdateState::UpToDate => {
-                                if ui
-                                    .link(
-                                        egui::RichText::new("Al día · Buscar")
-                                            .size(11.5)
-                                            .color(TEXT_SECONDARY),
-                                    )
-                                    .clicked()
-                                {
-                                    self.updater.check_now(false);
+                                let ic_col = if active {
+                                    Color32::from_rgb(0x79, 0xB8, 0xFF)
+                                } else {
+                                    TEXT_SECONDARY
+                                };
+                                match section {
+                                    NavSection::Equipos => {
+                                        draw_monitor_icon(ui.painter(), ic_r.center(), 15.0, ic_col)
+                                    }
+                                    NavSection::Roles => {
+                                        draw_shield_icon(ui.painter(), ic_r.center(), 15.0, ic_col)
+                                    }
+                                    NavSection::Ajustes => {
+                                        draw_sliders_icon(ui.painter(), ic_r.center(), 15.0, ic_col)
+                                    }
                                 }
-                            }
-                            UpdateState::Available(info) => {
-                                let label = format!("Actualizar a v{}", info.version);
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(label)
-                                                .size(11.0)
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(ACCENT_TEAL_SOLID)
-                                        .rounding(Rounding::same(6.0)),
-                                    )
-                                    .on_hover_text("Descargar y aplicar actualización desde GitHub")
-                                    .clicked()
-                                {
-                                    self.updater.download_and_apply(
-                                        info,
-                                        self.host_panel.is_service_installed(),
+                                ui.label(
+                                    egui::RichText::new(label)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                                );
+                                if show_role_pill {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            egui::Frame::none()
+                                                .fill(role_bg)
+                                                .stroke(Stroke::new(1.0_f32, role_bd))
+                                                .rounding(Rounding::same(99.0))
+                                                .inner_margin(egui::Margin::symmetric(7.0, 1.5))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(role_txt)
+                                                            .size(9.0)
+                                                            .strong()
+                                                            .color(role_fg),
+                                                    );
+                                                });
+                                        },
                                     );
                                 }
-                            }
-                            UpdateState::Downloading { version, percent } => {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Descargando v{version}... {percent}%"
-                                    ))
-                                    .size(11.5)
-                                    .color(ACCENT_TEAL),
-                                );
-                            }
-                            UpdateState::Applying { version } => {
-                                ui.label(
-                                    egui::RichText::new(format!("Aplicando v{version}..."))
-                                        .size(11.5)
-                                        .color(ACCENT_TEAL),
-                                );
-                            }
-                            UpdateState::Error(msg) => {
-                                if ui
-                                    .link(
-                                        egui::RichText::new("Error al actualizar (reintentar)")
-                                            .size(11.5)
-                                            .color(STATUS_ORANGE),
-                                    )
-                                    .on_hover_text(msg)
-                                    .clicked()
-                                {
-                                    self.updater.check_now(false);
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+
+                    if resp.clicked() {
+                        self.active_nav = section;
+                        if section == NavSection::Roles {
+                            switched_to_roles = true;
+                        } else if section == NavSection::Ajustes {
+                            self.relay_url_input = self.settings.relay_url.clone();
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+
+                // 3. Pie del sidebar: versión, estado de actualización y cifrado E2E
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("RandyDesk v{}", env!("CARGO_PKG_VERSION")))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            match self.updater.state() {
+                                UpdateState::Idle => {
+                                    if ui
+                                        .link(
+                                            egui::RichText::new("Buscar")
+                                                .size(11.0)
+                                                .color(ACCENT_BLUE),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.updater.check_now(false);
+                                    }
+                                }
+                                UpdateState::Checking => {
+                                    ui.label(
+                                        egui::RichText::new("Buscando...")
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                                UpdateState::UpToDate => {
+                                    if ui
+                                        .link(
+                                            egui::RichText::new("Al día")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(ACCENT_TEAL),
+                                        )
+                                        .on_hover_text("Clic para comprobar de nuevo")
+                                        .clicked()
+                                    {
+                                        self.updater.check_now(false);
+                                    }
+                                }
+                                UpdateState::Available(info) => {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(format!("v{}", info.version))
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(ACCENT_TEAL_SOLID)
+                                            .rounding(Rounding::same(5.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.updater.download_and_apply(
+                                            info,
+                                            self.host_panel.is_service_installed(),
+                                        );
+                                    }
+                                }
+                                UpdateState::Downloading { percent, .. } => {
+                                    ui.label(
+                                        egui::RichText::new(format!("{percent}%"))
+                                            .size(11.0)
+                                            .color(ACCENT_TEAL),
+                                    );
+                                }
+                                UpdateState::Applying { .. } => {
+                                    ui.label(
+                                        egui::RichText::new("Aplicando...")
+                                            .size(11.0)
+                                            .color(ACCENT_TEAL),
+                                    );
+                                }
+                                UpdateState::Error(msg) => {
+                                    if ui
+                                        .link(
+                                            egui::RichText::new("Reintentar")
+                                                .size(11.0)
+                                                .color(STATUS_ORANGE),
+                                        )
+                                        .on_hover_text(msg)
+                                        .clicked()
+                                    {
+                                        self.updater.check_now(false);
+                                    }
                                 }
                             }
-                        }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let (lk_r, _) =
+                            ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
+                        draw_lock_icon(ui.painter(), lk_r.center(), ACCENT_TEAL);
+                        ui.label(
+                            egui::RichText::new("Cifrado E2E · X25519")
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                        );
                     });
                 });
             });
+
+        if switched_to_roles {
+            self.access_panel.sync_for_view(
+                self.settings.normalized_relay_url().as_deref(),
+                &self.settings.access_key,
+                None,
+                ctx,
+            );
+        }
 
         egui::CentralPanel::default()
             .frame(
@@ -1118,213 +1403,449 @@ impl RandyDeskApp {
                 let content_w = ui.available_width().min(1180.0);
                 ui.set_max_width(content_w);
 
-                // Tarjeta Hero Obsidian Craft "Controlar escritorio remoto"
+                match self.active_nav {
+                    NavSection::Equipos => self.render_equipos_view(ui, ctx),
+                    NavSection::Roles => {
+                        let relay_url = self.settings.normalized_relay_url();
+                        let act = self.access_panel.render_embedded(
+                            ui,
+                            ctx,
+                            relay_url.as_deref(),
+                            &self.settings.access_key,
+                        );
+                        self.apply_access_action(act, ctx);
+                    }
+                    NavSection::Ajustes => self.render_ajustes_view(ui, ctx),
+                }
+            });
+    }
+
+    fn render_equipos_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // 1. Command Bar de conexión rápida estilo Linear / Obsidian Craft 2.0
+        egui::Frame::none()
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER_HOVER))
+            .rounding(Rounding::same(11.0))
+            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let mut pressed_enter = false;
+                let mut connect_clicked = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (ic_r, _) =
+                        ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                    draw_monitor_icon(ui.painter(), ic_r.center(), 17.0, ACCENT_BLUE);
+
+                    let right_reserve = 282.0_f32;
+                    let input_w = (ui.available_width() - right_reserve).max(180.0);
+                    let input_resp = styled_text_input(
+                        ui,
+                        &mut self.quick_address,
+                        "Conectar rápido: escribe un ID de 9 dígitos o IP local...",
+                        input_w,
+                        36.0,
+                        13.0,
+                    );
+                    pressed_enter = input_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                    connect_clicked = ui
+                        .add_sized(
+                            [98.0, 36.0],
+                            egui::Button::new(
+                                egui::RichText::new("Conectar")
+                                    .size(12.5)
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(ACCENT_BLUE)
+                            .rounding(Rounding::same(8.0)),
+                        )
+                        .clicked();
+
+                    if ui
+                        .add_sized(
+                            [88.0, 36.0],
+                            egui::Button::new(
+                                egui::RichText::new("+ Agregar")
+                                    .size(12.0)
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_SURFACE_ELEVATED)
+                            .stroke(Stroke::new(1.0_f32, BORDER_HOVER))
+                            .rounding(Rounding::same(8.0)),
+                        )
+                        .clicked()
+                    {
+                        self.host_editor = Some(HostEditor {
+                            editing_idx: None,
+                            name: String::new(),
+                            address: String::new(),
+                            color_idx: (self.hosts.len() % 7) as u8,
+                        });
+                    }
+
+                    let codec_tag = match self.codec_input {
+                        CodecKind::H264 => "H.264",
+                        CodecKind::Jpeg => "JPEG",
+                        CodecKind::Lz4Rgba => "LZ4",
+                    };
+                    ui.menu_button(codec_tag, |ui| {
+                        ui.label("Códec de nueva sesión:");
+                        ui.selectable_value(&mut self.codec_input, CodecKind::Jpeg, "JPEG");
+                        ui.selectable_value(&mut self.codec_input, CodecKind::H264, "H.264 GPU");
+                        ui.selectable_value(
+                            &mut self.codec_input,
+                            CodecKind::Lz4Rgba,
+                            "LZ4 Nítido",
+                        );
+                        ui.separator();
+                        ui.add(
+                            egui::Slider::new(&mut self.quality_input, 35..=95).text("Calidad %"),
+                        );
+                        ui.add(egui::Slider::new(&mut self.fps_input, 5..=60).text("FPS"));
+                    });
+                });
+
+                if connect_clicked || pressed_enter {
+                    let addr = self.quick_address.clone();
+                    self.connect_direct_address(&addr, ctx);
+                }
+            });
+
+        if let Some(notice) = &self.ui_notice {
+            ui.add_space(8.0);
+            ui.colored_label(STATUS_ORANGE, notice);
+        }
+
+        ui.add_space(14.0);
+
+        // 2. Barra de filtros + buscador + toggle Cuadrícula / Lista compacta
+        ui.horizontal(|ui| {
+            egui::Frame::none()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(egui::Margin::same(3.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let all_lbl = format!("Todos ({})", self.hosts.len());
+                        for (tab, lbl) in [
+                            (HostTab::Recent, "Recientes".to_string()),
+                            (HostTab::Favorites, "Favoritos".to_string()),
+                            (HostTab::All, all_lbl),
+                        ] {
+                            let active = self.active_tab == tab;
+                            let btn = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(lbl)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                                )
+                                .fill(if active {
+                                    BG_SURFACE_ELEVATED
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(72.0, 26.0)),
+                            );
+                            if btn.clicked() {
+                                self.active_tab = tab;
+                            }
+                        }
+                    });
+                });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Selector Cuadrícula / Lista compacta
                 egui::Frame::none()
                     .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER_HOVER))
-                    .rounding(Rounding::same(12.0))
-                    .inner_margin(egui::Margin::same(18.0))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(3.0))
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+
+                            let (list_r, list_resp) = ui.allocate_exact_size(
+                                Vec2::new(28.0, 24.0),
+                                egui::Sense::click(),
+                            );
+                            if self.view_mode == HostViewMode::List {
+                                ui.painter().rect_filled(
+                                    list_r,
+                                    Rounding::same(6.0),
+                                    BG_SURFACE_ELEVATED,
+                                );
+                            }
+                            draw_list_icon(
+                                ui.painter(),
+                                list_r.center(),
+                                13.0,
+                                if self.view_mode == HostViewMode::List {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            );
+                            if list_resp.on_hover_text("Lista compacta").clicked() {
+                                self.view_mode = HostViewMode::List;
+                            }
+
+                            let (grid_r, grid_resp) = ui.allocate_exact_size(
+                                Vec2::new(28.0, 24.0),
+                                egui::Sense::click(),
+                            );
+                            if self.view_mode == HostViewMode::Grid {
+                                ui.painter().rect_filled(
+                                    grid_r,
+                                    Rounding::same(6.0),
+                                    BG_SURFACE_ELEVATED,
+                                );
+                            }
+                            draw_grid_icon(
+                                ui.painter(),
+                                grid_r.center(),
+                                13.0,
+                                if self.view_mode == HostViewMode::Grid {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            );
+                            if grid_resp.on_hover_text("Cuadrícula de tarjetas").clicked() {
+                                self.view_mode = HostViewMode::Grid;
+                            }
+                        });
+                    });
+
+                styled_text_input(
+                    ui,
+                    &mut self.search_query,
+                    "Buscar equipo...",
+                    210.0,
+                    32.0,
+                    12.0,
+                );
+            });
+        });
+
+        ui.add_space(14.0);
+        let addresses: Vec<String> = self.hosts.iter().map(|h| h.address.clone()).collect();
+        let online_map = self.presence.snapshot(&addresses);
+        if let Some(act) = render_host_cards(
+            ui,
+            &self.hosts,
+            self.active_tab,
+            self.view_mode,
+            &self.search_query,
+            &online_map,
+            &self.thumbnails,
+        ) {
+            self.handle_card_action(act, ctx);
+        }
+    }
+
+    fn render_ajustes_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(
+            egui::RichText::new("Ajustes del Sistema")
+                .size(20.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(
+                "Servidor Relay cifrado E2E, servicio Windows SYSTEM bajo demanda y guía rápida.",
+            )
+            .size(12.5)
+            .color(TEXT_SECONDARY),
+        );
+        ui.add_space(14.0);
+
+        let mut apply_relay: Option<String> = None;
+        let info = self.host_panel.runtime_info();
+        let relay_ok = info.as_ref().is_some_and(|i| i.relay_connected);
+
+        egui::ScrollArea::vertical()
+            .id_salt("ajustes_scroll")
+            .show(ui, |ui| {
+                // Tarjeta 1: Servidor Relay (Internet)
+                egui::Frame::none()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(11.0))
+                    .inner_margin(egui::Margin::same(16.0))
+                    .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("Controlar escritorio remoto")
-                                    .size(15.0)
+                                egui::RichText::new("Servidor Relay (Internet)")
+                                    .size(14.0)
                                     .strong()
                                     .color(TEXT_PRIMARY),
                             );
-
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.menu_button("Ajustes", |ui| {
-                                        ui.label("Calidad / Fluidez:");
-                                        ui.add(
-                                            egui::Slider::new(&mut self.quality_input, 35..=95)
-                                                .text("Calidad %"),
-                                        );
-                                        ui.add(
-                                            egui::Slider::new(&mut self.fps_input, 5..=60)
-                                                .text("FPS"),
-                                        );
-                                    });
-
+                                    let (lbl, bg, bd, fg) = if relay_ok {
+                                        (
+                                            "Conectado",
+                                            PILL_GREEN_BG,
+                                            PILL_GREEN_BORDER,
+                                            PILL_GREEN_TEXT,
+                                        )
+                                    } else if self.settings.relay_disabled {
+                                        (
+                                            "Solo LAN",
+                                            BG_SURFACE_ELEVATED,
+                                            BORDER_SUBTLE,
+                                            TEXT_SECONDARY,
+                                        )
+                                    } else {
+                                        (
+                                            "Conectando...",
+                                            BG_SURFACE_ELEVATED,
+                                            BORDER_HOVER,
+                                            STATUS_ORANGE,
+                                        )
+                                    };
                                     egui::Frame::none()
-                                        .fill(BG_INPUT)
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .rounding(Rounding::same(8.0))
-                                        .inner_margin(egui::Margin::same(3.0))
+                                        .fill(bg)
+                                        .stroke(Stroke::new(1.0_f32, bd))
+                                        .rounding(Rounding::same(99.0))
+                                        .inner_margin(egui::Margin::symmetric(9.0, 2.0))
                                         .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 3.0;
-                                                for (kind, lbl) in [
-                                                    (CodecKind::Lz4Rgba, "LZ4 Nítido"),
-                                                    (CodecKind::Jpeg, "JPEG"),
-                                                    (CodecKind::H264, "H.264"),
-                                                ] {
-                                                    let active = self.codec_input == kind;
-                                                    let resp = ui.add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new(lbl)
-                                                                .size(11.0)
-                                                                .color(if active {
-                                                                    TEXT_PRIMARY
-                                                                } else {
-                                                                    TEXT_SECONDARY
-                                                                }),
-                                                        )
-                                                        .fill(if active {
-                                                            ACCENT_BLUE
-                                                        } else {
-                                                            Color32::TRANSPARENT
-                                                        })
-                                                        .stroke(Stroke::NONE)
-                                                        .rounding(Rounding::same(6.0))
-                                                        .min_size(Vec2::new(48.0, 22.0)),
-                                                    );
-                                                    if resp.clicked() {
-                                                        self.codec_input = kind;
-                                                    }
-                                                }
-                                            });
+                                            ui.label(
+                                                egui::RichText::new(lbl)
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(fg),
+                                            );
                                         });
                                 },
                             );
                         });
-
-                        ui.add_space(12.0);
-                        let mut pressed_enter = false;
-                        let mut connect_clicked = false;
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Todo el tráfico viaja cifrado extremo a extremo (X25519 + ChaCha20). Si hay ruta directa, promociona automáticamente a P2P/LAN.",
+                            )
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                        );
+                        ui.add_space(10.0);
+                        ui.add_sized(
+                            [ui.available_width().max(260.0), 32.0],
+                            egui::TextEdit::singleline(&mut self.relay_url_input)
+                                .font(egui::FontId::monospace(12.0))
+                                .hint_text(DEFAULT_RELAY_URL),
+                        );
+                        if let Some(msg) = &self.relay_modal_msg {
+                            ui.add_space(6.0);
+                            ui.colored_label(ACCENT_TEAL, msg);
+                        }
+                        ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            let input_w = (ui.available_width() - 134.0).max(220.0);
-                            let input_resp = styled_text_input(
-                                ui,
-                                &mut self.quick_address,
-                                "Escribe el ID de 9 dígitos o IP local (ej. 482 910 331)...",
-                                input_w,
-                                42.0,
-                                14.0,
-                            );
-                            pressed_enter = input_resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-                            connect_clicked = ui
-                                .add_sized(
-                                    [122.0, 42.0],
+                            if ui
+                                .add(
                                     egui::Button::new(
-                                        egui::RichText::new("Conectar")
-                                            .size(13.5)
+                                        egui::RichText::new("Guardar y conectar")
                                             .color(Color32::WHITE)
                                             .strong(),
                                     )
-                                    .fill(ACCENT_BLUE)
-                                    .rounding(Rounding::same(8.0)),
+                                    .fill(ACCENT_BLUE),
                                 )
-                                .clicked();
+                                .clicked()
+                            {
+                                apply_relay = Some(self.relay_url_input.trim().to_string());
+                            }
+                            if ui.button("Usar por defecto").clicked() {
+                                self.relay_url_input = DEFAULT_RELAY_URL.to_string();
+                                apply_relay = Some(DEFAULT_RELAY_URL.to_string());
+                            }
+                            if ui.button("Solo red local").clicked() {
+                                self.relay_url_input.clear();
+                                apply_relay = Some(String::new());
+                            }
                         });
-
-                        if connect_clicked || pressed_enter {
-                            let addr = self.quick_address.clone();
-                            self.connect_direct_address(&addr, ctx);
-                        }
                     });
-
-                if let Some(notice) = &self.ui_notice {
-                    ui.add_space(8.0);
-                    ui.colored_label(STATUS_ORANGE, notice);
-                }
-
-                ui.add_space(16.0);
-
-                // Barra de pestañas segmentadas + Buscador + "+ Agregar"
-                ui.horizontal(|ui| {
-                    egui::Frame::none()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(egui::Margin::same(3.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                for (tab, lbl) in [
-                                    (HostTab::Recent, "Recientes"),
-                                    (HostTab::Favorites, "Favoritos"),
-                                    (HostTab::All, "Todos"),
-                                ] {
-                                    let active = self.active_tab == tab;
-                                    let btn = ui.add(
-                                        egui::Button::new(
-                                            egui::RichText::new(lbl).size(12.0).color(if active {
-                                                TEXT_PRIMARY
-                                            } else {
-                                                TEXT_SECONDARY
-                                            }),
-                                        )
-                                        .fill(if active {
-                                            BG_SURFACE_ELEVATED
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        })
-                                        .stroke(Stroke::NONE)
-                                        .rounding(Rounding::same(6.0))
-                                        .min_size(Vec2::new(72.0, 26.0)),
-                                    );
-                                    if btn.clicked() {
-                                        self.active_tab = tab;
-                                    }
-                                }
-                            });
-                        });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_sized(
-                                [96.0, 34.0],
-                                egui::Button::new(
-                                    egui::RichText::new("+ Agregar")
-                                        .size(12.5)
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .fill(BG_SURFACE_ELEVATED)
-                                .stroke(Stroke::new(1.0_f32, BORDER_HOVER))
-                                .rounding(Rounding::same(8.0)),
-                            )
-                            .clicked()
-                        {
-                            self.host_editor = Some(HostEditor {
-                                editing_idx: None,
-                                name: String::new(),
-                                address: String::new(),
-                                color_idx: (self.hosts.len() % 7) as u8,
-                            });
-                        }
-
-                        styled_text_input(
-                            ui,
-                            &mut self.search_query,
-                            "Buscar equipo...",
-                            220.0,
-                            34.0,
-                            12.5,
-                        );
-                    });
-                });
 
                 ui.add_space(14.0);
-                let addresses: Vec<String> = self.hosts.iter().map(|h| h.address.clone()).collect();
-                let online_map = self.presence.snapshot(&addresses);
-                if let Some(act) = render_host_cards(
-                    ui,
-                    &self.hosts,
-                    self.active_tab,
-                    &self.search_query,
-                    &online_map,
-                    &self.thumbnails,
-                ) {
-                    self.handle_card_action(act, ctx);
-                }
+
+                // Tarjeta 2: Servicio Windows SYSTEM y recepción entrante
+                self.host_panel.render_settings_card(ui, &self.rt_handle);
+
+                ui.add_space(14.0);
+
+                // Tarjeta 3: Guía rápida y atajos
+                egui::Frame::none()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(11.0))
+                    .inner_margin(egui::Margin::same(16.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new("Guía rápida y atajos")
+                                .size(14.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(8.0);
+                        for (t, d) in [
+                            (
+                                "1. Dar soporte sin fricción:",
+                                "La PC que recibe ayuda no necesita clave: solo abre RandyDesk y comparte su ID de 9 dígitos.",
+                            ),
+                            (
+                                "2. Control por roles (Senior / Junior):",
+                                "Desde Roles y Accesos puedes crear claves personalizadas o aleatorias, revocar temporalmente y reactivar sin cambiar la clave.",
+                            ),
+                            (
+                                "3. Tecla Windows, Alt+Tab y bandeja:",
+                                "Con el puntero sobre el escritorio remoto, las teclas de sistema actúan directo en la otra PC. Minimizar mantiene RandyDesk en la bandeja.",
+                            ),
+                        ] {
+                            ui.label(
+                                egui::RichText::new(t)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(egui::RichText::new(d).size(11.5).color(TEXT_MUTED));
+                            ui.add_space(6.0);
+                        }
+                    });
             });
+
+        if let Some(raw) = apply_relay {
+            let normalized = normalize_relay_ws_url(&raw).unwrap_or_default();
+            self.settings.relay_disabled = normalized.is_empty();
+            self.settings.relay_url = normalized.clone();
+            self.relay_url_input = normalized;
+            match save_settings(&self.settings) {
+                Ok(()) => {
+                    self.host_panel
+                        .set_relay_url(self.settings.normalized_relay_url(), &self.rt_handle);
+                    self.access_panel.refresh_me(
+                        self.settings.normalized_relay_url().as_deref(),
+                        self.settings.trimmed_access_key(),
+                        ctx,
+                    );
+                    self.relay_modal_msg = Some(if self.settings.relay_disabled {
+                        "Relay desactivado (modo solo red local).".into()
+                    } else {
+                        "Servidor Relay guardado y conectando...".into()
+                    });
+                }
+                Err(err) => self.relay_modal_msg = Some(format!("Error guardando: {err}")),
+            }
+        }
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
@@ -1478,149 +1999,27 @@ impl RandyDeskApp {
             self.host_editor = None;
         }
 
-        // 3. Modal Configurar servidor Relay
-        if self.show_relay_modal {
-            let mut open = true;
-            let mut apply_relay: Option<String> = None;
-            egui::Window::new("Configurar servidor Relay (Internet)")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_max_width(430.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "RandyDesk ya incluye su servidor por defecto. Todo el tráfico viaja cifrado E2E.",
-                        )
-                        .color(TEXT_MUTED),
-                    );
-                    ui.add_space(8.0);
-                    ui.add_sized(
-                        [410.0, 30.0],
-                        egui::TextEdit::singleline(&mut self.relay_url_input)
-                            .hint_text(DEFAULT_RELAY_URL),
-                    );
-                    if let Some(msg) = &self.relay_modal_msg {
-                        ui.add_space(6.0);
-                        ui.colored_label(ACCENT_TEAL, msg);
-                    }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Guardar y conectar").color(Color32::WHITE),
-                                )
-                                .fill(ACCENT_BLUE),
-                            )
-                            .clicked()
-                        {
-                            apply_relay = Some(self.relay_url_input.trim().to_string());
-                        }
-                        if ui.button("Usar por defecto").clicked() {
-                            self.relay_url_input = DEFAULT_RELAY_URL.to_string();
-                            apply_relay = Some(DEFAULT_RELAY_URL.to_string());
-                        }
-                        if ui.button("Solo red local").clicked() {
-                            self.relay_url_input.clear();
-                            apply_relay = Some(String::new());
-                        }
-                    });
-                });
-
-            if let Some(raw) = apply_relay {
-                let normalized = normalize_relay_ws_url(&raw).unwrap_or_default();
-                self.settings.relay_disabled = normalized.is_empty();
-                self.settings.relay_url = normalized.clone();
-                self.relay_url_input = normalized;
-                match save_settings(&self.settings) {
-                    Ok(()) => {
-                        self.host_panel
-                            .set_relay_url(self.settings.normalized_relay_url(), &self.rt_handle);
-                        self.access_panel.refresh_me(
-                            self.settings.normalized_relay_url().as_deref(),
-                            self.settings.trimmed_access_key(),
-                            ctx,
-                        );
-                        self.relay_modal_msg = Some(if self.settings.relay_disabled {
-                            "Relay desactivado (modo solo red local).".into()
-                        } else {
-                            "Servidor Relay guardado y conectando...".into()
-                        });
-                    }
-                    Err(err) => self.relay_modal_msg = Some(format!("Error guardando: {err}")),
-                }
-            }
-            if !open {
-                self.show_relay_modal = false;
-            }
-        }
-
-        // 4. Modal Guía rápida
-        if self.show_guide {
-            let mut open = true;
-            egui::Window::new("Guía rápida — Conexión ilimitada")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_max_width(430.0);
-                    ui.label("1. Conexión directa sin contraseña:");
-                    ui.label(
-                        egui::RichText::new(
-                            "Escribe el ID de 9 dígitos del otro equipo y pulsa Conectar (o haz clic en su tarjeta).",
-                        )
-                        .color(TEXT_MUTED),
-                    );
-                    ui.add_space(8.0);
-                    ui.label("2. Bandeja del sistema:");
-                    ui.label(
-                        egui::RichText::new(
-                            "Al minimizar la ventana queda en la bandeja de Windows (junto al reloj) manteniendo tu conexión activa.",
-                        )
-                        .color(TEXT_MUTED),
-                    );
-                    ui.add_space(8.0);
-                    ui.label("3. Tecla Windows y nitidez:");
-                    ui.label(
-                        egui::RichText::new(
-                            "Con el puntero sobre el escritorio remoto, la tecla Win y Alt+Tab actúan directo en la otra PC. Si ves texto pequeño en un IDE, prueba modo 'Nítido'.",
-                        )
-                        .color(TEXT_MUTED),
-                    );
-                });
-            if !open {
-                self.show_guide = false;
-            }
-        }
-
-        // 5. Modal de Roles y Clave de Acceso (Senior / Junior)
+        // 3. Modal fallback de Roles y Clave de Acceso (si se disparó desde pestaña remota)
         let relay_url = self.settings.normalized_relay_url();
-        match self
+        let act = self
             .access_panel
-            .render_modal(ctx, relay_url.as_deref(), &self.settings.access_key)
-        {
-            AccessModalAction::None => {}
-            AccessModalAction::SaveAccessKey(new_key) => {
-                self.settings.access_key = new_key;
-                let _ = save_settings(&self.settings);
-                self.access_panel.refresh_me(
-                    self.settings.normalized_relay_url().as_deref(),
-                    self.settings.trimmed_access_key(),
-                    ctx,
-                );
-            }
-            AccessModalAction::ClearAccessKey => {
-                self.settings.access_key.clear();
-                let _ = save_settings(&self.settings);
-                self.access_panel.refresh_me(
-                    self.settings.normalized_relay_url().as_deref(),
-                    None,
-                    ctx,
-                );
-            }
+            .render_modal(ctx, relay_url.as_deref(), &self.settings.access_key);
+        self.apply_access_action(act, ctx);
+
+        // 4. Borde fino exterior de 1px en modo ventana frameless (no maximizada)
+        let is_max_or_full = ctx.input(|i| {
+            i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)
+        });
+        if !is_max_or_full {
+            let fg = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("frameless_outer_border"),
+            ));
+            fg.rect_stroke(
+                ctx.screen_rect().shrink(0.5),
+                Rounding::ZERO,
+                Stroke::new(1.0_f32, BORDER_HOVER),
+            );
         }
     }
 }

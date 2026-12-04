@@ -3,9 +3,9 @@
 use crate::net::SessionStats;
 use crate::theme::{
     ACCENT_BLUE, ACCENT_DANGER_TEXT, ACCENT_TEAL, BG_SURFACE_ELEVATED, BORDER_HOVER,
-    PILL_AMBER_BG, PILL_AMBER_TEXT, PILL_GREEN_BG, PILL_GREEN_BORDER,
-    PILL_GREEN_TEXT, PILL_RED_BG, PILL_RED_BORDER, STATUS_ORANGE, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    PILL_AMBER_BG, PILL_AMBER_TEXT, PILL_BLUE_BG, PILL_BLUE_BORDER, PILL_BLUE_TEXT,
+    PILL_GREEN_BG, PILL_GREEN_BORDER, PILL_GREEN_TEXT, PILL_RED_BG, PILL_RED_BORDER,
+    STATUS_ORANGE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::win_hook::{KeyboardHookGuard, KeyboardMode};
 use eframe::egui::{self, Color32, Rounding, Shape, Stroke, Vec2};
@@ -110,23 +110,18 @@ pub fn render_session_overlay(
 
     if state.bar_collapsed {
         let resp = egui::Area::new(egui::Id::new("session_floating_tab"))
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 2.0))
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 6.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let fill = Color32::from_rgba_unmultiplied(16, 19, 25, 240);
+                let fill = Color32::from_rgba_unmultiplied(17, 22, 34, 245);
                 let frame_resp = egui::Frame::none()
                     .fill(fill)
                     .stroke(Stroke::new(1.0_f32, BORDER_HOVER))
-                    .rounding(Rounding {
-                        nw: 0.0,
-                        ne: 0.0,
-                        sw: 8.0,
-                        se: 8.0,
-                    })
-                    .inner_margin(egui::Margin::symmetric(14.0, 4.0))
+                    .rounding(Rounding::same(99.0))
+                    .inner_margin(egui::Margin::symmetric(14.0, 5.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.x = 7.0;
                             let (dot_rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                             let dot_color = if input.reconnecting.is_some() {
@@ -135,8 +130,24 @@ pub fn render_session_overlay(
                                 ACCENT_TEAL
                             };
                             ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
+                            let summary = if let Some((attempt, _)) = input.reconnecting {
+                                format!("{} · Reconectando #{attempt}", input.host_name)
+                            } else {
+                                let mut parts = vec![input.host_name.to_string()];
+                                if !input.stats.transport_label.is_empty() {
+                                    parts.push(input.stats.transport_label.clone());
+                                }
+                                if let Some(ms) = input.stats.rtt_ms {
+                                    parts.push(format!("{ms} ms"));
+                                }
+                                if input.stats.fps > 0.5 {
+                                    parts.push(format!("{:.0} FPS", input.stats.fps));
+                                }
+                                parts.push("Mostrar barra".to_string());
+                                parts.join(" · ")
+                            };
                             ui.label(
-                                egui::RichText::new("RandyDesk")
+                                egui::RichText::new(summary)
                                     .size(11.5)
                                     .strong()
                                     .color(TEXT_PRIMARY),
@@ -163,7 +174,7 @@ pub fn render_session_overlay(
             state.bar_collapsed = false;
         }
     } else {
-        let bar_fill = Color32::from_rgba_unmultiplied(16, 19, 25, 240);
+        let bar_fill = Color32::from_rgba_unmultiplied(17, 22, 34, 246);
         let bar_resp = egui::Area::new(egui::Id::new("session_floating_bar"))
             .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
             .order(egui::Order::Foreground)
@@ -171,7 +182,7 @@ pub fn render_session_overlay(
                 egui::Frame::none()
                     .fill(bar_fill)
                     .stroke(Stroke::new(1.0_f32, BORDER_HOVER))
-                    .rounding(Rounding::same(12.0))
+                    .rounding(Rounding::same(11.0))
                     .inner_margin(egui::Margin::symmetric(12.0, 6.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -192,43 +203,57 @@ pub fn render_session_overlay(
                                     format!("Reconectando #{attempt}"),
                                 );
                             } else {
+                                let mut metrics = Vec::new();
+                                if !input.stats.transport_label.is_empty() {
+                                    metrics.push(input.stats.transport_label.clone());
+                                }
+                                if let Some(ms) = input.stats.rtt_ms {
+                                    metrics.push(format!("{ms} ms"));
+                                }
+                                if input.stats.fps > 0.5 {
+                                    metrics.push(format!("{:.0} FPS", input.stats.fps));
+                                }
+                                if !metrics.is_empty() {
+                                    egui::Frame::none()
+                                        .fill(PILL_GREEN_BG)
+                                        .stroke(Stroke::new(1.0_f32, PILL_GREEN_BORDER))
+                                        .rounding(Rounding::same(99.0))
+                                        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(metrics.join(" · "))
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(PILL_GREEN_TEXT),
+                                            );
+                                        });
+                                }
+
+                                let codec_lbl = match state.codec {
+                                    CodecKind::H264 => "H.264",
+                                    CodecKind::Jpeg => "JPEG",
+                                    CodecKind::Lz4Rgba => "LZ4",
+                                };
+                                egui::Frame::none()
+                                    .fill(PILL_BLUE_BG)
+                                    .stroke(Stroke::new(1.0_f32, PILL_BLUE_BORDER))
+                                    .rounding(Rounding::same(99.0))
+                                    .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(codec_lbl)
+                                                .size(10.0)
+                                                .strong()
+                                                .color(PILL_BLUE_TEXT),
+                                        );
+                                    });
+
                                 ui.label(
                                     egui::RichText::new(input.host_name)
-                                        .size(12.5)
+                                        .size(12.0)
                                         .strong()
                                         .color(TEXT_PRIMARY),
                                 );
-
-                                if !input.stats.transport_label.is_empty()
-                                    || input.stats.rtt_ms.is_some()
-                                {
-                                    let t_label = match (
-                                        input.stats.transport_label.is_empty(),
-                                        input.stats.rtt_ms,
-                                    ) {
-                                        (false, Some(ms)) => {
-                                            format!("{} · {ms} ms", input.stats.transport_label)
-                                        }
-                                        (false, None) => input.stats.transport_label.clone(),
-                                        (true, Some(ms)) => format!("{ms} ms"),
-                                        (true, None) => String::new(),
-                                    };
-                                    if !t_label.is_empty() {
-                                        egui::Frame::none()
-                                            .fill(PILL_GREEN_BG)
-                                            .stroke(Stroke::new(1.0_f32, PILL_GREEN_BORDER))
-                                            .rounding(Rounding::same(99.0))
-                                            .inner_margin(egui::Margin::symmetric(7.0, 2.0))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(t_label)
-                                                        .size(10.0)
-                                                        .strong()
-                                                        .color(PILL_GREEN_TEXT),
-                                                );
-                                            });
-                                    }
-                                }
                             }
 
                             ui.separator();
