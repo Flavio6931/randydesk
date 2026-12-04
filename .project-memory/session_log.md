@@ -337,3 +337,8 @@
   - `cargo build --release`: `target\release\RandyDesk.exe` = `19,809,792` bytes (`18.89 MB`), auditoría de cero secretos aprobada y Release `v1.0.0` publicado en `Flavio6931/randydesk`.
 - **Próximos pasos:**
   - Prueba visual e interactiva en vivo de `RandyDesk v1.0.0` en el equipo de Flavio.
+
+## 2026-12-03 — `v1.0.1`: Fix `custom-protocol` en Tauri v2 (Frontend Incrustado)
+- **Causa raíz:** `crates/randydesk-tauri/Cargo.toml` no activaba el feature `tauri/custom-protocol` por defecto, haciendo que `cargo build -p randydesk-tauri --release` generara un ejecutable apuntando a `devUrl` (`http://localhost:5173`) en lugar de incrustar `apps/randydesk-ui/dist`.
+- **Corrección:** Añadido `[features] default = ["custom-protocol"]` (`custom-protocol = ["tauri/custom-protocol"]`) en `crates/randydesk-tauri/Cargo.toml` y versión subida a `1.0.1`.
+- **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (80/80 OK), `cargo build -p randydesk-tauri --release` OK (`18.95 MB`), verificado por inspección binaria que `index.html`, `index-n8B8QK6Y.css` e `index-Soavc4rV.js` están incrustados en `target\release\RandyDesk.exe`. Publicado Release `v1.0.1` y actualizado asset de `v1.0.0`.
