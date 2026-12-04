@@ -17,10 +17,13 @@ import {
   Wifi,
   BookOpen,
   Lock,
+  Download,
+  HardDrive,
 } from 'lucide-react';
-import type { AppSettings, HostInfo, ToastKind } from '../types/randydesk';
+import type { AppSettings, HostInfo, InstallStatus, ToastKind } from '../types/randydesk';
 import {
   copyText,
+  installAppToWindows,
   installOrUpdateService,
   relaunchAsAdmin,
   saveRelayUrl,
@@ -28,20 +31,23 @@ import {
   setHostPort,
   startSystemService,
   toggleHostRunning,
+  uninstallAppFromWindows,
   uninstallSystemService,
 } from '../lib/tauri';
 import { extractErrorMessage } from '../lib/format';
 
 interface SettingsViewProps {
   hostInfo: HostInfo | null;
+  installStatus: InstallStatus | null;
   settings: AppSettings | null;
   onRefreshAll: () => Promise<void>;
   onToast: (kind: ToastKind, message: string) => void;
 }
 
-/** Vista Ajustes: Servidor Relay (Internet), Servicio Windows SYSTEM y Guía rápida. */
+/** Vista Ajustes: Instalación en Windows, Servidor Relay, Servicio Windows SYSTEM y Guía rápida. */
 export const SettingsView: React.FC<SettingsViewProps> = ({
   hostInfo,
+  installStatus,
   settings,
   onRefreshAll,
   onToast,
@@ -196,9 +202,113 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <div>
         <h1 className="text-[18px] font-semibold text-white tracking-tight">Ajustes</h1>
         <p className="text-[12.5px] text-[#8B949E]">
-          Configura el servidor Relay de Internet, el servicio Windows SYSTEM y la seguridad de este equipo.
+          Instala RandyDesk en Windows, configura el servidor Relay y gestiona el servicio SYSTEM.
         </p>
       </div>
+
+      {/* Tarjeta destacada: Instalación en Windows (estilo RustDesk) */}
+      <section className="bg-[#141821] border border-[#1F2533] rounded-2xl p-5 shadow-card">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div
+              className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                installStatus?.running_from_installed
+                  ? 'bg-[#10B981]/15 border-[#10B981]/30 text-[#6EE7B7]'
+                  : 'bg-[#2F81F7]/15 border-[#2F81F7]/30 text-[#79B8FF]'
+              }`}
+            >
+              <HardDrive className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-[14.5px] font-semibold text-white">
+                  Instalación en Windows
+                </h2>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                    installStatus?.running_from_installed
+                      ? 'bg-[#10B981]/15 text-[#6EE7B7] border-[#10B981]/30'
+                      : installStatus?.installed
+                      ? 'bg-[#F59E0B]/15 text-[#FCD34D] border-[#F59E0B]/30'
+                      : 'bg-[#2F81F7]/15 text-[#79B8FF] border-[#2F81F7]/30'
+                  }`}
+                >
+                  {installStatus?.running_from_installed
+                    ? 'Instalado en Windows'
+                    : installStatus?.installed
+                    ? 'Ejecutando copia portable'
+                    : 'Modo portable'}
+                </span>
+              </div>
+              <p className="text-[12px] text-[#8B949E] max-w-2xl">
+                {installStatus?.running_from_installed
+                  ? 'RandyDesk está instalado en Program Files con Menú Inicio, Escritorio, Aplicaciones instaladas y actualización automática desde GitHub.'
+                  : 'Instala RandyDesk fijo en Windows (Program Files, Menú Inicio, Escritorio, Aplicaciones instaladas y servicio SYSTEM) conservando las actualizaciones automáticas.'}
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-[#8B949E]">
+                <span className="font-mono px-2 py-0.5 rounded bg-[#0B0D11] border border-[#1F2533] text-[#C9D1D9]">
+                  {installStatus?.install_path || 'C:\\Program Files\\RandyDesk\\RandyDesk.exe'}
+                </span>
+                {installStatus?.start_menu_shortcut && (
+                  <span className="px-2 py-0.5 rounded bg-[#10B981]/10 border border-[#10B981]/25 text-[#6EE7B7]">
+                    Menú Inicio ✓
+                  </span>
+                )}
+                {installStatus?.desktop_shortcut && (
+                  <span className="px-2 py-0.5 rounded bg-[#10B981]/10 border border-[#10B981]/25 text-[#6EE7B7]">
+                    Escritorio ✓
+                  </span>
+                )}
+                <span className="px-2 py-0.5 rounded bg-[#2F81F7]/10 border border-[#2F81F7]/25 text-[#79B8FF]">
+                  Auto-actualización activa
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() =>
+                runServiceAction(
+                  'install-app',
+                  installAppToWindows,
+                  'Instalando RandyDesk en Windows... La versión instalada se abrirá en unos segundos.'
+                )
+              }
+              className="h-9 px-4 rounded-lg bg-[#2F81F7] hover:bg-[#388BFD] text-white text-[12.5px] font-semibold inline-flex items-center gap-2 transition-colors disabled:opacity-50"
+            >
+              <Download className="w-4 h-4" />
+              <span>
+                {installStatus?.running_from_installed
+                  ? 'Reparar / Actualizar accesos'
+                  : installStatus?.installed
+                  ? 'Actualizar instalación en Windows'
+                  : 'Instalar en Windows'}
+              </span>
+            </button>
+
+            {installStatus?.installed && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() =>
+                  runServiceAction(
+                    'uninstall-app',
+                    uninstallAppFromWindows,
+                    'Desinstalando RandyDesk de Windows...'
+                  )
+                }
+                className="h-9 px-3.5 rounded-lg bg-[#EF4444]/10 hover:bg-[#EF4444]/20 border border-[#EF4444]/30 text-[#FCA5A5] text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Desinstalar de Windows</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
 
       {/* Grid de 2 columnas */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start">

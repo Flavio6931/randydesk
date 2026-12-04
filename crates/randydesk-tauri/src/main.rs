@@ -9,6 +9,7 @@ mod config;
 mod decoder;
 mod file_transfer;
 mod host_service;
+mod installer;
 mod keymap;
 mod presence;
 mod relay_session;
@@ -59,6 +60,29 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--uninstall-service") {
         init_logging();
         return randydesk_host::win_service::uninstall_service_now();
+    }
+
+    if args.iter().any(|a| a == "--install-app") {
+        init_logging();
+        let host_id = arg_value(&args, "--host-id");
+        let source_dir = arg_value(&args, "--source-dir").map(PathBuf::from);
+        let wait_pid = arg_value(&args, "--wait-pid")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        return installer::run_install_app(host_id.as_deref(), source_dir.as_deref(), wait_pid);
+    }
+
+    if args.iter().any(|a| a == "--uninstall-app") {
+        init_logging();
+        return installer::run_uninstall_app_entry();
+    }
+
+    if args.iter().any(|a| a == "--uninstall-app-worker") {
+        init_logging();
+        let wait_pid = arg_value(&args, "--wait-pid")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        return installer::run_uninstall_app_worker(wait_pid);
     }
 
     if args.iter().any(|a| a == "--apply-update") {
@@ -136,6 +160,9 @@ fn main() -> Result<()> {
             commands::start_system_service,
             commands::uninstall_system_service,
             commands::relaunch_as_admin,
+            commands::get_install_status,
+            commands::install_app_to_windows,
+            commands::uninstall_app_from_windows,
             commands::list_hosts,
             commands::save_host,
             commands::delete_host,

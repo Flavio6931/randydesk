@@ -47,6 +47,15 @@ export interface AppSettings {
   version: string;
 }
 
+export interface InstallStatus {
+  installed: boolean;
+  running_from_installed: boolean;
+  install_path: string;
+  installed_version: string | null;
+  start_menu_shortcut: boolean;
+  desktop_shortcut: boolean;
+}
+
 export interface SaveRelayResult {
   message: string;
   relay_disabled: boolean;

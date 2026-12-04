@@ -9,6 +9,7 @@ import type {
   AppSettings,
   CodecKind,
   HostInfo,
+  InstallStatus,
   ManagedUser,
   RemoteFileEntry,
   SavedHost,
@@ -286,6 +287,30 @@ export async function relaunchAsAdmin(): Promise<void> {
     return;
   }
   return invoke<void>('relaunch_as_admin');
+}
+
+export async function getInstallStatus(): Promise<InstallStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      installed: false,
+      running_from_installed: false,
+      install_path: 'C:\\Program Files\\RandyDesk\\RandyDesk.exe',
+      installed_version: null,
+      start_menu_shortcut: false,
+      desktop_shortcut: false,
+    };
+  }
+  return invoke<InstallStatus>('get_install_status');
+}
+
+export async function installAppToWindows(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('install_app_to_windows');
+}
+
+export async function uninstallAppFromWindows(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('uninstall_app_from_windows');
 }
 
 // ============================================================================

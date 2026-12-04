@@ -11,11 +11,13 @@ import {
   Users,
   Wifi,
   Cpu,
+  Download,
 } from 'lucide-react';
 import type {
   AccessIdentity,
   AppSettings,
   HostInfo,
+  InstallStatus,
   NavSection,
   UpdateState,
 } from '../types/randydesk';
@@ -24,6 +26,7 @@ interface SidebarProps {
   activeSection: NavSection;
   onSelectSection: (section: NavSection) => void;
   hostInfo: HostInfo | null;
+  installStatus: InstallStatus | null;
   settings: AppSettings | null;
   identity: AccessIdentity | null;
   updateState: UpdateState | null;
@@ -38,6 +41,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeSection,
   onSelectSection,
   hostInfo,
+  installStatus,
   settings,
   identity,
   updateState,
@@ -233,6 +237,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="mt-2.5 w-full text-left px-2.5 py-1.5 rounded-md bg-[#F59E0B]/10 border border-[#F59E0B]/25 text-[11px] text-[#FCD34D] hover:bg-[#F59E0B]/15 transition-colors"
             >
               Servicio SYSTEM requiere actualización →
+            </button>
+          )}
+
+          {installStatus && !installStatus.running_from_installed && (
+            <button
+              type="button"
+              onClick={() => onSelectSection('settings')}
+              className="mt-2.5 w-full flex items-center justify-between px-2.5 py-1.5 rounded-md bg-[#2F81F7]/12 border border-[#2F81F7]/30 text-[11px] font-medium text-[#79B8FF] hover:bg-[#2F81F7]/20 transition-colors"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Download className="w-3 h-3" />
+                {installStatus.installed ? 'Abrir versión instalada' : 'Instalar en Windows'}
+              </span>
+              <span>→</span>
             </button>
           )}
         </div>

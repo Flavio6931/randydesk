@@ -635,19 +635,29 @@ fn spawn_apply_process(
     Ok(())
 }
 
-/// Espera al cierre del proceso anterior, reemplaza el ejecutable, actualiza `SYSTEM` si aplica y relanza.
-pub fn run_apply_update(target: &Path, wait_pid: u32, reinstall_service: bool) -> Result<()> {
-    if wait_pid != 0 {
-        unsafe {
-            if let Ok(proc_h) = OpenProcess(PROCESS_SYNCHRONIZE, false, wait_pid) {
-                let _ = WaitForSingleObject(proc_h, 12_000);
-                let _ = CloseHandle(proc_h);
-            }
+/// Espera de forma acotada a que termine un proceso Windows antes de reemplazar binarios.
+pub fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        if let Ok(proc_h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(proc_h, timeout_ms);
+            let _ = CloseHandle(proc_h);
         }
     }
+}
+
+/// Espera al cierre del proceso anterior, reemplaza el ejecutable, actualiza `SYSTEM` si aplica y relanza.
+pub fn run_apply_update(target: &Path, wait_pid: u32, reinstall_service: bool) -> Result<()> {
+    wait_for_pid_exit(wait_pid, 12_000);
 
     crate::tray::close_other_gui_instances();
-    std::thread::sleep(Duration::from_millis(350));
+    // Si la app está instalada en Program Files junto con RandyDeskService, detenemos el servicio antes de reemplazar el binario.
+    if reinstall_service || crate::installer::paths_equal_ci(target, &crate::installer::installed_exe_path()) {
+        let _ = randydesk_host::win_service::stop_service_now(Duration::from_secs(5));
+    }
+    std::thread::sleep(Duration::from_millis(400));
 
     let new_exe = std::env::current_exe().context("no se pudo leer ruta del actualizador")?;
     let mut backup_path = PathBuf::from(target.as_os_str());
@@ -695,16 +705,25 @@ pub fn run_apply_update(target: &Path, wait_pid: u32, reinstall_service: bool) -
         let _ = fs::remove_file(&backup_path);
     }
 
+    crate::installer::refresh_installed_registry_version(target, env!("CARGO_PKG_VERSION"));
+
     if reinstall_service {
         if let Err(err) = randydesk_host::win_service::install_service_now(None, None) {
             warn!("No se pudo actualizar RandyDeskService tras actualizar: {err:#}");
         }
     }
 
-    let _ = std::process::Command::new(target)
-        .arg("--cleanup-file")
-        .arg(&new_exe)
-        .spawn();
+    if crate::installer::paths_equal_ci(target, &crate::installer::installed_exe_path())
+        && randydesk_host::input::is_process_elevated()
+    {
+        crate::installer::relaunch_user_process(target);
+        crate::installer::schedule_self_cleanup(&new_exe);
+    } else {
+        let _ = std::process::Command::new(target)
+            .arg("--cleanup-file")
+            .arg(&new_exe)
+            .spawn();
+    }
     Ok(())
 }
 

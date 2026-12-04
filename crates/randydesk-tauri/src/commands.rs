@@ -10,6 +10,10 @@ use crate::config::{
 };
 use crate::file_transfer::RemoteFileEntryDto;
 use crate::host_service::HostInfoDto;
+use crate::installer::{
+    query_install_status, request_install_app_elevated, request_uninstall_app_elevated,
+    InstallStatusDto,
+};
 use crate::keymap::{map_dom_key_event, map_js_mouse_button};
 use crate::presence::fetch_presence;
 use crate::session::{parse_codec, ConnectRequest, SessionCmd, SessionStateDto};
@@ -162,6 +166,38 @@ pub fn uninstall_system_service(state: State<'_, AppState>) -> Result<(), String
 #[tauri::command]
 pub fn relaunch_as_admin(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     randydesk_host::input::relaunch_as_admin().map_err(|e| format!("{e}"))?;
+    state.shutdown_all();
+    app.exit(0);
+    Ok(())
+}
+
+/// Devuelve si RandyDesk está instalado en `C:\Program Files\RandyDesk\RandyDesk.exe` y accesos directos.
+#[tauri::command]
+pub fn get_install_status() -> InstallStatusDto {
+    query_install_status()
+}
+
+/// Instala RandyDesk en Windows (`Program Files`, Menú Inicio, Escritorio, Aplicaciones instaladas y SYSTEM).
+#[tauri::command]
+pub fn install_app_to_windows(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let (host_id, port, password, relay_url) = {
+        let mut host = state
+            .host
+            .lock()
+            .map_err(|_| "Controlador de host bloqueado".to_string())?;
+        host.install_params()
+    };
+    request_install_app_elevated(host_id.as_deref(), port, &password, relay_url.as_deref())
+        .map_err(|e| format!("{e}"))?;
+    state.shutdown_all();
+    app.exit(0);
+    Ok(())
+}
+
+/// Desinstala RandyDesk de Windows (accesos directos, Registro, servicio SYSTEM y `Program Files\RandyDesk`).
+#[tauri::command]
+pub fn uninstall_app_from_windows(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    request_uninstall_app_elevated().map_err(|e| format!("{e}"))?;
     state.shutdown_all();
     app.exit(0);
     Ok(())

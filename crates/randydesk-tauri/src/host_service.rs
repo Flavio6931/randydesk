@@ -199,6 +199,17 @@ impl HostController {
         }
     }
 
+    /// Devuelve los parámetros actuales del host para propagarlos al instalar la app en Windows.
+    pub fn install_params(&mut self) -> (Option<String>, u16, String, Option<String>) {
+        let snap = self.snapshot();
+        let hid = if snap.host_id.trim().is_empty() {
+            None
+        } else {
+            Some(snap.host_id)
+        };
+        (hid, self.port, self.password.clone(), self.relay_url.clone())
+    }
+
     /// Activa o pausa la recepción remota (host embebido o servicio `SYSTEM` bajo demanda).
     pub fn toggle_running(&mut self, run: bool) -> Result<(), String> {
         self.refresh_service_cache(true);

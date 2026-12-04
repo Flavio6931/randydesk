@@ -342,3 +342,23 @@
 - **Causa raíz:** `crates/randydesk-tauri/Cargo.toml` no activaba el feature `tauri/custom-protocol` por defecto, haciendo que `cargo build -p randydesk-tauri --release` generara un ejecutable apuntando a `devUrl` (`http://localhost:5173`) en lugar de incrustar `apps/randydesk-ui/dist`.
 - **Corrección:** Añadido `[features] default = ["custom-protocol"]` (`custom-protocol = ["tauri/custom-protocol"]`) en `crates/randydesk-tauri/Cargo.toml` y versión subida a `1.0.1`.
 - **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (80/80 OK), `cargo build -p randydesk-tauri --release` OK (`18.95 MB`), verificado por inspección binaria que `index.html`, `index-n8B8QK6Y.css` e `index-Soavc4rV.js` están incrustados en `target\release\RandyDesk.exe`. Publicado Release `v1.0.1` y actualizado asset de `v1.0.0`.
+
+
+## 2026-12-04 — `v1.0.2`: Instalador Integrado en Windows (estilo RustDesk) + Auto-Actualización Blindada en `Program Files`
+- **Resumen técnico:**
+  - **`crates/randydesk-tauri/src/installer.rs` (nuevo):** instalador y desinstalador nativo integrado en el mismo `RandyDesk.exe` (modo portable + instalación permanente en 1 clic):
+    - Copia a `C:\Program Files\RandyDesk\RandyDesk.exe` (reintentos con respaldo `.old`), crea accesos directos en Menú Inicio (`ProgramData\Microsoft\Windows\Start Menu\Programs\RandyDesk.lnk`) y Escritorio Público (`Users\Public\Desktop\RandyDesk.lnk`).
+    - Registra entrada en `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RandyDesk` vía API Win32 (`DisplayName`, `DisplayVersion`, `Publisher`, `InstallLocation`, `DisplayIcon`, `UninstallString`, `NoModify`, `NoRepair`, `EstimatedSize`) para desinstalar desde **Configuración de Windows → Aplicaciones instaladas**.
+    - Guarda `ServiceConfig`, migra identidad/certificados (`--source-dir`) e instala/actualiza `RandyDeskService` (`SYSTEM`), y relanza `C:\Program Files\RandyDesk\RandyDesk.exe` des-elevado vía `explorer.exe` para que WebView2 use el perfil normal del usuario.
+    - Desinstalación limpia (`--uninstall-app` / `--uninstall-app-worker`): se autocopia a `%TEMP%\RandyDesk_uninstaller.exe` para poder borrar `C:\Program Files\RandyDesk\`, quita `RandyDeskService`, accesos directos y entrada del Registro, preserva `%APPDATA%\RandyDesk` y programa auto-borrado del temporal.
+  - **`crates/randydesk-tauri/src/updater.rs`:** blindado para instalaciones en `Program Files` — detiene `RandyDeskService` antes de reemplazar el binario (evita bloqueo de archivo), actualiza `DisplayVersion`/`EstimatedSize` en el Registro tras el reemplazo, relanza des-elevado vía `explorer.exe` y limpia el temporal.
+  - **`crates/randydesk-tauri/src/main.rs`, `commands.rs`, `host_service.rs`:** registrados flags `--install-app`, `--uninstall-app`, `--uninstall-app-worker` y 3 comandos IPC (`get_install_status`, `install_app_to_windows`, `uninstall_app_from_windows`).
+  - **`apps/randydesk-ui/` (`types/randydesk.ts`, `lib/tauri.ts`, `App.tsx`, `Sidebar.tsx`, `SettingsView.tsx`):** añadida tarjeta **Instalación en Windows** en Ajustes (estado Portable/Instalado, ruta, badges de accesos/auto-actualización, botones **Instalar en Windows** / **Reparar / Actualizar accesos** y **Desinstalar de Windows**) y botón rápido en la barra lateral cuando corre en modo portable.
+  - **`Cargo.toml` (+ `Cargo.lock`):** versión incrementada `1.0.1` → `1.0.2`.
+- **Verificación ejecutada:**
+  - `npm run build` (`apps/randydesk-ui/`): exit 0, `dist/assets/index-CiGMZjmA.js` (`302.46 kB`) + `index-CakPmeH-.css` (`36.20 kB`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 errores, 0 warnings.
+  - `cargo test --workspace`: **82/82** pruebas aprobadas (`randydesk-client` 28, `randydesk-host` 27+1, `randydesk-proto` 13, `randydesk-relay` 1, `randydesk-tauri` 12 incluidos 2 tests de `installer`).
+  - `cargo build -p randydesk-tauri --release`: OK (`target\release\RandyDesk.exe` = `19.03 MB`), verificado bundle JS/CSS y flag `--install-app` incrustados + auditoría cero secretos (`ZERO_SECRETS_OK`).
+- **Próximos pasos:**
+  - Validar en vivo en Windows: abrir `RandyDesk v1.0.2`, pulsar **Instalar en Windows**, verificar Menú Inicio/Escritorio, entrada en **Aplicaciones instaladas** y futura auto-actualización automática.

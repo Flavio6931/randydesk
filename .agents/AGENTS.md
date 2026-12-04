@@ -1,7 +1,7 @@
 # RandyDesk — Contexto del Proyecto
 
 - **Tipo:** Aplicación de escritorio remoto para Windows en Rust + Tauri v2 (estilo RustDesk, sin límites de tiempo).
-- **Versión actual:** `1.0.1` (regla del repo: cada mejora sube `[workspace.package].version` en `Cargo.toml` y publica Release `vX.Y.Z` en `Flavio6931/randydesk` con `RandyDesk.exe`).
+- **Versión actual:** `1.0.2` (regla del repo: cada mejora sube `[workspace.package].version` en `Cargo.toml` y publica Release `vX.Y.Z` en `Flavio6931/randydesk` con `RandyDesk.exe`).
 - **Stack principal:** Rust 2021, Tauri v2 (`randydesk-tauri` + WebView2 + `tauri-plugin-dialog`) + React 18 / TypeScript / Vite / Tailwind CSS (`apps/randydesk-ui/`, estética **Obsidian Craft 2.0**), `quinn` (QUIC + TLS 1.3 TOFU + STUN/UDP hole punching), `tokio-tungstenite` + X25519/ChaCha20-Poly1305 (Relay E2E), `openh264` + Windows Media Foundation MFT (`h264_hw.rs`), IMA-ADPCM 4:1 WASAPI (`audio_codec.rs`), `jpeg-encoder`/`zune-jpeg`, `lz4_flex`, `windows 0.58` (DXGI/GDI, `SendInput`, `WH_KEYBOARD_LL`, SCM `LocalSystem`, `SendSAS`).
 
 ## Arquitectura por Crates
@@ -13,7 +13,7 @@
   - `input.rs` & `power.rs`: hilo FIFO `SendInput` (`enigo` VK+scan) adjunto al Input Desktop activo, detección UIPI, `LockWorkStation`, `SendSAS`.
   - `win_service.rs`: servicio `RandyDeskService` (`NT AUTHORITY\SYSTEM`, `SERVICE_DEMAND_START` bajo demanda + DACL `IU` sin UAC al abrir/cerrar) en `C:\Program Files\RandyDesk\`, estado en `C:\ProgramData\RandyDesk\`, supervisor Session 0 -> consola activa.
   - `session.rs` & `relay_agent.rs`: servidor QUIC LAN/P2P (socket compartido STUN + `P2P_PUNCH_MAGIC`), agente saliente Relay E2E (`wss://randydesk-relay.copiaste2024.workers.dev`) y anuncio de `DirectEndpoints`.
-- `crates/randydesk-tauri`: ejecutable principal unificado (`RandyDesk.exe`, ~18.89 MB) en Tauri v2 con 38 comandos IPC, streaming binario de frames RGBA por `tauri::ipc::Channel<InvokeResponseBody>` (cabecera LE 24 bytes + RGBA), persistencia retrocompatible (`%APPDATA%\RandyDesk\RandyDesk\config\`), bandeja nativa + instancia única, cliente Cloudflare `AccessControlDO`, actualizador obligatorio en vivo, audio WASAPI y todos los flags CLI (`--service`, `--install-service`, `--uninstall-service`, `--apply-update`, `--cleanup-file`, `--host-worker`).
+- `crates/randydesk-tauri`: ejecutable principal unificado (`RandyDesk.exe`, ~19.03 MB) en Tauri v2 con 41 comandos IPC, instalador integrado en Windows (`installer.rs`: `Program Files`, accesos directos, Registro `Uninstall`, relanzamiento des-elevado), streaming binario de frames RGBA por `tauri::ipc::Channel<InvokeResponseBody>` (cabecera LE 24 bytes + RGBA), persistencia retrocompatible (`%APPDATA%\RandyDesk\RandyDesk\config\`), bandeja nativa + instancia única, cliente Cloudflare `AccessControlDO`, actualizador obligatorio en vivo compatible con `Program Files`, audio WASAPI y todos los flags CLI (`--service`, `--install-service`, `--uninstall-service`, `--install-app`, `--uninstall-app`, `--uninstall-app-worker`, `--apply-update`, `--cleanup-file`, `--host-worker`).
 - `apps/randydesk-ui/`: frontend React + TypeScript + Vite + Tailwind CSS (**Obsidian Craft 2.0**, 100% en español) empaquetado en `dist/` e incrustado dentro de `RandyDesk.exe`.
 - `crates/randydesk-client`: cliente GUI legado en `eframe`/`egui` (excluido de `default-members` en `Cargo.toml` para evitar colisión de `RandyDesk.exe` en `cargo build --release`).
 - `crates/randydesk-relay`: servidor WebSocket Rendezvous Rust auto-hospedable (`randydesk-relay.exe`).

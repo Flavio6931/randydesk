@@ -4,6 +4,7 @@ import type {
   AppSettings,
   CodecKind,
   HostInfo,
+  InstallStatus,
   NavSection,
   SavedHost,
   SessionState,
@@ -20,6 +21,7 @@ import {
   deleteHost,
   getAccessMe,
   getHostInfo,
+  getInstallStatus,
   getPresence,
   getSettings,
   getUpdateState,
@@ -47,6 +49,7 @@ export const App: React.FC = () => {
   const [activeSection, setActiveSection] = useState<NavSection>('hosts');
 
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
+  const [installStatus, setInstallStatus] = useState<InstallStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [identity, setIdentity] = useState<AccessIdentity | null>(null);
   const [hosts, setHosts] = useState<SavedHost[]>([]);
@@ -104,15 +107,18 @@ export const App: React.FC = () => {
 
   // Carga inicial y refresco general
   const refreshAll = useCallback(async () => {
-    const [infoRes, settingsRes, hostsRes, accessRes, updRes] = await Promise.allSettled([
-      getHostInfo(),
-      getSettings(),
-      listHosts(),
-      getAccessMe(),
-      getUpdateState(),
-    ]);
+    const [infoRes, installRes, settingsRes, hostsRes, accessRes, updRes] =
+      await Promise.allSettled([
+        getHostInfo(),
+        getInstallStatus(),
+        getSettings(),
+        listHosts(),
+        getAccessMe(),
+        getUpdateState(),
+      ]);
 
     if (infoRes.status === 'fulfilled') setHostInfo(infoRes.value);
+    if (installRes.status === 'fulfilled') setInstallStatus(installRes.value);
     if (settingsRes.status === 'fulfilled') setSettings(settingsRes.value);
     if (hostsRes.status === 'fulfilled') setHosts(hostsRes.value);
     if (accessRes.status === 'fulfilled') setIdentity(accessRes.value);
@@ -363,6 +369,7 @@ export const App: React.FC = () => {
             activeSection={activeSection}
             onSelectSection={setActiveSection}
             hostInfo={hostInfo}
+            installStatus={installStatus}
             settings={settings}
             identity={identity}
             updateState={updateState}
@@ -405,6 +412,7 @@ export const App: React.FC = () => {
             {activeSection === 'settings' && (
               <SettingsView
                 hostInfo={hostInfo}
+                installStatus={installStatus}
                 settings={settings}
                 onRefreshAll={refreshAll}
                 onToast={addToast}
