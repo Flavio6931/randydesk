@@ -414,3 +414,16 @@
   - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings, 0 errores.
   - `cargo test --workspace`: **89/89** aprobados.
   - `cargo build -p randydesk-tauri --release`: OK (`19.11 MB`), bundle embebido y cero secretos verificados.
+
+
+## 2026-12-04 — `v1.0.6`: Mini-Menú 100% Nativo (`LZ4` / `H.264 GPU`) + Fix Medidor de FPS y Estado `Estático`
+- **Resumen técnico:**
+  - **`apps/randydesk-ui/src/views/SessionView.tsx`:** simplificado el popover de Calidad (-228 líneas) a un mini-menú limpio `100% Nativo` (`whitespace-normal`, sin desborde) con 2 modos siempre a escala/calidad `100%` (`Nitidez nativa LZ4` sin pérdida y `Fluido GPU H.264` 60 FPS) + slider de volumen de audio remoto. Cuando la sesión está conectada y la pantalla no tiene cambios, muestra `Estático` (con tooltip *"Pantalla sin cambios · ahorrando red (0 KB/s)"*) en vez de `0 FPS`.
+  - **`apps/randydesk-ui/src/views/HostsView.tsx` y `crates/randydesk-tauri/src/config.rs`:** `Lz4Rgba` (100% sin pérdida) como códec por defecto en conexión rápida y equipos nuevos.
+  - **`crates/randydesk-tauri/src/session.rs`:** añadido `last_frame_at: Option<Instant>` y `update_fps_window(...)` para evitar que el primer cuadro tras una pausa de pantalla estática divida `1 / elapsed` mostrando `0 FPS`, y volver limpiamente a reposo tras 2.2 s sin cambios.
+  - **`Cargo.toml` (+ `Cargo.lock`):** versión incrementada `1.0.5` → `1.0.6`.
+- **Verificación ejecutada:**
+  - `npm run build` (`apps/randydesk-ui/`): exit 0 (`index-CzlEcYu_.js` 310.32 kB + `index-B7XawaTl.css` 36.75 kB).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings.
+  - `cargo test --workspace`: **89/89** aprobados.
+  - `cargo build -p randydesk-tauri --release`: OK, bundle embebido y cero secretos verificados.

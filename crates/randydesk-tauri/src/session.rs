@@ -111,6 +111,7 @@ pub struct SharedSessionState {
     pub last_frame_w: u32,
     pub last_frame_h: u32,
     pub last_thumb_save: Instant,
+    pub last_frame_at: Option<Instant>,
 }
 
 impl SharedSessionState {
@@ -131,17 +132,22 @@ impl SharedSessionState {
             last_frame_w: 0,
             last_frame_h: 0,
             last_thumb_save: Instant::now() - Duration::from_secs(40),
+            last_frame_at: None,
         }
     }
 
     fn to_dto(&self) -> SessionStateDto {
+        let effective_fps = match self.last_frame_at {
+            Some(at) if at.elapsed() < Duration::from_millis(2200) => self.fps,
+            _ => 0.0,
+        };
         SessionStateDto {
             status: self.status.clone(),
             host_name: self.host_name.clone(),
             error: self.error.clone(),
             transport: self.transport.clone(),
             rtt_ms: self.rtt_ms,
-            fps: self.fps,
+            fps: effective_fps,
             width: self.width,
             height: self.height,
             monitors: self.monitors.clone(),
@@ -510,12 +516,7 @@ pub(crate) fn apply_decoded_frame(
             thumb_to_save = Some((guard.last_frame_rgba.clone(), fwu, fhu));
         }
 
-        let elapsed = stat_window_start.elapsed().as_secs_f32();
-        if elapsed >= 1.0 {
-            guard.fps = (*frames_in_window as f32) / elapsed;
-            *frames_in_window = 0;
-            *stat_window_start = Instant::now();
-        }
+        update_fps_window(&mut guard, frames_in_window, stat_window_start);
     }
 
     for tile in &update.tiles {
@@ -569,12 +570,7 @@ pub(crate) fn handle_video_frame(
                 if let Ok(mut guard) = shared.lock() {
                     guard.width = *width;
                     guard.height = *height;
-                    let elapsed = stat_window_start.elapsed().as_secs_f32();
-                    if elapsed >= 1.0 {
-                        guard.fps = (*frames_in_window as f32) / elapsed;
-                        *frames_in_window = 0;
-                        *stat_window_start = Instant::now();
-                    }
+                    update_fps_window(&mut guard, frames_in_window, stat_window_start);
                 }
                 let _ = on_frame.send(InvokeResponseBody::Raw(packet));
                 return Ok(());
@@ -593,6 +589,26 @@ pub(crate) fn handle_video_frame(
         stat_window_start,
     );
     Ok(())
+}
+
+/// Actualiza la medición de FPS evitando divisiones distorsionadas tras pausas de pantalla estática.
+fn update_fps_window(
+    guard: &mut SharedSessionState,
+    frames_in_window: &mut u32,
+    stat_window_start: &mut Instant,
+) {
+    let now = Instant::now();
+    guard.last_frame_at = Some(now);
+    let elapsed = stat_window_start.elapsed().as_secs_f32();
+    if elapsed >= 2.0 && *frames_in_window <= 1 {
+        guard.fps = 1.0;
+        *frames_in_window = 0;
+        *stat_window_start = now;
+    } else if elapsed >= 1.0 {
+        guard.fps = (*frames_in_window as f32) / elapsed;
+        *frames_in_window = 0;
+        *stat_window_start = now;
+    }
 }
 
 fn is_password_error(reason: &str) -> bool {

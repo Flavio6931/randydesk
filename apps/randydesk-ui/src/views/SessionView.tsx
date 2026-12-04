@@ -114,35 +114,12 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const [zoomMode, setZoomMode] = useState<'fit' | 'native'>('fit');
   const [viewOnly, setViewOnly] = useState(false);
   const [captureSystemKeys, setCaptureSystemKeys] = useState(true);
-  // Calidad nativa (escala 100%) por defecto; calidad adaptativa queda opcional para redes muy lentas
-  const [autoQuality, setAutoQuality] = useState(false);
-  const [autoQualityDegraded, setAutoQualityDegraded] = useState(false);
 
-  // Ajustes en vivo de transmisión
+  // Ajustes en vivo de transmisión (siempre 100% calidad y escala nativa)
   const [codec, setCodec] = useState<CodecKind>(session.codec);
-  const [quality, setQuality] = useState<number>(session.quality);
-  const [fps, setFps] = useState<number>(session.fps);
-  const [scalePct, setScalePct] = useState<number>(100);
+  const [fps, setFps] = useState<number>(session.codec === 'Lz4Rgba' ? 30 : 60);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
   const [audioVolume, setAudioVolume] = useState<number>(85);
-
-  // Referencias para calidad adaptativa automática sin reiniciar intervalos
-  const userBaseConfigRef = useRef({ quality: session.quality, scalePct: 100 });
-  const adaptiveStateRef = useRef({ degraded: false, goodCycles: 0 });
-  const latestMetricsRef = useRef({
-    status: state.status,
-    rttMs: state.rtt_ms,
-    fps: state.fps,
-    targetFps: fps,
-    codec,
-  });
-  latestMetricsRef.current = {
-    status: state.status,
-    rttMs: state.rtt_ms,
-    fps: state.fps,
-    targetFps: fps,
-    codec,
-  };
 
   // Reautenticación inline si auth_required
   const [authPin, setAuthPin] = useState('');
@@ -447,17 +424,13 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const pushSettings = useCallback(
     async (overrides?: Partial<{
       codec: CodecKind;
-      quality: number;
       fps: number;
-      scalePct: number;
       monitor: number | null;
       audioEnabled: boolean;
       audioVolume: number;
     }>) => {
       const nextCodec = overrides?.codec ?? codec;
-      const nextQuality = overrides?.quality ?? quality;
       const nextFps = overrides?.fps ?? fps;
-      const nextScale = overrides?.scalePct ?? scalePct;
       const nextAudio = overrides?.audioEnabled ?? audioEnabled;
       const nextVol = overrides?.audioVolume ?? audioVolume;
 
@@ -465,9 +438,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
         await updateSessionSettings({
           sessionId: session.sessionId,
           codec: nextCodec,
-          quality: nextQuality,
+          quality: 100,
           fps: nextFps,
-          scalePct: nextScale,
+          scalePct: 100,
           monitor: overrides?.monitor ?? null,
           audioEnabled: nextAudio,
           audioVolume: nextVol / 100,
@@ -476,106 +449,20 @@ export const SessionView: React.FC<SessionViewProps> = ({
         onToast('error', `Error al aplicar ajustes: ${extractErrorMessage(err)}`);
       }
     },
-    [session.sessionId, codec, quality, fps, scalePct, audioEnabled, audioVolume, onToast]
+    [session.sessionId, codec, fps, audioEnabled, audioVolume, onToast]
   );
 
-  const pushSettingsRef = useRef(pushSettings);
-  pushSettingsRef.current = pushSettings;
-
-  // Calidad adaptativa automática: evalúa RTT y FPS cada 3 s y restaura suavemente tras 2 ciclos estables
-  useEffect(() => {
-    if (!autoQuality) return;
-
-    const timer = window.setInterval(() => {
-      const { status, rttMs, fps: curFps, targetFps, codec: curCodec } =
-        latestMetricsRef.current;
-      if (status !== 'connected') {
-        adaptiveStateRef.current.goodCycles = 0;
-        return;
-      }
-
-      const highRtt = rttMs !== null && rttMs > 180;
-      const lowFps = curFps > 0 && curFps < targetFps * 0.5;
-
-      if (highRtt || lowFps) {
-        adaptiveStateRef.current.goodCycles = 0;
-        if (!adaptiveStateRef.current.degraded) {
-          adaptiveStateRef.current.degraded = true;
-          setAutoQualityDegraded(true);
-          const base = userBaseConfigRef.current;
-
-          if (curCodec === 'Jpeg') {
-            const nextQuality = Math.max(50, base.quality - 15);
-            if (nextQuality < base.quality) {
-              setQuality(nextQuality);
-              pushSettingsRef.current({ quality: nextQuality });
-            } else if (base.scalePct > 75) {
-              setScalePct(75);
-              pushSettingsRef.current({ scalePct: 75 });
-            }
-          } else {
-            const nextScale = Math.min(base.scalePct, 75);
-            if (nextScale < base.scalePct) {
-              setScalePct(nextScale);
-              pushSettingsRef.current({ scalePct: nextScale });
-            } else {
-              const nextQuality = Math.max(50, base.quality - 15);
-              if (nextQuality < base.quality) {
-                setQuality(nextQuality);
-                pushSettingsRef.current({ quality: nextQuality });
-              }
-            }
-          }
-        }
-        return;
-      }
-
-      const goodRtt = rttMs !== null && rttMs < 100;
-      const goodFps = curFps >= targetFps * 0.85;
-
-      if (adaptiveStateRef.current.degraded && goodRtt && goodFps) {
-        adaptiveStateRef.current.goodCycles += 1;
-        if (adaptiveStateRef.current.goodCycles >= 2) {
-          adaptiveStateRef.current.degraded = false;
-          adaptiveStateRef.current.goodCycles = 0;
-          setAutoQualityDegraded(false);
-          const base = userBaseConfigRef.current;
-          setScalePct(base.scalePct);
-          setQuality(base.quality);
-          pushSettingsRef.current({
-            scalePct: base.scalePct,
-            quality: base.quality,
-          });
-        }
-      } else {
-        adaptiveStateRef.current.goodCycles = 0;
-      }
-    }, 3000);
-
-    return () => window.clearInterval(timer);
-  }, [autoQuality]);
-
-  const applyPreset = (preset: 'fluid' | 'balanced' | 'ultra') => {
-    const cfg = {
-      fluid: { codec: 'H264' as CodecKind, quality: 85, fps: 60, scalePct: 100 },
-      balanced: { codec: 'H264' as CodecKind, quality: 95, fps: 60, scalePct: 100 },
-      ultra: { codec: 'Lz4Rgba' as CodecKind, quality: 100, fps: 30, scalePct: 100 },
-    }[preset];
-    userBaseConfigRef.current = { quality: cfg.quality, scalePct: cfg.scalePct };
-    adaptiveStateRef.current = { degraded: false, goodCycles: 0 };
-    setAutoQualityDegraded(false);
-    setCodec(cfg.codec);
-    setQuality(cfg.quality);
-    setFps(cfg.fps);
-    setScalePct(cfg.scalePct);
-    pushSettings(cfg);
+  const selectVideoMode = (mode: 'lz4' | 'h264') => {
+    const nextCodec: CodecKind = mode === 'lz4' ? 'Lz4Rgba' : 'H264';
+    const nextFps = mode === 'lz4' ? 30 : 60;
+    setCodec(nextCodec);
+    setFps(nextFps);
+    pushSettings({ codec: nextCodec, fps: nextFps });
     onToast(
       'info',
-      preset === 'fluid'
-        ? 'Perfil Fluido H.264 (60 FPS) aplicado.'
-        : preset === 'balanced'
-        ? 'Perfil Equilibrado aplicado.'
-        : 'Perfil Ultra Nitidez aplicado.'
+      mode === 'lz4'
+        ? 'Nitidez nativa LZ4 (100% sin pérdida) activada.'
+        : 'Modo Fluido H.264 GPU (100% nativo · 60 FPS) activado.'
     );
   };
 
@@ -693,8 +580,17 @@ export const SessionView: React.FC<SessionViewProps> = ({
               {state.rtt_ms !== null ? `${Math.round(state.rtt_ms)} ms` : '-- ms'}
             </span>
             <span className="text-[#30363D] shrink-0">·</span>
-            <span className="font-mono text-[11px] text-[#C9D1D9] whitespace-nowrap shrink-0">
-              {Math.round(state.fps)} FPS
+            <span
+              className="font-mono text-[11px] text-[#C9D1D9] whitespace-nowrap shrink-0"
+              title={
+                state.status === 'connected' && Math.round(state.fps) === 0
+                  ? 'Pantalla sin cambios · ahorrando red (0 KB/s)'
+                  : 'Cuadros recibidos por segundo'
+              }
+            >
+              {state.status === 'connected' && Math.round(state.fps) === 0
+                ? 'Estático'
+                : `${Math.round(state.fps)} FPS`}
             </span>
             <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-[#1B202C] border border-[#252D3D] font-mono text-[10px] text-[#9BA6B8] whitespace-nowrap shrink-0">
               {codecLabel(codec)}
@@ -791,170 +687,55 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 </button>
 
                 {activePopover === 'quality' && (
-                  <div className="absolute left-1/2 -translate-x-1/2 top-10 w-[300px] p-4 rounded-2xl bg-[#141821] border border-[#2A3347] shadow-glass space-y-3.5">
-                    <div className="space-y-1.5">
+                  <div className="absolute left-1/2 -translate-x-1/2 top-10 w-[280px] p-3.5 rounded-2xl bg-[#141821] border border-[#2A3347] shadow-glass space-y-3 whitespace-normal">
+                    <div className="flex items-center justify-between">
                       <span className="text-[11px] font-semibold uppercase tracking-wider text-[#8B949E]">
-                        Perfiles rápidos
+                        Modo de video
                       </span>
-                      <div className="grid grid-cols-3 gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => applyPreset('fluid')}
-                          className="py-1.5 rounded-lg bg-[#1B202C] hover:bg-[#2F81F7] text-[11px] font-medium text-white transition-colors"
-                        >
-                          Fluido
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => applyPreset('balanced')}
-                          className="py-1.5 rounded-lg bg-[#1B202C] hover:bg-[#2F81F7] text-[11px] font-medium text-white transition-colors"
-                        >
-                          Equilibrado
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => applyPreset('ultra')}
-                          className="py-1.5 rounded-lg bg-[#1B202C] hover:bg-[#2F81F7] text-[11px] font-medium text-white transition-colors"
-                        >
-                          Ultra
-                        </button>
-                      </div>
+                      <span className="px-2 py-0.5 rounded-full bg-[#10B981]/15 border border-[#10B981]/30 font-mono text-[10px] font-semibold text-[#6EE7B7]">
+                        100% Nativo
+                      </span>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <div className="space-y-1">
-                        <label className="text-[11px] text-[#8B949E]">Códec</label>
-                        <select
-                          value={codec}
-                          onChange={(e) => {
-                            const next = e.target.value as CodecKind;
-                            setCodec(next);
-                            pushSettings({ codec: next });
-                          }}
-                          className="w-full h-8 px-2 rounded-lg bg-[#0B0D11] border border-[#1F2533] text-[12px] text-white outline-none"
-                        >
-                          <option value="H264">H.264</option>
-                          <option value="Jpeg">JPEG</option>
-                          <option value="Lz4Rgba">LZ4 RGBA</option>
-                        </select>
-                      </div>
-                      <div className="space-y-1">
-                        <label className="text-[11px] text-[#8B949E]">FPS objetivo</label>
-                        <select
-                          value={fps}
-                          onChange={(e) => {
-                            const next = Number(e.target.value);
-                            setFps(next);
-                            pushSettings({ fps: next });
-                          }}
-                          className="w-full h-8 px-2 rounded-lg bg-[#0B0D11] border border-[#1F2533] text-[12px] text-white outline-none"
-                        >
-                          <option value={15}>15 FPS</option>
-                          <option value={30}>30 FPS</option>
-                          <option value={60}>60 FPS</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px]">
-                        <span className="text-[#8B949E]">Calidad visual</span>
-                        <span className="font-mono text-[#E6EDF3]">{quality}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={30}
-                        max={100}
-                        value={quality}
-                        onChange={(e) => setQuality(Number(e.target.value))}
-                        onMouseUp={() => {
-                          userBaseConfigRef.current.quality = quality;
-                          adaptiveStateRef.current = { degraded: false, goodCycles: 0 };
-                          setAutoQualityDegraded(false);
-                          pushSettings();
-                        }}
-                        className="w-full rd-slider"
-                      />
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px]">
-                        <span className="text-[#8B949E]">Escala de captura</span>
-                        <span className="font-mono text-[#E6EDF3]">{scalePct}%</span>
-                      </div>
-                      <div className="grid grid-cols-3 gap-1.5">
-                        {[50, 75, 100].map((pct) => (
-                          <button
-                            key={pct}
-                            type="button"
-                            onClick={() => {
-                              userBaseConfigRef.current.scalePct = pct;
-                              adaptiveStateRef.current = { degraded: false, goodCycles: 0 };
-                              setAutoQualityDegraded(false);
-                              setScalePct(pct);
-                              pushSettings({ scalePct: pct });
-                            }}
-                            className={`py-1 rounded-md text-[11px] font-mono border ${
-                              scalePct === pct
-                                ? 'bg-[#2F81F7]/20 border-[#2F81F7]/50 text-white'
-                                : 'bg-[#0B0D11] border-[#1F2533] text-[#8B949E]'
-                            }`}
-                          >
-                            {pct}%
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="pt-2 border-t border-[#1F2533] flex items-center justify-between gap-2">
-                      <div className="space-y-0.5">
-                        <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[#E6EDF3]">
-                          <span>Calidad adaptativa</span>
-                          {autoQuality && autoQualityDegraded && (
-                            <span className="px-1.5 py-0.2 rounded bg-[#F59E0B]/15 border border-[#F59E0B]/35 text-[9.5px] font-semibold text-[#FCD34D]">
-                              Red lenta
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[10.5px] text-[#6E7681]">
-                          Ajusta escala o calidad según RTT y FPS
-                        </p>
-                      </div>
+                    <div className="space-y-1.5">
                       <button
                         type="button"
-                        role="switch"
-                        aria-checked={autoQuality}
-                        onClick={() => {
-                          const next = !autoQuality;
-                          setAutoQuality(next);
-                          if (!next && adaptiveStateRef.current.degraded) {
-                            const base = userBaseConfigRef.current;
-                            adaptiveStateRef.current = { degraded: false, goodCycles: 0 };
-                            setAutoQualityDegraded(false);
-                            setScalePct(base.scalePct);
-                            setQuality(base.quality);
-                            pushSettings({
-                              scalePct: base.scalePct,
-                              quality: base.quality,
-                            });
-                          }
-                        }}
-                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
-                          autoQuality
-                            ? 'bg-[#2F81F7] border-[#3B8CFF]'
-                            : 'bg-[#0B0D11] border-[#2A3347]'
+                        onClick={() => selectVideoMode('lz4')}
+                        className={`w-full p-2.5 rounded-xl border text-left transition-colors ${
+                          codec === 'Lz4Rgba'
+                            ? 'bg-[#2F81F7]/18 border-[#2F81F7]/60 text-white'
+                            : 'bg-[#0B0D11] border-[#1F2533] text-[#C9D1D9] hover:border-[#2A3347] hover:bg-[#1B202C]'
                         }`}
-                        title="Activar o desactivar calidad adaptativa automática"
                       >
-                        <span
-                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                            autoQuality ? 'translate-x-4' : 'translate-x-0.5'
-                          }`}
-                        />
+                        <div className="flex items-center justify-between text-[12px] font-semibold">
+                          <span>Nitidez nativa (LZ4)</span>
+                          <span className="font-mono text-[10px] text-[#79B8FF]">Sin pérdida</span>
+                        </div>
+                        <p className="text-[10.5px] text-[#8B949E] mt-0.5">
+                          Máxima nitidez pixel-perfect para texto y trabajo diario
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => selectVideoMode('h264')}
+                        className={`w-full p-2.5 rounded-xl border text-left transition-colors ${
+                          codec === 'H264'
+                            ? 'bg-[#2F81F7]/18 border-[#2F81F7]/60 text-white'
+                            : 'bg-[#0B0D11] border-[#1F2533] text-[#C9D1D9] hover:border-[#2A3347] hover:bg-[#1B202C]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-[12px] font-semibold">
+                          <span>Fluido GPU (H.264)</span>
+                          <span className="font-mono text-[10px] text-[#6EE7B7]">60 FPS</span>
+                        </div>
+                        <p className="text-[10.5px] text-[#8B949E] mt-0.5">
+                          Resolución nativa 100% para video, movimiento o red lenta
+                        </p>
                       </button>
                     </div>
 
-                    <div className="pt-2 border-t border-[#1F2533] space-y-1.5">
+                    <div className="pt-2.5 border-t border-[#1F2533] space-y-1.5">
                       <div className="flex items-center justify-between text-[11px]">
                         <span className="text-[#8B949E]">Volumen de audio remoto</span>
                         <span className="font-mono text-[#E6EDF3]">

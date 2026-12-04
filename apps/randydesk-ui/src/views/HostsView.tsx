@@ -63,7 +63,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
   onToggleFavorite,
 }) => {
   const [quickAddress, setQuickAddress] = useState('');
-  const [quickCodec, setQuickCodec] = useState<CodecKind>('H264');
+  const [quickCodec, setQuickCodec] = useState<CodecKind>('Lz4Rgba');
   const [filter, setFilter] = useState<FilterTab>('all');
   const [search, setSearch] = useState('');
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
