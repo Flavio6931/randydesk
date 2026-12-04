@@ -49,6 +49,7 @@ impl PresenceTracker {
     pub fn maybe_refresh(
         &mut self,
         relay_url: Option<&str>,
+        access_key: Option<&str>,
         addresses: &[String],
         ctx: &eframe::egui::Context,
     ) {
@@ -84,6 +85,7 @@ impl PresenceTracker {
         let has_data = Arc::clone(&self.has_data);
         let in_flight = Arc::clone(&self.in_flight);
         let ctx_clone = ctx.clone();
+        let key_opt = access_key.map(ToString::to_string);
 
         self.rt_handle.spawn(async move {
             let url = format!("{http_base}/api/status?ids={}", ids.join(","));
@@ -91,7 +93,13 @@ impl PresenceTracker {
                 .timeout(Duration::from_secs(4))
                 .build()
             {
-                if let Ok(resp) = client.get(&url).send().await {
+                let mut req = client.get(&url);
+                if let Some(ref k) = key_opt {
+                    if !k.trim().is_empty() {
+                        req = req.header("X-RandyDesk-Access-Key", k.trim());
+                    }
+                }
+                if let Ok(resp) = req.send().await {
                     if resp.status().is_success() {
                         if let Ok(body) = resp.text().await {
                             if let Ok(parsed) = serde_json::from_str::<StatusResponse>(&body) {

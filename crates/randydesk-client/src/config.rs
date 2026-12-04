@@ -10,13 +10,16 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-/// Preferencias globales de red del usuario (URL del servidor Relay).
+/// Preferencias globales de red y acceso del usuario (URL del Relay y clave de rol).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_relay_url_string")]
     pub relay_url: String,
     #[serde(default)]
     pub relay_disabled: bool,
+    /// Clave de acceso personal (`rd_sr_...` o `rd_jr_...`) para controlar equipos vía Relay.
+    #[serde(default)]
+    pub access_key: String,
 }
 
 fn default_relay_url_string() -> String {
@@ -28,6 +31,7 @@ impl Default for AppSettings {
         Self {
             relay_url: DEFAULT_RELAY_URL.to_string(),
             relay_disabled: false,
+            access_key: String::new(),
         }
     }
 }
@@ -39,6 +43,16 @@ impl AppSettings {
             return None;
         }
         normalize_relay_ws_url(&self.relay_url)
+    }
+
+    /// Devuelve la clave de acceso limpia si el usuario configuró una.
+    pub fn trimmed_access_key(&self) -> Option<String> {
+        let trimmed = self.access_key.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
     }
 }
 
@@ -324,8 +338,22 @@ mod tests {
         let disabled = AppSettings {
             relay_url: DEFAULT_RELAY_URL.to_string(),
             relay_disabled: true,
+            access_key: String::new(),
         };
         assert_eq!(disabled.normalized_relay_url(), None);
+        assert_eq!(disabled.trimmed_access_key(), None);
+
+        let legacy_settings: AppSettings =
+            serde_json::from_str(r#"{"relay_url":"wss://example.com","relay_disabled":false}"#)
+                .expect("settings retrocompatible sin access_key");
+        assert!(legacy_settings.access_key.is_empty());
+        assert_eq!(legacy_settings.trimmed_access_key(), None);
+
+        let with_key = AppSettings {
+            access_key: "  rd_jr_test123  ".to_string(),
+            ..AppSettings::default()
+        };
+        assert_eq!(with_key.trimmed_access_key().as_deref(), Some("rd_jr_test123"));
     }
 
     #[test]

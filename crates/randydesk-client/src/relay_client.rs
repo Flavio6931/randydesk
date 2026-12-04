@@ -17,9 +17,13 @@ use randydesk_proto::{
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::info;
 use url::Url;
+
+const ACCESS_KEY_HEADER: &str = "X-RandyDesk-Access-Key";
 
 enum OutboundClientItem {
     Client(ClientMsg),
@@ -44,7 +48,17 @@ pub async fn run_relay_session(
     let ws_endpoint = format!("{base}/ws/client/{target_id}");
     Url::parse(&ws_endpoint).with_context(|| format!("URL de Relay inválida: {ws_endpoint}"))?;
 
-    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(&ws_endpoint, None, true)
+    let mut ws_req = ws_endpoint
+        .clone()
+        .into_client_request()
+        .with_context(|| format!("solicitud WebSocket inválida: {ws_endpoint}"))?;
+    if let Some(key) = req.access_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        if let Ok(val) = HeaderValue::from_str(key) {
+            ws_req.headers_mut().insert(ACCESS_KEY_HEADER, val);
+        }
+    }
+
+    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(ws_req, None, true)
         .await
         .with_context(|| format!("no se pudo conectar al servidor Relay ({base})"))?;
 

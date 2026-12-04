@@ -34,6 +34,7 @@ pub struct ConnectRequest {
     pub password: String,
     pub expected_fingerprint: Option<String>,
     pub relay_url: Option<String>,
+    pub access_key: Option<String>,
     pub settings: StreamSettings,
     pub stream_scale: u8,
     pub monitor_index: u8,

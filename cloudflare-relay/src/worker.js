@@ -1,9 +1,13 @@
 /**
  * Servidor Rendezvous + Relay WebSocket zero-knowledge de RandyDesk en Cloudflare Workers.
- * Seguridad:
- * - Propiedad criptográfica TOFU por `host_id` en SQLite (`X-RandyDesk-Host-Token` -> SHA-256).
- * - Bloqueo de 3er oyente en `BridgeSessionDO` (máximo 1 cliente + 1 puente por sesión).
- * - Rate-limit por IP en `/api/status`, `/ws/client/` y `/ws/host/`, con `MAX_STATUS_IDS = 24`.
+ * Seguridad y Roles:
+ * - `AccessControlDO` (SQLite): gestiona 2 roles (`senior` y `junior`) con hashes SHA-256.
+ *   - Sin clave: puede recibir soporte (`/ws/host/`), NO puede controlar otras PCs (`/ws/client/`).
+ *   - `junior`: puede controlar máquinas mientras su clave esté activa (revocable en 1 clic).
+ *   - `senior`: puede controlar máquinas + gestionar claves `junior`/`senior` vía `/api/admin/*`.
+ *   - La clave maestra `SENIOR_MASTER_KEY` se guarda únicamente como secreto cifrado de Cloudflare.
+ * - `HostRegistryDO`: propiedad TOFU por `host_id` con gracia offline de 15 min.
+ * - `BridgeSessionDO`: puente exclusivo 1:1 E2E (X25519 + ChaCha20).
  */
 
 import { DurableObject } from "cloudflare:workers";
@@ -14,16 +18,19 @@ const MAX_STATUS_IDS = 24;
 const WS_OPEN = 1;
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const HOST_TOKEN_RE = /^[A-Fa-f0-9]{32,128}$/;
+const VALID_ROLES = new Set(["senior", "junior"]);
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_LIMITS = {
   status: 30,
   client: 20,
   host: 20,
+  admin: 60,
+  me: 30,
 };
 const ipRateBuckets = new Map();
 
-/** Comprueba y actualiza el cupo por IP en ventana de 60 s (en memoria del isolate, coste 0 DO). */
+/** Comprueba y actualiza el cupo por IP en ventana de 60 s (en memoria del isolate). */
 function checkRateLimit(bucket, ip) {
   const limit = RATE_LIMITS[bucket];
   if (!limit) {
@@ -50,9 +57,9 @@ function checkRateLimit(bucket, ip) {
   return true;
 }
 
-/** Genera un identificador hexadecimal aleatorio de 128 bits para cada puente E2E. */
-function randomHexId() {
-  const bytes = new Uint8Array(16);
+/** Genera `byteLen` bytes criptográficos en hexadecimal minúscula. */
+function randomHex(byteLen = 16) {
+  const bytes = new Uint8Array(byteLen);
   crypto.getRandomValues(bytes);
   let out = "";
   for (let i = 0; i < bytes.length; i += 1) {
@@ -94,6 +101,275 @@ function safeClose(ws, reason = "closed") {
   }
 }
 
+/** Responde un rechazo limpio por WebSocket enviando `ERR:<mensaje>` antes de cerrar. */
+function rejectWebSocketWithError(reasonText) {
+  const pair = new WebSocketPair();
+  const client = pair[0];
+  const server = pair[1];
+  server.accept();
+  try {
+    server.send(`ERR:${reasonText}`);
+  } catch {
+    // Ignorar error de envío en cierre inmediato.
+  }
+  safeClose(server, "unauthorized");
+  return new Response(null, { status: 101, webSocket: client });
+}
+
+/**
+ * Durable Object SQLite de control de acceso y roles (`senior` / `junior`).
+ * Almacena únicamente hashes SHA-256 de las claves emitidas (nunca texto plano).
+ */
+export class AccessControlDO extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS users (
+          id TEXT PRIMARY KEY,
+          label TEXT NOT NULL,
+          role TEXT NOT NULL,
+          key_hash TEXT UNIQUE NOT NULL,
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL,
+          last_used_at INTEGER
+        )
+      `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS policy (
+          key TEXT PRIMARY KEY,
+          val TEXT NOT NULL
+        )
+      `);
+    });
+  }
+
+  /** Devuelve las banderas de política de acceso actuales (con valores seguros por defecto). */
+  async getPolicy() {
+    const rows = this.ctx.storage.sql
+      .exec("SELECT key, val FROM policy WHERE key IN ('require_client_auth', 'require_host_auth')")
+      .toArray();
+    let requireClientAuth = true;
+    let requireHostAuth = false;
+    for (const row of rows) {
+      if (row.key === "require_client_auth") {
+        requireClientAuth = String(row.val) !== "0";
+      } else if (row.key === "require_host_auth") {
+        requireHostAuth = String(row.val) === "1";
+      }
+    }
+    return {
+      require_client_auth: requireClientAuth,
+      require_host_auth: requireHostAuth,
+    };
+  }
+
+  /** Actualiza la política de exigencia de claves para clientes y hosts. */
+  async setPolicy(patch) {
+    if (typeof patch?.require_client_auth === "boolean") {
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO policy (key, val) VALUES ('require_client_auth', ?)",
+        patch.require_client_auth ? "1" : "0",
+      );
+    }
+    if (typeof patch?.require_host_auth === "boolean") {
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO policy (key, val) VALUES ('require_host_auth', ?)",
+        patch.require_host_auth ? "1" : "0",
+      );
+    }
+    return this.getPolicy();
+  }
+
+  /** Verifica un `keyHash` SHA-256 contra SQLite y actualiza `last_used_at` si está activo. */
+  async verifyKeyHash(keyHash) {
+    const rows = this.ctx.storage.sql
+      .exec(
+        "SELECT id, label, role, active FROM users WHERE key_hash = ? LIMIT 1",
+        keyHash,
+      )
+      .toArray();
+    if (rows.length === 0) {
+      return { authenticated: false, revoked: false, role: null, label: null, user_id: null };
+    }
+    const row = rows[0];
+    const active = Number(row.active) === 1;
+    if (!active) {
+      return {
+        authenticated: false,
+        revoked: true,
+        role: null,
+        label: String(row.label),
+        user_id: String(row.id),
+      };
+    }
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      "UPDATE users SET last_used_at = ? WHERE id = ?",
+      now,
+      String(row.id),
+    );
+    return {
+      authenticated: true,
+      revoked: false,
+      role: String(row.role),
+      label: String(row.label),
+      user_id: String(row.id),
+    };
+  }
+
+  /** Lista todos los usuarios registrados (sin exponer hashes ni claves). */
+  async listUsers() {
+    const rows = this.ctx.storage.sql
+      .exec(
+        "SELECT id, label, role, active, created_at, last_used_at FROM users ORDER BY created_at DESC",
+      )
+      .toArray();
+    return rows.map((r) => ({
+      id: String(r.id),
+      label: String(r.label),
+      role: String(r.role),
+      active: Number(r.active) === 1,
+      created_at: Number(r.created_at) || 0,
+      last_used_at: r.last_used_at === null ? null : Number(r.last_used_at),
+    }));
+  }
+
+  /** Crea un usuario con rol `junior` o `senior` y devuelve su clave en claro una única vez. */
+  async createUser(labelInput, roleInput) {
+    const label = String(labelInput || "").trim().slice(0, 64);
+    if (!label) {
+      return { error: "El nombre del usuario no puede estar vacío" };
+    }
+    const role = String(roleInput || "junior").trim().toLowerCase();
+    if (!VALID_ROLES.has(role)) {
+      return { error: "Rol inválido (usa 'senior' o 'junior')" };
+    }
+    const id = `u_${randomHex(6)}`;
+    const prefix = role === "senior" ? "rd_sr_" : "rd_jr_";
+    const accessKey = `${prefix}${randomHex(16)}`;
+    const keyHash = await sha256Hex(accessKey);
+    const now = Date.now();
+
+    this.ctx.storage.sql.exec(
+      "INSERT INTO users (id, label, role, key_hash, active, created_at, last_used_at) VALUES (?, ?, ?, ?, 1, ?, NULL)",
+      id,
+      label,
+      role,
+      keyHash,
+      now,
+    );
+
+    return {
+      user: {
+        id,
+        label,
+        role,
+        active: true,
+        created_at: now,
+        last_used_at: null,
+      },
+      access_key: accessKey,
+    };
+  }
+
+  /** Actualiza estado activo (revocar/reactivar), rol o etiqueta de un usuario existente. */
+  async updateUser(id, patch) {
+    const existing = this.ctx.storage.sql
+      .exec(
+        "SELECT id, label, role, active, created_at, last_used_at FROM users WHERE id = ? LIMIT 1",
+        id,
+      )
+      .toArray();
+    if (existing.length === 0) {
+      return null;
+    }
+    const cur = existing[0];
+    const nextLabel =
+      typeof patch?.label === "string" && patch.label.trim().length > 0
+        ? patch.label.trim().slice(0, 64)
+        : String(cur.label);
+    const nextRole =
+      typeof patch?.role === "string" && VALID_ROLES.has(patch.role.trim().toLowerCase())
+        ? patch.role.trim().toLowerCase()
+        : String(cur.role);
+    const nextActive =
+      typeof patch?.active === "boolean" ? (patch.active ? 1 : 0) : Number(cur.active);
+
+    this.ctx.storage.sql.exec(
+      "UPDATE users SET label = ?, role = ?, active = ? WHERE id = ?",
+      nextLabel,
+      nextRole,
+      nextActive,
+      id,
+    );
+    return {
+      id: String(cur.id),
+      label: nextLabel,
+      role: nextRole,
+      active: nextActive === 1,
+      created_at: Number(cur.created_at) || 0,
+      last_used_at: cur.last_used_at === null ? null : Number(cur.last_used_at),
+    };
+  }
+
+  /** Elimina permanentemente una clave de usuario. */
+  async deleteUser(id) {
+    const existing = this.ctx.storage.sql
+      .exec("SELECT id FROM users WHERE id = ? LIMIT 1", id)
+      .toArray();
+    if (existing.length === 0) {
+      return false;
+    }
+    this.ctx.storage.sql.exec("DELETE FROM users WHERE id = ?", id);
+    return true;
+  }
+}
+
+/** Resuelve la identidad del solicitante a partir del header `X-RandyDesk-Access-Key`. */
+async function resolveAccessIdentity(request, env) {
+  const rawKey = (request.headers.get("X-RandyDesk-Access-Key") || "").trim();
+  const accessStub = env.ACCESS_DO.getByName("global");
+  const policy = await accessStub.getPolicy();
+
+  if (!rawKey) {
+    return {
+      authenticated: false,
+      revoked: false,
+      role: null,
+      label: null,
+      is_master: false,
+      policy,
+    };
+  }
+
+  const masterSecret = typeof env.SENIOR_MASTER_KEY === "string" ? env.SENIOR_MASTER_KEY.trim() : "";
+  if (masterSecret.length > 0) {
+    const [inHash, masterHash] = await Promise.all([sha256Hex(rawKey), sha256Hex(masterSecret)]);
+    if (constantTimeEqual(inHash, masterHash)) {
+      return {
+        authenticated: true,
+        revoked: false,
+        role: "senior",
+        label: "Senior Principal",
+        is_master: true,
+        policy,
+      };
+    }
+  }
+
+  const keyHash = await sha256Hex(rawKey);
+  const verdict = await accessStub.verifyKeyHash(keyHash);
+  return {
+    authenticated: verdict.authenticated,
+    revoked: verdict.revoked,
+    role: verdict.role,
+    label: verdict.label,
+    is_master: false,
+    policy,
+  };
+}
+
 /**
  * Durable Object por `host_id`: valida propiedad del ID por token SHA-256 (TOFU en SQLite),
  * mantiene el canal `/ws/host/<id>` en hibernación y reenvía señales `PAIR:<session_id>`.
@@ -108,7 +384,6 @@ export class HostRegistryDO extends DurableObject {
     });
   }
 
-  /** Obtiene el propietario actual (`owner_hash_v2`) y su último timestamp en SQLite. */
   getOwnerRecord() {
     const rows = this.ctx.storage.sql
       .exec("SELECT key, val FROM host_meta WHERE key IN ('owner_hash_v2', 'owner_seen_ms')")
@@ -125,7 +400,6 @@ export class HostRegistryDO extends DurableObject {
     return { hash, seenMs };
   }
 
-  /** Persiste el `owner_hash_v2` y actualiza `owner_seen_ms` en SQLite. */
   setOwnerRecord(hash, seenMs) {
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO host_meta (key, val) VALUES ('owner_hash_v2', ?)",
@@ -137,7 +411,6 @@ export class HostRegistryDO extends DurableObject {
     );
   }
 
-  /** Acepta la conexión WebSocket del host verificando propiedad criptográfica del ID. */
   async fetch(request) {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade", { status: 426 });
@@ -181,13 +454,11 @@ export class HostRegistryDO extends DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  /** Indica por RPC si el host tiene un canal de control WebSocket activo. */
   async isOnline() {
     const sockets = this.ctx.getWebSockets("host");
     return sockets.some((ws) => ws.readyState === WS_OPEN);
   }
 
-  /** Envía `PAIR:<sessionId>` al host conectado para que abra `/ws/bridge/<sessionId>`. */
   async requestPair(sessionId) {
     const sockets = this.ctx.getWebSockets("host");
     for (let i = sockets.length - 1; i >= 0; i -= 1) {
@@ -205,9 +476,7 @@ export class HostRegistryDO extends DurableObject {
     return false;
   }
 
-  async webSocketMessage() {
-    // Los pings RFC 6455 se responden automáticamente sin despertar el DO.
-  }
+  async webSocketMessage() {}
 
   async webSocketClose(ws) {
     const { hash } = this.getOwnerRecord();
@@ -224,10 +493,9 @@ export class HostRegistryDO extends DurableObject {
 
 /**
  * Durable Object por `session_id`: empareja exactamente 1 cliente con 1 puente del host
- * y reenvía frames binarios/texto cifrados E2E (X25519 + ChaCha20) sin inspeccionar su contenido.
+ * y reenvía frames binarios/texto cifrados E2E (X25519 + ChaCha20).
  */
 export class BridgeSessionDO extends DurableObject {
-  /** Acepta el extremo cliente (disparando `PAIR`) o el extremo puente único del host (enviando `READY`). */
   async fetch(request) {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade", { status: 426 });
@@ -299,7 +567,6 @@ export class BridgeSessionDO extends DurableObject {
     return new Response("Not Found", { status: 404 });
   }
 
-  /** Cancela la espera si el host no abrió `/ws/bridge/<session_id>` en 10 segundos. */
   async alarm() {
     const bridges = this.ctx
       .getWebSockets("bridge")
@@ -320,7 +587,6 @@ export class BridgeSessionDO extends DurableObject {
     }
   }
 
-  /** Reenvía cada mensaje cifrado E2E al extremo opuesto del puente. */
   async webSocketMessage(ws, message) {
     const tags = this.ctx.getTags(ws);
     const peerTag = tags.includes("client") ? "bridge" : "client";
@@ -344,7 +610,6 @@ export class BridgeSessionDO extends DurableObject {
     }
   }
 
-  /** Cierra el extremo opuesto cuando cualquiera de los dos lados se desconecta. */
   async webSocketClose(ws) {
     const tags = this.ctx.getTags(ws);
     const peerTag = tags.includes("client") ? "bridge" : "client";
@@ -383,23 +648,141 @@ function parseStatusIds(rawParam) {
   return out;
 }
 
+/** Atiende las rutas administrativas `/api/admin/*` exclusivas para el rol `senior`. */
+async function handleAdminRoutes(request, url, env, clientIp) {
+  if (!checkRateLimit("admin", clientIp)) {
+    return Response.json(
+      { error: "Demasiadas peticiones administrativas" },
+      { status: 429, headers: { "Retry-After": "60" } },
+    );
+  }
+
+  const identity = await resolveAccessIdentity(request, env);
+  if (!identity.authenticated || identity.role !== "senior") {
+    return Response.json(
+      { error: "Solo un usuario con rol Senior puede administrar accesos" },
+      { status: 403 },
+    );
+  }
+
+  const accessStub = env.ACCESS_DO.getByName("global");
+
+  if (url.pathname === "/api/admin/users" && request.method === "GET") {
+    const [users, policy] = await Promise.all([accessStub.listUsers(), accessStub.getPolicy()]);
+    return Response.json({ users, policy }, { headers: { "Cache-Control": "no-store" } });
+  }
+
+  if (url.pathname === "/api/admin/users" && request.method === "POST") {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ error: "JSON inválido" }, { status: 400 });
+    }
+    const created = await accessStub.createUser(body?.label, body?.role);
+    if (created.error) {
+      return Response.json({ error: created.error }, { status: 400 });
+    }
+    return Response.json(created, { status: 201, headers: { "Cache-Control": "no-store" } });
+  }
+
+  if (url.pathname.startsWith("/api/admin/users/")) {
+    const userId = url.pathname.slice("/api/admin/users/".length).replace(/^\/+|\/+$/g, "");
+    if (!SAFE_ID_RE.test(userId)) {
+      return Response.json({ error: "ID de usuario inválido" }, { status: 400 });
+    }
+    if (request.method === "PATCH") {
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {
+        return Response.json({ error: "JSON inválido" }, { status: 400 });
+      }
+      const updated = await accessStub.updateUser(userId, body);
+      if (!updated) {
+        return Response.json({ error: "Usuario no encontrado" }, { status: 404 });
+      }
+      return Response.json({ user: updated }, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (request.method === "DELETE") {
+      const deleted = await accessStub.deleteUser(userId);
+      if (!deleted) {
+        return Response.json({ error: "Usuario no encontrado" }, { status: 404 });
+      }
+      return Response.json({ deleted: true }, { headers: { "Cache-Control": "no-store" } });
+    }
+    return Response.json({ error: "Método no permitido" }, { status: 405 });
+  }
+
+  if (url.pathname === "/api/admin/policy" && request.method === "POST") {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ error: "JSON inválido" }, { status: 400 });
+    }
+    const policy = await accessStub.setPolicy(body);
+    return Response.json({ policy }, { headers: { "Cache-Control": "no-store" } });
+  }
+
+  return Response.json({ error: "Ruta administrativa no encontrada" }, { status: 404 });
+}
+
 export default {
   async fetch(request, env) {
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("Method Not Allowed", { status: 405 });
-    }
-
     const url = new URL(request.url);
     const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
     const isWs = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
 
+    if (!isWs && url.pathname.startsWith("/api/admin/")) {
+      return handleAdminRoutes(request, url, env, clientIp);
+    }
+
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method Not Allowed", { status: 405 });
+    }
+
     if (!isWs) {
+      if (url.pathname === "/api/me" || url.pathname === "/api/me/") {
+        if (!checkRateLimit("me", clientIp)) {
+          return Response.json(
+            { error: "Demasiadas peticiones" },
+            { status: 429, headers: { "Retry-After": "60" } },
+          );
+        }
+        const identity = await resolveAccessIdentity(request, env);
+        const canControl =
+          !identity.policy.require_client_auth ||
+          (identity.authenticated &&
+            (identity.role === "senior" || identity.role === "junior"));
+        return Response.json(
+          {
+            authenticated: identity.authenticated,
+            revoked: identity.revoked,
+            role: identity.role,
+            label: identity.label,
+            can_control: canControl,
+            is_senior: identity.authenticated && identity.role === "senior",
+            require_client_auth: identity.policy.require_client_auth,
+            require_host_auth: identity.policy.require_host_auth,
+          },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      }
+
       if (url.pathname === "/api/status" || url.pathname === "/api/status/") {
         if (!checkRateLimit("status", clientIp)) {
           return new Response("Too Many Requests", {
             status: 429,
             headers: { "Retry-After": "60" },
           });
+        }
+        const identity = await resolveAccessIdentity(request, env);
+        if (identity.policy.require_client_auth && !identity.authenticated) {
+          return Response.json(
+            { online: [] },
+            { headers: { "Cache-Control": "no-store" } },
+          );
         }
         const ids = parseStatusIds(url.searchParams.get("ids") || "");
         const checks = await Promise.all(
@@ -428,6 +811,10 @@ export default {
           headers: { "Retry-After": "60" },
         });
       }
+      const identity = await resolveAccessIdentity(request, env);
+      if (identity.policy.require_host_auth && !identity.authenticated) {
+        return new Response("Host access key required", { status: 403 });
+      }
       const hostId = url.pathname.slice("/ws/host/".length).replace(/^\/+|\/+$/g, "");
       if (!SAFE_ID_RE.test(hostId)) {
         return new Response("Invalid host ID", { status: 400 });
@@ -442,11 +829,27 @@ export default {
           headers: { "Retry-After": "60" },
         });
       }
+      const identity = await resolveAccessIdentity(request, env);
+      if (identity.policy.require_client_auth) {
+        if (identity.revoked) {
+          return rejectWebSocketWithError(
+            "Tu clave de acceso fue revocada por un Senior. Solicita una nueva clave.",
+          );
+        }
+        if (
+          !identity.authenticated ||
+          (identity.role !== "senior" && identity.role !== "junior")
+        ) {
+          return rejectWebSocketWithError(
+            "Acceso denegado: necesitas una clave Senior o Junior activa para controlar equipos.",
+          );
+        }
+      }
       const targetId = url.pathname.slice("/ws/client/".length).replace(/^\/+|\/+$/g, "");
       if (!SAFE_ID_RE.test(targetId)) {
         return new Response("Invalid target ID", { status: 400 });
       }
-      const sessionId = randomHexId();
+      const sessionId = randomHex(16);
       const internalUrl = `https://bridge.internal/client?target=${encodeURIComponent(targetId)}&session=${sessionId}`;
       return env.BRIDGE_DO.getByName(sessionId).fetch(new Request(internalUrl, request));
     }

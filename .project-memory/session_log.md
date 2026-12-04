@@ -288,3 +288,24 @@
   - `Cargo.toml`: versión subida a `0.9.7`.
 - **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (**68/68** tests, incluido `parses_release_tag_from_github_redirect_location`) y `cargo build --workspace --release` exitosos.
 - **Próximos pasos:** Distribuir/actualizar a `v0.9.7`; desde esta versión en adelante toda nueva Release obligará a actualizar antes de usar RandyDesk.
+
+## 2026-12-03 — `v0.9.8`: Sistema de Roles Senior / Junior (Cloudflare `AccessControlDO` + UI)
+- **Resumen técnico:**
+  - `cloudflare-relay/src/worker.js` y `cloudflare-relay/wrangler.jsonc`: añadido Durable Object SQLite `AccessControlDO` (migración `v2`) con tablas `users` y `policy`, validación en tiempo constante del secreto `SENIOR_MASTER_KEY`, endpoints `GET /api/me`, `GET/POST /api/admin/users`, `PATCH/DELETE /api/admin/users/:id` y `POST /api/admin/policy`. Las conexiones de control (`/ws/client/` y `/api/status`) exigen cabecera `X-RandyDesk-Access-Key` con rol `senior` o `junior` activo, mientras que las PCs que solo reciben soporte (`/ws/host/`) no requieren clave por defecto (`require_host_auth = false`).
+  - `crates/randydesk-client/src/access_panel.rs` (nuevo), `app.rs`, `main.rs`, `config.rs`, `net.rs`, `relay_client.rs`, `presence.rs`, `session_tab.rs`: añadido `access_key` en `settings.json` (retrocompatible con configs previos), envío de `X-RandyDesk-Access-Key` en Relay y presencia, badge interactivo de rol en el pie del Lobby y modal **Roles y acceso al servidor** con Panel Senior para emitir, copiar, revocar, reactivar, cambiar rol y eliminar claves Junior/Senior y ajustar la política del servidor.
+  - `Cargo.toml`: versión incrementada `0.9.7` → `0.9.8`.
+- **Verificación ejecutada:**
+  - Cloudflare Worker v2 desplegado en producción con `SENIOR_MASTER_KEY` cifrado; 9/9 pruebas E2E en vivo pasaron (anónimo bloqueado, host sin clave permitido, Senior maestro válido, creación/uso/revocación/eliminación de Junior, Junior bloqueado con `403` en rutas admin).
+  - `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (69/69 tests OK), `cargo build --workspace --release` (OK).
+- **Próximos pasos:**
+  - Que Flavio actualice a `v0.9.8`, pegue su `SENIOR_MASTER_KEY` en la app y pruebe emitir/revocar una clave Junior en vivo.
+
+## 2026-12-03 — Control de Acceso por Roles (`Senior` / `Junior`) (`v0.9.8`)
+- **Cloudflare Relay (`cloudflare-relay/`):**
+  - Añadido Durable Object SQLite `AccessControlDO` (migración `v2` en `wrangler.jsonc`) con tablas `users` y `policy`.
+  - Protegidos `/ws/client/` (respuesta limpia `ERR:...` + cierre `1000` si no hay clave activa o fue revocada) y `/api/status` mediante cabecera `X-RandyDesk-Access-Key`, manteniendo `/ws/host/` libre de clave por defecto (`require_host_auth = false`) para que cualquier equipo remoto pueda recibir soporte sin credenciales.
+  - Desplegado en producción en `wss://randydesk-relay.copiaste2024.workers.dev` con secreto cifrado `SENIOR_MASTER_KEY` (almacenado únicamente en Cloudflare Secrets) y validado en vivo con 9/9 pruebas E2E (`anon`, `host sin clave`, `senior`, creación/control/revocación/eliminación de `junior`).
+- **Cliente Windows (`crates/randydesk-client/`):**
+  - Añadido campo retrocompatible `access_key` en `config.rs` (`AppSettings`), cabecera `X-RandyDesk-Access-Key` en `relay_client.rs`, `net.rs`, `session_tab.rs` y `presence.rs`.
+  - Creado `access_panel.rs` e integrado en `app.rs` y `main.rs`: badge dinámico de rol en el pie del Lobby (`Rol: Senior · Gestionar`, `Rol: Junior`, `Solo recibir · Ingresar clave`), bloqueo preventivo al intentar controlar un ID sin clave autorizada, y modal completo para validar clave personal y (si eres `Senior`) crear claves `Junior`/`Senior`, copiarlas, revocar/reactivar, cambiar rol, eliminar y alternar la política global.
+- **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (69/69 OK), `cargo build --workspace --release` OK. Publicado Release `v0.9.8` en `Flavio6931/randydesk`.

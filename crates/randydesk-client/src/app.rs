@@ -1,5 +1,6 @@
 //! Interfaz gráfica unificada de RandyDesk (bandeja, hook tecla Win, multi-sesión por pestañas y GPU parcial).
 
+use crate::access_panel::{AccessModalAction, AccessPanelState};
 use crate::cards::{render_host_cards, CardAction, HostTab};
 use crate::config::{
     display_address, load_host_thumbnail, load_hosts, load_settings, normalize_address, save_hosts,
@@ -19,7 +20,7 @@ use crate::tray::TrayController;
 use crate::updater::{ReleaseInfo, UpdateState, UpdaterHandle};
 use crate::win_hook::{KeyboardHookGuard, KeyboardMode};
 use eframe::egui::{self, Color32, Rounding, Stroke, Vec2};
-use randydesk_proto::{normalize_relay_ws_url, CodecKind, DEFAULT_RELAY_URL};
+use randydesk_proto::{normalize_relay_ws_url, parse_numeric_id, CodecKind, DEFAULT_RELAY_URL};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,7 @@ pub struct RandyDeskApp {
     updater: UpdaterHandle,
     kb_hook: KeyboardHookGuard,
     presence: PresenceTracker,
+    access_panel: AccessPanelState,
     thumbnails: HashMap<String, egui::TextureHandle>,
 
     // Multi-sesión por pestañas (`None` = vista Lobby / Inicio)
@@ -109,6 +111,12 @@ impl RandyDeskApp {
         let updater = UpdaterHandle::new(rt_handle.clone(), cc.egui_ctx.clone());
         let kb_hook = KeyboardHookGuard::new();
         let presence = PresenceTracker::new(rt_handle.clone());
+        let access_panel = AccessPanelState::new(
+            rt_handle.clone(),
+            settings.normalized_relay_url().as_deref(),
+            &settings.access_key,
+            &cc.egui_ctx,
+        );
 
         Self {
             rt_handle,
@@ -119,6 +127,7 @@ impl RandyDeskApp {
             updater,
             kb_hook,
             presence,
+            access_panel,
             thumbnails: HashMap::new(),
             tabs: Vec::new(),
             active_session_tab: None,
@@ -233,6 +242,18 @@ impl RandyDeskApp {
     }
 
     fn launch_connection(&mut self, prompt: PasswordPrompt, ctx: &egui::Context) {
+        if parse_numeric_id(&prompt.address).is_some() && self.access_panel.blocks_remote_control() {
+            self.access_panel.open_modal(
+                self.settings.normalized_relay_url().as_deref(),
+                &self.settings.access_key,
+                Some(
+                    "Necesitas una clave Senior o Junior activa para controlar otros equipos."
+                        .into(),
+                ),
+                ctx,
+            );
+            return;
+        }
         self.ui_notice = None;
         self.last_attempt = Some(prompt.clone());
         self.release_all_tabs_modifiers();
@@ -243,6 +264,7 @@ impl RandyDeskApp {
                 self.tabs[pos].reconnect_with_password(
                     prompt.password,
                     self.settings.normalized_relay_url(),
+                    self.settings.trimmed_access_key(),
                     ctx,
                 );
                 self.active_session_tab = Some(pos);
@@ -270,6 +292,7 @@ impl RandyDeskApp {
                 password: prompt.password,
                 expected_fp: prompt.expected_fp,
                 relay_url: self.settings.normalized_relay_url(),
+                access_key: self.settings.trimmed_access_key(),
                 codec: prompt.codec,
                 quality: prompt.quality,
                 fps: prompt.fps,
@@ -538,6 +561,7 @@ impl eframe::App for RandyDeskApp {
         let addresses: Vec<String> = self.hosts.iter().map(|h| h.address.clone()).collect();
         self.presence.maybe_refresh(
             self.settings.normalized_relay_url().as_deref(),
+            self.settings.trimmed_access_key().as_deref(),
             &addresses,
             ctx,
         );
@@ -625,7 +649,13 @@ impl eframe::App for RandyDeskApp {
                     SessionTabOutcome::CloseTab => self.close_tab(active, ctx),
                     SessionTabOutcome::Reconnect => {
                         let relay_url = self.settings.normalized_relay_url();
-                        self.tabs[active].reconnect_with_password(String::new(), relay_url, ctx);
+                        let access_key = self.settings.trimmed_access_key();
+                        self.tabs[active].reconnect_with_password(
+                            String::new(),
+                            relay_url,
+                            access_key,
+                            ctx,
+                        );
                     }
                     SessionTabOutcome::ReconnectWithPrompt => {
                         let tab = &self.tabs[active];
@@ -946,6 +976,26 @@ impl RandyDeskApp {
                         self.relay_url_input = self.settings.relay_url.clone();
                         self.relay_modal_msg = None;
                         self.show_relay_modal = true;
+                    }
+
+                    ui.label(egui::RichText::new("|").size(11.5).color(BORDER_SUBTLE));
+
+                    let (role_label, role_color) = self.access_panel.footer_badge();
+                    if ui
+                        .link(
+                            egui::RichText::new(role_label)
+                                .size(11.5)
+                                .strong()
+                                .color(role_color),
+                        )
+                        .clicked()
+                    {
+                        self.access_panel.open_modal(
+                            self.settings.normalized_relay_url().as_deref(),
+                            &self.settings.access_key,
+                            None,
+                            ctx,
+                        );
                     }
 
                     ui.label(egui::RichText::new("|").size(11.5).color(BORDER_SUBTLE));
@@ -1488,6 +1538,11 @@ impl RandyDeskApp {
                     Ok(()) => {
                         self.host_panel
                             .set_relay_url(self.settings.normalized_relay_url(), &self.rt_handle);
+                        self.access_panel.refresh_me(
+                            self.settings.normalized_relay_url().as_deref(),
+                            self.settings.trimmed_access_key(),
+                            ctx,
+                        );
                         self.relay_modal_msg = Some(if self.settings.relay_disabled {
                             "Relay desactivado (modo solo red local).".into()
                         } else {
@@ -1538,6 +1593,33 @@ impl RandyDeskApp {
                 });
             if !open {
                 self.show_guide = false;
+            }
+        }
+
+        // 5. Modal de Roles y Clave de Acceso (Senior / Junior)
+        let relay_url = self.settings.normalized_relay_url();
+        match self
+            .access_panel
+            .render_modal(ctx, relay_url.as_deref(), &self.settings.access_key)
+        {
+            AccessModalAction::None => {}
+            AccessModalAction::SaveAccessKey(new_key) => {
+                self.settings.access_key = new_key;
+                let _ = save_settings(&self.settings);
+                self.access_panel.refresh_me(
+                    self.settings.normalized_relay_url().as_deref(),
+                    self.settings.trimmed_access_key(),
+                    ctx,
+                );
+            }
+            AccessModalAction::ClearAccessKey => {
+                self.settings.access_key.clear();
+                let _ = save_settings(&self.settings);
+                self.access_panel.refresh_me(
+                    self.settings.normalized_relay_url().as_deref(),
+                    None,
+                    ctx,
+                );
             }
         }
     }

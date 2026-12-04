@@ -47,6 +47,7 @@ pub struct TabLaunchParams {
     pub password: String,
     pub expected_fp: Option<String>,
     pub relay_url: Option<String>,
+    pub access_key: Option<String>,
     pub codec: CodecKind,
     pub quality: u8,
     pub fps: u8,
@@ -145,6 +146,7 @@ impl RemoteSessionTab {
                 password: params.password,
                 expected_fingerprint: params.expected_fp.clone(),
                 relay_url: params.relay_url,
+                access_key: params.access_key,
                 settings: StreamSettings {
                     codec: params.codec,
                     jpeg_quality: params.quality,
@@ -208,6 +210,7 @@ impl RemoteSessionTab {
         &mut self,
         password: String,
         relay_url: Option<String>,
+        access_key: Option<String>,
         ctx: &egui::Context,
     ) {
         self.recorded_recent = false;
@@ -221,6 +224,7 @@ impl RemoteSessionTab {
                 password,
                 expected_fingerprint: self.expected_fp.clone(),
                 relay_url,
+                access_key,
                 settings: StreamSettings {
                     codec: self.codec_input,
                     jpeg_quality: self.quality_input,

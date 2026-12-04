@@ -21,6 +21,10 @@
       {
         "name": "BRIDGE_DO",
         "class_name": "BridgeSessionDO"
+      },
+      {
+        "name": "ACCESS_DO",
+        "class_name": "AccessControlDO"
       }
     ]
   },
@@ -28,6 +32,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["HostRegistryDO", "BridgeSessionDO"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["AccessControlDO"]
     }
   ]
 }
