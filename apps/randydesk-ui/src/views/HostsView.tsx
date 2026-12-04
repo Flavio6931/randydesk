@@ -107,7 +107,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
       address: norm,
       title: saved?.name || formatAddress(norm),
       codec: quickCodec,
-      quality: saved?.quality ?? 80,
+      quality: 100,
       fps: saved?.fps ?? 60,
     });
   };
@@ -296,7 +296,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         address: host.address,
                         title: host.name,
                         codec: host.codec,
-                        quality: host.quality,
+                        quality: 100,
                         fps: host.fps,
                       })
                     }
@@ -416,7 +416,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                                 address: host.address,
                                 title: host.name,
                                 codec: host.codec,
-                                quality: host.quality,
+                                quality: 100,
                                 fps: host.fps,
                               });
                             }}
@@ -539,7 +539,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                                 address: host.address,
                                 title: host.name,
                                 codec: host.codec,
-                                quality: host.quality,
+                                quality: 100,
                                 fps: host.fps,
                               })
                             }
@@ -556,7 +556,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                                 address: host.address,
                                 title: host.name,
                                 codec: host.codec,
-                                quality: host.quality,
+                                quality: 100,
                                 fps: host.fps,
                               })
                             }

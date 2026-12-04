@@ -581,7 +581,7 @@ pub fn open_session(
         access_key,
         settings: StreamSettings {
             codec: parse_codec(&codec),
-            jpeg_quality: quality.clamp(35, 95),
+            jpeg_quality: quality.clamp(35, 100),
             target_fps: fps.clamp(5, 60),
         },
         stream_scale: 100,
@@ -724,7 +724,7 @@ pub fn update_session_settings(
     let tx = state.sessions.cmd_sender(&session_id)?;
     let _ = tx.try_send(SessionCmd::UpdateSettings(StreamSettings {
         codec: parse_codec(&codec),
-        jpeg_quality: quality.clamp(35, 95),
+        jpeg_quality: quality.clamp(35, 100),
         target_fps: fps.clamp(5, 60),
     }));
     let _ = tx.try_send(SessionCmd::SetStreamScale(scale_pct.clamp(50, 100)));

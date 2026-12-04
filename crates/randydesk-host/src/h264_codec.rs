@@ -258,8 +258,8 @@ impl H264FrameEncoder {
 }
 
 fn bitrate_for_quality(quality: u8) -> u32 {
-    let q = quality.clamp(35, 95) as u32;
-    400_000 + ((q - 35) * 4_100_000) / 60
+    let q = quality.clamp(35, 100) as u32;
+    400_000 + ((q - 35) * 7_600_000) / 65
 }
 
 fn fast_sample_hash(bgra: &[u8]) -> u64 {

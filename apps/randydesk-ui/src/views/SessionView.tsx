@@ -77,6 +77,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
   onToast,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const lastMoveSentRef = useRef<number>(0);
   const h264PlayerRef = useRef<H264WebCodecsPlayer | null>(null);
@@ -84,6 +85,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const gpuFailedRef = useRef<boolean>(false);
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
+
+  // Tamaño disponible del área de visualización para escalar el canvas de forma adaptativa y exacta
+  const [stageBox, setStageBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
 
   const [state, setState] = useState<SessionState>({
     status: session.status,
@@ -110,7 +114,8 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const [zoomMode, setZoomMode] = useState<'fit' | 'native'>('fit');
   const [viewOnly, setViewOnly] = useState(false);
   const [captureSystemKeys, setCaptureSystemKeys] = useState(true);
-  const [autoQuality, setAutoQuality] = useState(true);
+  // Calidad nativa (escala 100%) por defecto; calidad adaptativa queda opcional para redes muy lentas
+  const [autoQuality, setAutoQuality] = useState(false);
   const [autoQualityDegraded, setAutoQualityDegraded] = useState(false);
 
   // Ajustes en vivo de transmisión
@@ -290,6 +295,28 @@ export const SessionView: React.FC<SessionViewProps> = ({
       window.clearInterval(timer);
     };
   }, [session.sessionId, onSessionStateSync]);
+
+  // Observa el tamaño real del contenedor para ajustar el canvas de forma adaptativa sin márgenes ni desfase del mouse
+  useEffect(() => {
+    const el = canvasWrapRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const w = Math.floor(rect.width);
+      const h = Math.floor(rect.height);
+      if (w > 0 && h > 0) {
+        setStageBox((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [visible]);
 
   // Auto-enfocar el canvas al activar la pestaña
   useEffect(() => {
@@ -530,9 +557,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
   const applyPreset = (preset: 'fluid' | 'balanced' | 'ultra') => {
     const cfg = {
-      fluid: { codec: 'H264' as CodecKind, quality: 72, fps: 60, scalePct: 100 },
-      balanced: { codec: 'H264' as CodecKind, quality: 82, fps: 30, scalePct: 100 },
-      ultra: { codec: 'Lz4Rgba' as CodecKind, quality: 95, fps: 30, scalePct: 100 },
+      fluid: { codec: 'H264' as CodecKind, quality: 85, fps: 60, scalePct: 100 },
+      balanced: { codec: 'H264' as CodecKind, quality: 95, fps: 60, scalePct: 100 },
+      ultra: { codec: 'Lz4Rgba' as CodecKind, quality: 100, fps: 30, scalePct: 100 },
     }[preset];
     userBaseConfigRef.current = { quality: cfg.quality, scalePct: cfg.scalePct };
     adaptiveStateRef.current = { degraded: false, goodCycles: 0 };
@@ -581,6 +608,32 @@ export const SessionView: React.FC<SessionViewProps> = ({
     transportText.toLowerCase().includes('lan') ||
     transportText.toLowerCase().includes('quic');
 
+  // Rectángulo exacto en modo adaptativo: llena 100% del alto o ancho manteniendo proporción y precisión de ratón
+  const canvasDisplayStyle: React.CSSProperties =
+    zoomMode === 'native'
+      ? {
+          cursor: state.cursor || 'default',
+          imageRendering: 'auto',
+          width: state.width > 0 ? `${state.width}px` : undefined,
+          height: state.height > 0 ? `${state.height}px` : undefined,
+          maxWidth: 'none',
+          maxHeight: 'none',
+        }
+      : state.width > 0 && state.height > 0 && stageBox.w > 0 && stageBox.h > 0
+      ? (() => {
+          const ratio = Math.min(stageBox.w / state.width, stageBox.h / state.height);
+          return {
+            cursor: state.cursor || 'default',
+            imageRendering: 'auto',
+            width: `${Math.max(1, Math.floor(state.width * ratio))}px`,
+            height: `${Math.max(1, Math.floor(state.height * ratio))}px`,
+          };
+        })()
+      : {
+          cursor: state.cursor || 'default',
+          imageRendering: 'auto',
+        };
+
   return (
     <div
       ref={stageRef}
@@ -591,8 +644,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
         visible ? 'flex' : 'hidden'
       }`}
     >
-      {/* Lienzo remoto con soporte de ajuste automático o resolución nativa 1:1 scrollable */}
+      {/* Lienzo remoto con ajuste adaptativo 100% por defecto o resolución nativa 1:1 scrollable */}
       <div
+        ref={canvasWrapRef}
         className={`w-full h-full ${
           zoomMode === 'native'
             ? 'overflow-auto flex'
@@ -609,36 +663,25 @@ export const SessionView: React.FC<SessionViewProps> = ({
           className={
             zoomMode === 'native'
               ? 'm-auto shrink-0 block select-none shadow-2xl'
-              : 'max-w-full max-h-full block select-none shadow-2xl'
+              : 'shrink-0 block select-none shadow-2xl'
           }
-          style={{
-            cursor: state.cursor || 'default',
-            imageRendering: scalePct === 100 ? 'auto' : 'pixelated',
-            ...(zoomMode === 'native'
-              ? {
-                  width: state.width > 0 ? `${state.width}px` : undefined,
-                  height: state.height > 0 ? `${state.height}px` : undefined,
-                  maxWidth: 'none',
-                  maxHeight: 'none',
-                }
-              : {}),
-          }}
+          style={canvasDisplayStyle}
         />
       </div>
 
       {/* ================================================================= */}
-      {/* Barra Flotante de Sesión 2.0                                      */}
+      {/* Barra Flotante de Sesión 2.0 (siempre en 1 sola línea compacta)   */}
       {/* ================================================================= */}
       <div
-        className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center"
+        className="absolute top-2 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center max-w-[calc(100%-16px)]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#141821]/92 backdrop-blur-xl border border-[#2A3347] shadow-glass text-[12px]">
+        <div className="flex flex-nowrap items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#141821]/92 backdrop-blur-xl border border-[#2A3347] shadow-glass text-[12px] whitespace-nowrap">
           {/* Telemetría compacta siempre visible */}
-          <div className="flex items-center gap-2 pl-1 pr-1.5">
+          <div className="flex items-center gap-1.5 pl-1 pr-1 shrink-0 whitespace-nowrap">
             <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotClass}`} />
             <span
-              className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold border ${
+              className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold border whitespace-nowrap shrink-0 ${
                 isP2P
                   ? 'bg-[#10B981]/15 text-[#6EE7B7] border-[#10B981]/30'
                   : 'bg-[#2F81F7]/15 text-[#79B8FF] border-[#2F81F7]/30'
@@ -646,27 +689,27 @@ export const SessionView: React.FC<SessionViewProps> = ({
             >
               {transportText}
             </span>
-            <span className="font-mono text-[11px] text-[#C9D1D9]">
+            <span className="font-mono text-[11px] text-[#C9D1D9] whitespace-nowrap shrink-0">
               {state.rtt_ms !== null ? `${Math.round(state.rtt_ms)} ms` : '-- ms'}
             </span>
-            <span className="text-[#30363D]">·</span>
-            <span className="font-mono text-[11px] text-[#C9D1D9]">
+            <span className="text-[#30363D] shrink-0">·</span>
+            <span className="font-mono text-[11px] text-[#C9D1D9] whitespace-nowrap shrink-0">
               {Math.round(state.fps)} FPS
             </span>
-            <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-[#1B202C] border border-[#252D3D] font-mono text-[10px] text-[#9BA6B8]">
+            <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-[#1B202C] border border-[#252D3D] font-mono text-[10px] text-[#9BA6B8] whitespace-nowrap shrink-0">
               {codecLabel(codec)}
             </span>
             {gpuActive && (
               <span
                 title="Decodificación H.264 acelerada por GPU (WebCodecs)"
-                className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-[#10B981]/15 border border-[#10B981]/35 font-mono text-[9.5px] font-semibold text-[#6EE7B7] tracking-wide"
+                className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-[#10B981]/15 border border-[#10B981]/35 font-mono text-[9.5px] font-semibold text-[#6EE7B7] tracking-wide whitespace-nowrap shrink-0"
               >
                 GPU
               </span>
             )}
             {viewOnly && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#F59E0B]/15 border border-[#F59E0B]/35 text-[10.5px] font-semibold text-[#FCD34D]">
-                <Eye className="w-3 h-3" />
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#F59E0B]/15 border border-[#F59E0B]/35 text-[10.5px] font-semibold text-[#FCD34D] whitespace-nowrap shrink-0">
+                <Eye className="w-3 h-3 shrink-0" />
                 Solo lectura
               </span>
             )}
@@ -674,7 +717,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
           {barExpanded && (
             <>
-              <div className="h-4 w-[1px] bg-[#252D3D] mx-0.5" />
+              <div className="h-4 w-[1px] bg-[#252D3D] mx-0.5 shrink-0" />
 
               {/* Selector de monitores */}
               {state.monitors.length > 1 && (
@@ -736,7 +779,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
                   onClick={() =>
                     setActivePopover(activePopover === 'quality' ? 'none' : 'quality')
                   }
-                  className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors ${
+                  className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors whitespace-nowrap shrink-0 ${
                     activePopover === 'quality'
                       ? 'bg-[#2F81F7] text-white'
                       : 'text-[#C9D1D9] hover:text-white hover:bg-[#1B202C]'
@@ -941,7 +984,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
                   pushSettings({ audioEnabled: next });
                 }}
                 title={audioEnabled ? 'Silenciar audio remoto' : 'Activar audio remoto'}
-                className={`h-7 w-7 rounded-full flex items-center justify-center transition-colors ${
+                className={`h-7 w-7 rounded-full shrink-0 flex items-center justify-center transition-colors ${
                   audioEnabled
                     ? 'text-[#6EE7B7] hover:bg-[#1B202C]'
                     : 'text-[#8B949E] hover:text-white hover:bg-[#1B202C]'
@@ -961,7 +1004,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
                   onClick={() =>
                     setActivePopover(activePopover === 'actions' ? 'none' : 'actions')
                   }
-                  className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors ${
+                  className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors whitespace-nowrap shrink-0 ${
                     activePopover === 'actions'
                       ? 'bg-[#2F81F7] text-white'
                       : 'text-[#C9D1D9] hover:text-white hover:bg-[#1B202C]'
@@ -1000,7 +1043,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 )}
               </div>
 
-              {/* Zoom Ajustar / 1:1 */}
+              {/* Zoom Adaptativa / 1:1 */}
               <button
                 type="button"
                 onClick={() =>
@@ -1008,18 +1051,18 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 }
                 title={
                   zoomMode === 'native'
-                    ? 'Cambiar a ajuste automático en ventana'
-                    : 'Ver a resolución real 1:1 con desplazamiento'
+                    ? 'Cambiar a pantalla adaptativa (ajusta al 100% de la ventana)'
+                    : 'Ver a tamaño real 1:1 con desplazamiento'
                 }
-                className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors ${
+                className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors whitespace-nowrap shrink-0 ${
                   zoomMode === 'native'
                     ? 'bg-[#2F81F7]/20 text-[#79B8FF] border border-[#2F81F7]/40'
                     : 'text-[#C9D1D9] hover:text-white hover:bg-[#1B202C]'
                 }`}
               >
-                <Scan className="w-3.5 h-3.5" />
+                <Scan className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden lg:inline text-[11.5px] font-medium">
-                  {zoomMode === 'native' ? '1:1' : 'Ajustar'}
+                  {zoomMode === 'native' ? '1:1' : 'Adaptativa'}
                 </span>
               </button>
 
@@ -1032,7 +1075,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
                     ? 'Desactivar modo solo lectura'
                     : 'Activar modo solo lectura (bloquear ratón y teclado)'
                 }
-                className={`h-7 w-7 rounded-full flex items-center justify-center transition-colors ${
+                className={`h-7 w-7 rounded-full shrink-0 flex items-center justify-center transition-colors ${
                   viewOnly
                     ? 'bg-[#F59E0B]/20 text-[#FCD34D] border border-[#F59E0B]/40'
                     : 'text-[#C9D1D9] hover:text-white hover:bg-[#1B202C]'
@@ -1050,14 +1093,14 @@ export const SessionView: React.FC<SessionViewProps> = ({
                     ? 'Captura de atajos del SO (Win / Alt+Tab) activa'
                     : 'Activar captura de atajos del SO (Win / Alt+Tab)'
                 }
-                className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors ${
+                className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors whitespace-nowrap shrink-0 ${
                   captureSystemKeys && !viewOnly
                     ? 'bg-[#10B981]/15 text-[#6EE7B7] border border-[#10B981]/30'
                     : 'text-[#8B949E] hover:text-white hover:bg-[#1B202C]'
                 }`}
               >
-                <Keyboard className="w-3.5 h-3.5" />
-                <span className="hidden xl:inline text-[11px] font-medium">
+                <Keyboard className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden xl:inline text-[11.5px] font-medium">
                   Win / Alt+Tab
                 </span>
               </button>
@@ -1070,13 +1113,13 @@ export const SessionView: React.FC<SessionViewProps> = ({
                   setFileDrawerOpen((v) => !v);
                 }}
                 title="Gestor dual de archivos"
-                className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors ${
+                className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors whitespace-nowrap shrink-0 ${
                   fileDrawerOpen
                     ? 'bg-[#2F81F7] text-white'
                     : 'text-[#C9D1D9] hover:text-white hover:bg-[#1B202C]'
                 }`}
               >
-                <FolderOpen className="w-3.5 h-3.5" />
+                <FolderOpen className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden lg:inline text-[11.5px] font-medium">Archivos</span>
               </button>
 
@@ -1085,7 +1128,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 type="button"
                 onClick={handleToggleFullscreen}
                 title={fullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
-                className="h-7 w-7 rounded-full flex items-center justify-center text-[#C9D1D9] hover:text-white hover:bg-[#1B202C] transition-colors"
+                className="h-7 w-7 rounded-full shrink-0 flex items-center justify-center text-[#C9D1D9] hover:text-white hover:bg-[#1B202C] transition-colors"
               >
                 {fullscreen ? (
                   <Minimize2 className="w-3.5 h-3.5" />
@@ -1094,16 +1137,16 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 )}
               </button>
 
-              <div className="h-4 w-[1px] bg-[#252D3D] mx-0.5" />
+              <div className="h-4 w-[1px] bg-[#252D3D] mx-0.5 shrink-0" />
 
               {/* Desconectar */}
               <button
                 type="button"
                 onClick={() => onDisconnect(session.sessionId)}
                 title="Desconectar sesión"
-                className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#EF4444]/15 hover:bg-[#EF4444] text-[#FCA5A5] hover:text-white transition-colors text-[11.5px] font-semibold"
+                className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full shrink-0 whitespace-nowrap bg-[#EF4444]/15 hover:bg-[#EF4444] text-[#FCA5A5] hover:text-white transition-colors text-[11.5px] font-semibold"
               >
-                <PhoneOff className="w-3.5 h-3.5" />
+                <PhoneOff className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden sm:inline">Desconectar</span>
               </button>
             </>
@@ -1117,7 +1160,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
               setBarExpanded((v) => !v);
             }}
             title={barExpanded ? 'Contraer barra flotante' : 'Expandir barra flotante'}
-            className="h-7 w-7 rounded-full flex items-center justify-center text-[#8B949E] hover:text-white hover:bg-[#1B202C] transition-colors"
+            className="h-7 w-7 rounded-full shrink-0 flex items-center justify-center text-[#8B949E] hover:text-white hover:bg-[#1B202C] transition-colors"
           >
             {barExpanded ? (
               <ChevronUp className="w-3.5 h-3.5" />

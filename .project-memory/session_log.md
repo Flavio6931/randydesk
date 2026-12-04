@@ -400,3 +400,17 @@
   - `cargo build -p randydesk-tauri --release`: OK (`target\release\RandyDesk.exe` = `20,036,096` bytes / `19.11 MB`), verificado por inspección binaria que `index.html`, `index-D3vGkMs4.css` e `index-DaEUxVd3.js` están incrustados y auditoría cero secretos aprobada.
 - **Próximos pasos:**
   - Probar en vivo `RandyDesk v1.0.4` en Windows (sesión H.264 GPU con píldora `GPU`, atajos `Win`/`Alt+Tab`, cursor remoto, Zoom `1:1`, Solo lectura y calidad adaptativa).
+
+
+## 2026-12-04 — `v1.0.5`: Nitidez 100% Nativa por Defecto, Pantalla Adaptativa Exacta y Barra Flotante en 1 Línea
+- **Causa raíz diagnosticada desde captura real:** `autoQuality` arrancaba en `true` y reducía `scalePct` a `75%` + `imageRendering: 'pixelated'` ante picos de RTT; el `<canvas>` usaba solo `max-w-full max-h-full` dejando márgenes negros alrededor si la resolución remota era menor que la ventana; y los botones de la Barra Flotante 2.0 carecían de `whitespace-nowrap shrink-0`, partiendo texto en 2 renglones.
+- **Resumen técnico:**
+  - **`apps/randydesk-ui/src/views/SessionView.tsx`:** `autoQuality` por defecto en `false` (siempre escala nativa `100%` y `imageRendering: 'auto'`, manteniéndose opcional en el popover de Calidad); `ResizeObserver` sobre el stage para calcular el rectángulo exacto que llena el 100% del alto/ancho disponible en modo **Adaptativa** manteniendo proporción y precisión de mouse; Barra Flotante 2.0 compacta en 1 sola línea (`flex-nowrap whitespace-nowrap shrink-0`, `top-2`); perfil `Ultra` a `quality: 100`.
+  - **`apps/randydesk-ui/src/views/HostsView.tsx` y `crates/randydesk-tauri/src/config.rs`:** conexiones nuevas, rápidas y tarjetas arrancan a **100% nitidez** (`quality: 100`, `H264` 60 FPS por defecto).
+  - **`crates/randydesk-tauri/src/commands.rs` y `crates/randydesk-host/src/h264_codec.rs`:** rango de `jpeg_quality` ampliado a `35..=100` y bitrate H.264 máximo subido a **8.0 Mbps** a calidad `100`.
+  - **`Cargo.toml` (+ `Cargo.lock`):** versión incrementada `1.0.4` → `1.0.5`.
+- **Verificación ejecutada:**
+  - `npm run build` (`apps/randydesk-ui/`): exit 0 (`index-D8bcUY8G.js` 314.26 kB + `index-BYjDWaMw.css` 37.15 kB).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings, 0 errores.
+  - `cargo test --workspace`: **89/89** aprobados.
+  - `cargo build -p randydesk-tauri --release`: OK (`19.11 MB`), bundle embebido y cero secretos verificados.
