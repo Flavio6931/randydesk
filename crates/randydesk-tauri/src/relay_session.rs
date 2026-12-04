@@ -111,7 +111,8 @@ pub async fn run_relay_session(
     let peer_pub = tokio::time::timeout(RELAY_HANDSHAKE_TIMEOUT, read_binary_32(&mut ws))
         .await
         .map_err(|_| anyhow!("timeout esperando clave pública E2E del equipo remoto"))??;
-    let mut cipher = E2eCipher::from_handshake(secret, peer_pub, true);
+    let mut cipher = E2eCipher::try_from_handshake(secret, peer_pub, true)
+        .context("handshake E2E rechazado: clave pública remota inválida")?;
 
     send_e2e(
         &mut ws,
@@ -204,7 +205,11 @@ pub async fn run_relay_session(
     info!("Sesión Relay E2E autenticada con ID {target_id}");
 
     let mut frame_decoder = FrameDecoder::new();
-    let mut files = SessionFileBridge::new();
+    let tracker = shared
+        .lock()
+        .map(|g| g.transfer_tracker.clone())
+        .unwrap_or_default();
+    let mut files = SessionFileBridge::with_tracker(tracker);
     let (xfer_tx, mut xfer_rx) = mpsc::channel::<ClientMsg>(32);
     let (direct_tx, mut direct_rx) = mpsc::channel::<(String, Option<quinn::Endpoint>)>(1);
     let mut direct_probe_started = false;

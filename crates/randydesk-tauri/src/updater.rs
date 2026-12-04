@@ -3,6 +3,7 @@
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ pub const GITHUB_LATEST_REDIRECT_URL: &str =
     "https://github.com/Flavio6931/randydesk/releases/latest";
 const GITHUB_DOWNLOAD_BASE: &str = "https://github.com/Flavio6931/randydesk/releases/download";
 pub const RELEASE_ASSET_NAME: &str = "RandyDesk.exe";
+pub const RELEASE_SHA256_ASSET_NAME: &str = "RandyDesk.exe.sha256";
 pub const MIN_VALID_EXE_BYTES: u64 = 1_000_000;
 const TEMP_UPDATE_PREFIX: &str = "RandyDesk_update_";
 const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(45);
@@ -32,6 +34,7 @@ const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(45);
 pub struct ReleaseInfo {
     pub version: String,
     pub download_url: String,
+    pub sha256_url: Option<String>,
     pub asset_size: u64,
 }
 
@@ -399,6 +402,12 @@ async fn fetch_latest_release_via_api() -> Result<Option<ReleaseInfo>> {
         return Ok(None);
     }
 
+    let sha256_url = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(RELEASE_SHA256_ASSET_NAME))
+        .map(|a| a.browser_download_url.clone());
+
     let asset = rel
         .assets
         .into_iter()
@@ -415,6 +424,7 @@ async fn fetch_latest_release_via_api() -> Result<Option<ReleaseInfo>> {
     Ok(Some(ReleaseInfo {
         version: clean_ver,
         download_url: asset.browser_download_url,
+        sha256_url,
         asset_size: asset.size,
     }))
 }
@@ -432,6 +442,9 @@ async fn fetch_latest_release() -> Result<Option<ReleaseInfo>> {
             return Ok(Some(ReleaseInfo {
                 version: clean_ver,
                 download_url: format!("{GITHUB_DOWNLOAD_BASE}/{tag}/{RELEASE_ASSET_NAME}"),
+                sha256_url: Some(format!(
+                    "{GITHUB_DOWNLOAD_BASE}/{tag}/{RELEASE_SHA256_ASSET_NAME}"
+                )),
                 asset_size: 0,
             }));
         }
@@ -469,8 +482,9 @@ async fn download_and_spawn_updater(
         let _ = fs::remove_file(&temp_exe);
     }
 
-    let download_res: Result<u64> = async {
+    let download_res: Result<(u64, String)> = async {
         let mut file = File::create(&temp_exe).context("no se pudo crear temporal en %TEMP%")?;
+        let mut hasher = Sha256::new();
         let mut stream = resp.bytes_stream();
         let mut downloaded: u64 = 0;
         let mut last_pct: u8 = 0;
@@ -478,6 +492,7 @@ async fn download_and_spawn_updater(
         while let Some(chunk) = stream.next().await {
             let data = chunk.context("descarga interrumpida")?;
             file.write_all(&data).context("error escribiendo temporal")?;
+            hasher.update(&data);
             downloaded += data.len() as u64;
 
             if let Some(raw_pct) = downloaded.saturating_mul(100).checked_div(total_bytes) {
@@ -494,12 +509,18 @@ async fn download_and_spawn_updater(
             }
         }
         file.flush().context("error sincronizando temporal")?;
-        Ok(downloaded)
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok((downloaded, hex))
     }
     .await;
 
-    let downloaded = match download_res {
-        Ok(n) => n,
+    let (downloaded, actual_sha256) = match download_res {
+        Ok(pair) => pair,
         Err(err) => {
             let _ = fs::remove_file(&temp_exe);
             return Err(err);
@@ -511,6 +532,12 @@ async fn download_and_spawn_updater(
         return Err(anyhow!(
             "tamaño inválido tras descargar ({downloaded} bytes)"
         ));
+    }
+
+    // Verificación criptográfica SHA-256 contra RandyDesk.exe.sha256 del Release
+    if let Err(err) = verify_release_sha256(&client, info, &actual_sha256).await {
+        let _ = fs::remove_file(&temp_exe);
+        return Err(err);
     }
 
     let mut header = [0u8; 2];
@@ -727,6 +754,91 @@ pub fn run_apply_update(target: &Path, wait_pid: u32, reinstall_service: bool) -
     Ok(())
 }
 
+/// Extrae un hash SHA-256 hexadecimal (64 caracteres) desde un archivo `.sha256` estándar.
+pub fn parse_sha256_manifest(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let token = trimmed.split_whitespace().next()?;
+        if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(token.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Compara dos hashes hexadecimales de 64 caracteres en tiempo constante.
+fn constant_time_hex_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.len() != 64 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn verify_release_sha256(
+    client: &reqwest::Client,
+    info: &ReleaseInfo,
+    actual_sha256: &str,
+) -> Result<()> {
+    let requires_sha256 = parse_semver(&info.version)
+        .map(|v| v >= (1, 0, 7))
+        .unwrap_or(false);
+
+    let Some(ref sha_url) = info.sha256_url else {
+        if requires_sha256 {
+            return Err(anyhow!(
+                "la Release v{} no incluye el manifiesto de integridad {}",
+                info.version,
+                RELEASE_SHA256_ASSET_NAME
+            ));
+        }
+        return Ok(());
+    };
+
+    let resp = client
+        .get(sha_url)
+        .send()
+        .await
+        .context("error descargando manifiesto SHA-256 de la actualización")?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND && !requires_sha256 {
+        return Ok(());
+    }
+    if !resp.status().is_success() {
+        return Err(anyhow!(
+            "no se pudo descargar {} (HTTP {})",
+            RELEASE_SHA256_ASSET_NAME,
+            resp.status().as_u16()
+        ));
+    }
+
+    let text = resp
+        .text()
+        .await
+        .context("error leyendo manifiesto SHA-256")?;
+    let expected = parse_sha256_manifest(&text)
+        .ok_or_else(|| anyhow!("formato inválido en {RELEASE_SHA256_ASSET_NAME}"))?;
+
+    if !constant_time_hex_eq(&expected, actual_sha256) {
+        return Err(anyhow!(
+            "verificación SHA-256 fallida: el binario descargado no coincide con el hash oficial"
+        ));
+    }
+    info!(
+        "Integridad SHA-256 verificada para RandyDesk v{} ({})",
+        info.version, actual_sha256
+    );
+    Ok(())
+}
+
 /// Elimina en segundo plano el binario temporal descargado en `%TEMP%` tras reiniciar ya actualizado.
 pub fn run_cleanup_temp_file(path: PathBuf) {
     if !is_safe_temp_cleanup_path(&path) {
@@ -740,4 +852,27 @@ pub fn run_cleanup_temp_file(path: PathBuf) {
             std::thread::sleep(Duration::from_millis(200));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sha256_manifest_formats_and_rejects_invalid() {
+        let upper = "A1B2C3D4".repeat(8);
+        let lower = upper.to_ascii_lowercase();
+        assert_eq!(
+            parse_sha256_manifest(&format!("{upper}  RandyDesk.exe\n")),
+            Some(lower.clone())
+        );
+        assert_eq!(
+            parse_sha256_manifest(&format!("# checksum\n{lower}\n")),
+            Some(lower.clone())
+        );
+        assert_eq!(parse_sha256_manifest("not-a-hash RandyDesk.exe"), None);
+        assert_eq!(parse_sha256_manifest(&"a".repeat(63)), None);
+        assert!(constant_time_hex_eq(&lower, &lower));
+        assert!(!constant_time_hex_eq(&lower, &"0".repeat(64)));
+    }
 }

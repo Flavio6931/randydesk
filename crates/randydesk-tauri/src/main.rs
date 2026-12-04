@@ -210,6 +210,7 @@ fn main() -> Result<()> {
             commands::list_remote_files,
             commands::download_remote_file,
             commands::upload_remote_file,
+            commands::upload_dropped_files,
         ])
         .build(tauri::generate_context!())
         .map_err(|e| anyhow::anyhow!("error construyendo aplicación Tauri: {e}"))?;

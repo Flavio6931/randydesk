@@ -800,3 +800,47 @@ export async function uploadRemoteFile(
   }
   return invoke<{ uploaded: string }>('upload_remote_file', { sessionId, remoteDir });
 }
+
+/** Sube archivos locales arrastrados desde el Explorador de Windows al equipo remoto. */
+export async function uploadDroppedFiles(
+  sessionId: string,
+  localPaths: string[],
+  remoteDir?: string
+): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    return localPaths.map((p) => `${remoteDir || 'Escritorio'}\\${p.split(/[\\/]/).pop() ?? 'archivo'}`);
+  }
+  return invoke<string[]>('upload_dropped_files', {
+    sessionId,
+    localPaths,
+    remoteDir: remoteDir || null,
+  });
+}
+
+export type FileDropEventKind =
+  | { type: 'enter'; paths: string[] }
+  | { type: 'over' }
+  | { type: 'drop'; paths: string[] }
+  | { type: 'leave' };
+
+/** Suscribe eventos nativos de arrastrar y soltar archivos sobre la ventana Tauri v2. */
+export async function subscribeWindowFileDrop(
+  handler: (event: FileDropEventKind) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten = await getCurrentWindow().onDragDropEvent((ev) => {
+    const payload = ev.payload;
+    if (payload.type === 'enter') {
+      handler({ type: 'enter', paths: payload.paths });
+    } else if (payload.type === 'over') {
+      handler({ type: 'over' });
+    } else if (payload.type === 'drop') {
+      handler({ type: 'drop', paths: payload.paths });
+    } else {
+      handler({ type: 'leave' });
+    }
+  });
+  return unlisten;
+}

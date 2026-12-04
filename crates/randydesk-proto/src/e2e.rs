@@ -21,6 +21,9 @@ pub enum E2eError {
     /// Fallo criptográfico (clave incorrecta, paquete alterado o fuera de orden).
     #[error("fallo de autenticación o descifrado ChaCha20-Poly1305")]
     CryptoFailure,
+    /// Clave pública X25519 débil o de orden bajo (secreto compartido no contributivo, RFC 7748).
+    #[error("clave pública X25519 débil o inválida (secreto no contributivo)")]
+    WeakSharedSecret,
 }
 
 /// Par de claves efímero X25519 para un handshake de sesión único.
@@ -88,6 +91,20 @@ pub struct E2eCipher {
 }
 
 impl E2eCipher {
+    /// Deriva claves direccionales validando estrictamente que el secreto compartido X25519 sea contributivo (RFC 7748).
+    pub fn try_from_handshake(
+        secret: EphemeralSecret,
+        peer_public_bytes: [u8; 32],
+        is_client: bool,
+    ) -> Result<Self, E2eError> {
+        let peer_pub = PublicKey::from(peer_public_bytes);
+        let shared = secret.diffie_hellman(&peer_pub);
+        if !shared.was_contributory() {
+            return Err(E2eError::WeakSharedSecret);
+        }
+        Ok(Self::from_shared_bytes(shared.as_bytes(), is_client))
+    }
+
     /// Deriva claves direccionales `c2h` y `h2c` a partir del secreto compartido X25519.
     pub fn from_handshake(
         secret: EphemeralSecret,
@@ -96,9 +113,12 @@ impl E2eCipher {
     ) -> Self {
         let peer_pub = PublicKey::from(peer_public_bytes);
         let shared = secret.diffie_hellman(&peer_pub);
+        Self::from_shared_bytes(shared.as_bytes(), is_client)
+    }
 
-        let c2h_key = derive_directional_key(shared.as_bytes(), b"randydesk-e2e-c2h-v1");
-        let h2c_key = derive_directional_key(shared.as_bytes(), b"randydesk-e2e-h2c-v1");
+    fn from_shared_bytes(shared: &[u8; 32], is_client: bool) -> Self {
+        let c2h_key = derive_directional_key(shared, b"randydesk-e2e-c2h-v1");
+        let h2c_key = derive_directional_key(shared, b"randydesk-e2e-h2c-v1");
 
         let (send_key, recv_key) = if is_client {
             (c2h_key, h2c_key)
@@ -199,5 +219,17 @@ mod tests {
         let enc_pong = h_enc.encrypt_msg(&HostMsg::Pong(55)).expect("h_enc");
         let dec_pong: HostMsg = c_dec.decrypt_msg(&enc_pong).expect("c_dec");
         assert_eq!(dec_pong, HostMsg::Pong(55));
+    }
+
+    #[test]
+    fn rejects_weak_all_zero_public_key_in_try_from_handshake() {
+        let (sec, _) = E2eKeypair::generate();
+        let res = E2eCipher::try_from_handshake(sec, [0u8; 32], true);
+        assert!(matches!(res, Err(E2eError::WeakSharedSecret)));
+
+        let (c_sec, c_pub) = E2eKeypair::generate();
+        let (h_sec, h_pub) = E2eKeypair::generate();
+        assert!(E2eCipher::try_from_handshake(c_sec, h_pub, true).is_ok());
+        assert!(E2eCipher::try_from_handshake(h_sec, c_pub, false).is_ok());
     }
 }

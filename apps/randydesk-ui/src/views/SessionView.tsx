@@ -25,6 +25,7 @@ import {
   LayoutGrid,
   Keyboard,
   Scan,
+  Upload,
 } from 'lucide-react';
 import type {
   CodecKind,
@@ -41,11 +42,13 @@ import {
   sendWheelEvent,
   setH264Passthrough,
   setKeyboardCapture,
+  subscribeWindowFileDrop,
   updateSessionSettings,
+  uploadDroppedFiles,
   windowApi,
   type FramePacket,
 } from '../lib/tauri';
-import { codecLabel, extractErrorMessage } from '../lib/format';
+import { codecLabel, extractErrorMessage, formatBytes } from '../lib/format';
 import {
   H264_ANNEXB_MAGIC,
   H264WebCodecsPlayer,
@@ -109,6 +112,8 @@ export const SessionView: React.FC<SessionViewProps> = ({
     'none'
   );
   const [fileDrawerOpen, setFileDrawerOpen] = useState(false);
+  const [remoteBrowseDir, setRemoteBrowseDir] = useState('');
+  const [dragOverCount, setDragOverCount] = useState<number | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [gpuActive, setGpuActive] = useState(false);
   const [zoomMode, setZoomMode] = useState<'fit' | 'native'>('fit');
@@ -294,6 +299,71 @@ export const SessionView: React.FC<SessionViewProps> = ({
     window.addEventListener('resize', measure);
     return () => window.removeEventListener('resize', measure);
   }, [visible]);
+
+  // Arrastrar y soltar archivos locales directamente sobre la pantalla remota
+  useEffect(() => {
+    if (!visible || state.status !== 'connected' || viewOnly) {
+      setDragOverCount(null);
+      return;
+    }
+
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const targetDir = fileDrawerOpen ? remoteBrowseDir : '';
+
+    subscribeWindowFileDrop((ev) => {
+      if (disposed) return;
+      if (ev.type === 'enter') {
+        setDragOverCount(ev.paths.length || 1);
+      } else if (ev.type === 'over') {
+        setDragOverCount((prev) => prev ?? 1);
+      } else if (ev.type === 'leave') {
+        setDragOverCount(null);
+      } else if (ev.type === 'drop') {
+        setDragOverCount(null);
+        if (ev.paths.length === 0) return;
+        const label =
+          ev.paths.length === 1
+            ? ev.paths[0].split(/[\\/]/).pop() || 'archivo'
+            : `${ev.paths.length} archivos`;
+        onToastRef.current(
+          'info',
+          `Enviando ${label} a ${targetDir ? targetDir : 'Escritorio remoto'}...`
+        );
+        uploadDroppedFiles(session.sessionId, ev.paths, targetDir)
+          .then((saved) => {
+            if (saved.length === 1) {
+              onToastRef.current('success', `Archivo enviado: ${saved[0]}`);
+            } else {
+              onToastRef.current(
+                'success',
+                `${saved.length} archivos enviados al equipo remoto.`
+              );
+            }
+          })
+          .catch((err) => {
+            onToastRef.current(
+              'error',
+              `Error al enviar archivo(s): ${extractErrorMessage(err)}`
+            );
+          });
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      setDragOverCount(null);
+      unlisten?.();
+    };
+  }, [visible, state.status, viewOnly, fileDrawerOpen, remoteBrowseDir, session.sessionId]);
 
   // Auto-enfocar el canvas al activar la pestaña
   useEffect(() => {
@@ -1082,11 +1152,84 @@ export const SessionView: React.FC<SessionViewProps> = ({
         </div>
       )}
 
+      {/* Overlay visual al arrastrar archivos desde Windows sobre la pantalla remota */}
+      {dragOverCount !== null && state.status === 'connected' && !viewOnly && (
+        <div className="pointer-events-none absolute inset-3 z-30 rounded-2xl border-2 border-dashed border-[#2F81F7] bg-[#0B0D11]/75 backdrop-blur-sm flex items-center justify-center">
+          <div className="px-6 py-5 rounded-2xl bg-[#141821]/95 border border-[#2F81F7]/50 shadow-glass text-center space-y-2 max-w-[360px]">
+            <div className="mx-auto w-11 h-11 rounded-xl bg-[#2F81F7]/15 border border-[#2F81F7]/40 flex items-center justify-center text-[#79B8FF]">
+              <Upload className="w-5 h-5" />
+            </div>
+            <h3 className="text-[14.5px] font-semibold text-white">
+              Suelta para enviar al equipo remoto
+            </h3>
+            <p className="text-[12px] text-[#8B949E]">
+              {dragOverCount === 1
+                ? '1 archivo'
+                : `${dragOverCount} archivos`}{' '}
+              →{' '}
+              <span className="font-mono text-[#C9D1D9]">
+                {fileDrawerOpen && remoteBrowseDir ? remoteBrowseDir : 'Escritorio remoto'}
+              </span>
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Píldora flotante de progreso de archivos cuando el gestor está cerrado */}
+      {!fileDrawerOpen && (state.transfers?.length ?? 0) > 0 && (
+        <div className="absolute bottom-4 right-4 z-20 w-[290px] space-y-1.5">
+          {(state.transfers ?? []).map((tr) => (
+            <div
+              key={`pill-${tr.transfer_id}`}
+              className="px-3 py-2.5 rounded-xl bg-[#141821]/95 backdrop-blur-xl border border-[#2A3347] shadow-glass space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                <span className="font-medium text-white truncate">
+                  {tr.direction === 'download' ? '↓ ' : '↑ '}
+                  {tr.file_name}
+                </span>
+                <span className="font-mono text-[10.5px] text-[#79B8FF] shrink-0">
+                  {tr.percent}% · {formatBytes(tr.speed_bps)}/s
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[#0B0D11] overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-150 ${
+                    tr.status === 'error'
+                      ? 'bg-[#EF4444]'
+                      : tr.status === 'done'
+                      ? 'bg-[#10B981]'
+                      : 'bg-[#2F81F7]'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(2, tr.percent))}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between font-mono text-[10px] text-[#8B949E]">
+                <span>
+                  {formatBytes(tr.bytes_done)} / {formatBytes(tr.total_bytes)}
+                </span>
+                <span>
+                  {tr.status === 'done'
+                    ? 'Completado'
+                    : tr.status === 'error'
+                    ? 'Error'
+                    : tr.direction === 'download'
+                    ? 'Descargando'
+                    : 'Subiendo'}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Gestor dual de archivos superpuesto */}
       <FileManagerDrawer
         open={fileDrawerOpen}
         sessionId={session.sessionId}
         hostTitle={session.title}
+        activeTransfers={state.transfers ?? []}
+        onCurrentPathChange={setRemoteBrowseDir}
         onClose={() => setFileDrawerOpen(false)}
         onToast={onToast}
       />

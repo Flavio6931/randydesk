@@ -131,6 +131,17 @@ export interface MonitorInfo {
   primary: boolean;
 }
 
+export interface FileTransferProgress {
+  transfer_id: number;
+  direction: 'upload' | 'download' | string;
+  file_name: string;
+  bytes_done: number;
+  total_bytes: number;
+  percent: number;
+  speed_bps: number;
+  status: 'active' | 'done' | 'error' | string;
+}
+
 export interface SessionState {
   status: SessionStatus;
   host_name: string;
@@ -143,6 +154,7 @@ export interface SessionState {
   monitors: MonitorInfo[];
   active_monitor: number;
   cursor?: string;
+  transfers?: FileTransferProgress[];
 }
 
 export type SpecialAction =

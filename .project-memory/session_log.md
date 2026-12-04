@@ -427,3 +427,21 @@
   - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings.
   - `cargo test --workspace`: **89/89** aprobados.
   - `cargo build -p randydesk-tauri --release`: OK, bundle embebido y cero secretos verificados.
+
+
+## 2026-12-04 — `v1.0.7`: Gestor de Archivos Pro (Progreso MB/s + Drag & Drop) + Hardening de Seguridad (SHA-256 / X25519 / ACLs)
+- **Resumen técnico:**
+  - **Progreso en vivo y Drag & Drop:**
+    - `crates/randydesk-tauri/src/file_transfer.rs`: `TransferTracker` compartido + `FileTransferProgressDto` (`transfer_id`, `direction`, `file_name`, `bytes_done`, `total_bytes`, `percent`, `speed_bps`, `status`) actualizado en cada bloque de `128 KiB` en subidas y descargas + test unitario.
+    - `crates/randydesk-tauri/src/session.rs`, `relay_session.rs`, `commands.rs`, `main.rs`: `transfers` en `SessionStateDto` y nuevo comando IPC `upload_dropped_files(session_id, local_paths, remote_dir)`.
+    - `apps/randydesk-ui/src/` (`types/randydesk.ts`, `lib/tauri.ts`, `components/FileManagerDrawer.tsx`, `views/SessionView.tsx`): barras de progreso en vivo (`%`, `MB/MB`, `MB/s`) en el Gestor y en píldora flotante + `subscribeWindowFileDrop` (`onDragDropEvent`) con overlay visual *"Suelta para enviar al equipo remoto"*.
+  - **Seguridad nivel bancario:**
+    - `crates/randydesk-proto/src/e2e.rs`, `crates/randydesk-host/src/relay_agent.rs`, `crates/randydesk-tauri/src/relay_session.rs`: `E2eCipher::try_from_handshake` exigiendo `shared.was_contributory()` (RFC 7748) + test contra clave nula.
+    - `crates/randydesk-tauri/src/updater.rs`: cálculo SHA-256 en streaming durante descarga y verificación obligatoria en tiempo constante contra `RandyDesk.exe.sha256` para Releases `>= 1.0.7` + test unitario.
+    - `crates/randydesk-host/src/win_service.rs`: `harden_program_data_acl` con SIDs universales (`*S-1-5-18`, `*S-1-5-32-544`, `*S-1-5-11`) restringiendo escritura en `C:\ProgramData\RandyDesk\` y lectura de `host_key.der`/`host_claim_token.txt` solo a `SYSTEM`/`Administrators`.
+  - **`Cargo.toml` (+ `Cargo.lock`):** versión incrementada `1.0.6` → `1.0.7`.
+- **Verificación ejecutada:**
+  - `npm run build` (`apps/randydesk-ui/`): exit 0 (`index-ITIsBvVp.js` + `index-nvq5cW8t.css`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings.
+  - `cargo test --workspace`: **92/92** pruebas aprobadas.
+  - `cargo build -p randydesk-tauri --release`: OK, `RandyDesk.exe.sha256` generado, bundle embebido y cero secretos verificados.

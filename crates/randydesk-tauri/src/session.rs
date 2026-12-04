@@ -6,7 +6,9 @@ use crate::decoder::{
     annexb_contains_keyframe, pack_h264_annexb_bytes, pack_tile_patch_bytes, FrameDecoder,
     FrameUpdate,
 };
-use crate::file_transfer::{RemoteFileEntryDto, SessionFileBridge};
+use crate::file_transfer::{
+    FileTransferProgressDto, RemoteFileEntryDto, SessionFileBridge, TransferTracker,
+};
 use anyhow::{anyhow, Context, Result};
 use arboard::Clipboard;
 use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
@@ -92,6 +94,7 @@ pub struct SessionStateDto {
     pub monitors: Vec<MonitorInfo>,
     pub active_monitor: u8,
     pub cursor: String,
+    pub transfers: Vec<FileTransferProgressDto>,
 }
 
 /// Estado compartido entre el supervisor de red y las lecturas de `get_session_state`.
@@ -112,6 +115,7 @@ pub struct SharedSessionState {
     pub last_frame_h: u32,
     pub last_thumb_save: Instant,
     pub last_frame_at: Option<Instant>,
+    pub transfer_tracker: TransferTracker,
 }
 
 impl SharedSessionState {
@@ -133,6 +137,7 @@ impl SharedSessionState {
             last_frame_h: 0,
             last_thumb_save: Instant::now() - Duration::from_secs(40),
             last_frame_at: None,
+            transfer_tracker: TransferTracker::new(),
         }
     }
 
@@ -153,6 +158,7 @@ impl SharedSessionState {
             monitors: self.monitors.clone(),
             active_monitor: self.active_monitor,
             cursor: self.cursor.clone(),
+            transfers: self.transfer_tracker.snapshot(),
         }
     }
 }
@@ -276,6 +282,7 @@ impl SessionManager {
                 monitors: Vec::new(),
                 active_monitor: 0,
                 cursor: "default".to_string(),
+                transfers: Vec::new(),
             });
         };
         let guard = sess
@@ -1088,7 +1095,11 @@ async fn run_single_session(
     info!("Sesión QUIC autenticada con {}", req.address);
 
     let mut frame_decoder = FrameDecoder::new();
-    let mut files = SessionFileBridge::new();
+    let tracker = shared
+        .lock()
+        .map(|g| g.transfer_tracker.clone())
+        .unwrap_or_default();
+    let mut files = SessionFileBridge::with_tracker(tracker);
     let (xfer_tx, mut xfer_rx) = mpsc::channel::<ClientMsg>(32);
     let mut ping_ticker = tokio::time::interval(Duration::from_secs(2));
     let mut stat_window_start = Instant::now();

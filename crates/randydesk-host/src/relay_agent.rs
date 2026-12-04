@@ -345,7 +345,8 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
     let peer_pub = tokio::time::timeout(BRIDGE_HANDSHAKE_TIMEOUT, read_binary_32(&mut ws))
         .await
         .map_err(|_| anyhow!("timeout esperando clave pública X25519 del cliente"))??;
-    let mut cipher = E2eCipher::from_handshake(secret, peer_pub, false);
+    let mut cipher = E2eCipher::try_from_handshake(secret, peer_pub, false)
+        .context("handshake E2E rechazado: clave pública débil")?;
 
     // 2. Cupo atómico de sesiones simultáneas (QUIC + Relay)
     let Some(_active_guard) =

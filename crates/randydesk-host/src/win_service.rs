@@ -488,6 +488,7 @@ pub fn install_service_now(host_id: Option<&str>, source_dir: Option<&Path>) -> 
 
     let _ = fs::remove_file(stop_signal_path());
     let _ = enable_software_sas_policy();
+    harden_program_data_acl(&pd);
 
     let cmd_str = format!("{} --service", quote_arg(&target_exe.to_string_lossy()));
     let cmd_wide: Vec<u16> = cmd_str.encode_utf16().chain([0]).collect();
@@ -572,6 +573,48 @@ fn apply_on_demand_service_dacl(svc: SC_HANDLE) -> Result<()> {
         let _ = LocalFree(HLOCAL(sd.0));
     }
     set_res
+}
+
+/// Endurece los permisos NTFS de `C:\ProgramData\RandyDesk\` usando SIDs universales:
+/// - Carpeta: `SYSTEM` y `Administrators` control total; usuarios autenticados solo lectura (pueden leer `service_state.json`).
+/// - Secretos (`host_key.der`, `host_claim_token.txt`): exclusivos para `SYSTEM` y `Administrators` (sin lectura de usuarios estándar).
+fn harden_program_data_acl(dir: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let status = std::process::Command::new("icacls.exe")
+        .arg(dir)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "/grant:r",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "/grant:r",
+            "*S-1-5-11:(OI)(CI)RX",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    if let Err(err) = status {
+        tracing::warn!("No se pudo aplicar ACL estricta en {}: {err}", dir.display());
+    }
+
+    for secret_name in ["host_key.der", "host_claim_token.txt"] {
+        let secret_path = dir.join(secret_name);
+        if secret_path.exists() {
+            let _ = std::process::Command::new("icacls.exe")
+                .arg(&secret_path)
+                .args([
+                    "/inheritance:r",
+                    "/grant:r",
+                    "*S-1-5-18:F",
+                    "/grant:r",
+                    "*S-1-5-32-544:F",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+    }
 }
 
 /// Detiene y elimina `RandyDeskService` del SCM (debe invocarse elevado).

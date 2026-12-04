@@ -11,7 +11,7 @@ import {
   CheckCircle2,
   FolderOpen,
 } from 'lucide-react';
-import type { RemoteFileEntry, ToastKind } from '../types/randydesk';
+import type { FileTransferProgress, RemoteFileEntry, ToastKind } from '../types/randydesk';
 import {
   downloadRemoteFile,
   listRemoteFiles,
@@ -23,6 +23,8 @@ interface FileManagerDrawerProps {
   open: boolean;
   sessionId: string;
   hostTitle: string;
+  activeTransfers?: FileTransferProgress[];
+  onCurrentPathChange?: (path: string) => void;
   onClose: () => void;
   onToast: (kind: ToastKind, message: string) => void;
 }
@@ -50,6 +52,8 @@ export const FileManagerDrawer: React.FC<FileManagerDrawerProps> = ({
   open,
   sessionId,
   hostTitle,
+  activeTransfers = [],
+  onCurrentPathChange,
   onClose,
   onToast,
 }) => {
@@ -73,13 +77,14 @@ export const FileManagerDrawer: React.FC<FileManagerDrawerProps> = ({
         setEntries(sorted);
         setCurrentPath(targetPath);
         setPathInput(targetPath);
+        onCurrentPathChange?.(targetPath);
       } catch (err) {
         onToast('error', `Error al listar archivos: ${extractErrorMessage(err)}`);
       } finally {
         setLoading(false);
       }
     },
-    [sessionId, onToast]
+    [sessionId, onToast, onCurrentPathChange]
   );
 
   useEffect(() => {
@@ -284,20 +289,65 @@ export const FileManagerDrawer: React.FC<FileManagerDrawerProps> = ({
         )}
       </div>
 
-      {/* Panel inferior: Actividad local de transferencias */}
-      <div className="border-t border-[#1F2533] bg-[#0B0D11]/90 max-h-[160px] flex flex-col">
+      {/* Panel inferior: Progreso en vivo + historial de transferencias */}
+      <div className="border-t border-[#1F2533] bg-[#0B0D11]/90 max-h-[210px] flex flex-col">
         <div className="px-3.5 py-2 border-b border-[#1F2533]/80 flex items-center justify-between">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-[#8B949E]">
-            Transferencias recientes (Local ⇄ Remoto)
+            Transferencias (Local ⇄ Remoto)
           </span>
           <span className="text-[10.5px] font-mono text-[#6E7681]">
-            {transfers.length}
+            {activeTransfers.length > 0
+              ? `${activeTransfers.length} en curso`
+              : `${transfers.length}`}
           </span>
         </div>
         <div className="overflow-y-auto p-2 space-y-1.5">
-          {transfers.length === 0 ? (
+          {activeTransfers.map((tr) => (
+            <div
+              key={`live-${tr.transfer_id}`}
+              className="px-2.5 py-2 rounded-lg bg-[#141821] border border-[#2F81F7]/40 text-[11px] space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-white truncate">
+                  {tr.direction === 'download' ? '↓ ' : '↑ '}
+                  {tr.file_name}
+                </span>
+                <span className="font-mono text-[10px] text-[#79B8FF] shrink-0">
+                  {tr.percent}% · {formatBytes(tr.speed_bps)}/s
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[#0B0D11] overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-150 ${
+                    tr.status === 'error'
+                      ? 'bg-[#EF4444]'
+                      : tr.status === 'done'
+                      ? 'bg-[#10B981]'
+                      : 'bg-[#2F81F7]'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(2, tr.percent))}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between font-mono text-[10px] text-[#8B949E]">
+                <span>
+                  {formatBytes(tr.bytes_done)} / {formatBytes(tr.total_bytes)}
+                </span>
+                <span>
+                  {tr.status === 'done'
+                    ? 'Completado'
+                    : tr.status === 'error'
+                    ? 'Error'
+                    : tr.direction === 'download'
+                    ? 'Descargando...'
+                    : 'Subiendo...'}
+                </span>
+              </div>
+            </div>
+          ))}
+
+          {activeTransfers.length === 0 && transfers.length === 0 ? (
             <p className="text-[11.5px] text-[#6E7681] px-2 py-2 text-center">
-              Sin transferencias en esta sesión.
+              Sin transferencias. Arrastra archivos sobre la pantalla para enviarlos.
             </p>
           ) : (
             transfers.map((tr) => (

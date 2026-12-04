@@ -856,3 +856,43 @@ pub async fn upload_remote_file(
         .map_err(|_| "Transferencia interrumpida".to_string())??;
     Ok(UploadFileResp { uploaded })
 }
+
+/// Sube uno o varios archivos locales arrastrados sobre la pantalla remota hacia `remote_dir` (vacío = Escritorio).
+#[tauri::command]
+pub async fn upload_dropped_files(
+    state: State<'_, AppState>,
+    session_id: String,
+    local_paths: Vec<String>,
+    remote_dir: Option<String>,
+) -> Result<Vec<String>, String> {
+    let files: Vec<std::path::PathBuf> = local_paths
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
+    if files.is_empty() {
+        return Err("Arrastra uno o más archivos válidos (las carpetas no están soportadas aún).".to_string());
+    }
+
+    let target_dir = remote_dir.unwrap_or_default();
+    let tx = state.sessions.cmd_sender(&session_id)?;
+    let mut uploaded_paths = Vec::with_capacity(files.len());
+
+    for local_path in files {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(SessionCmd::UploadFile {
+            local_path,
+            remote_dir: target_dir.clone(),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| "Sesión remota cerrada".to_string())?;
+
+        let saved = reply_rx
+            .await
+            .map_err(|_| "Transferencia interrumpida".to_string())??;
+        uploaded_paths.push(saved);
+    }
+
+    Ok(uploaded_paths)
+}
