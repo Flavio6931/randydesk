@@ -568,19 +568,20 @@ async fn session_supervisor(
                     continue;
                 }
                 attempt += 1;
-                let backoff_secs = match attempt {
-                    1 => 1,
-                    2 => 2,
-                    _ => 5,
+                let backoff_ms: u64 = match attempt {
+                    1 => 500,
+                    2 => 1_500,
+                    3 => 3_000,
+                    _ => 5_000,
                 };
-                warn!("Conexión interrumpida ({err:#}); reintentando en {backoff_secs}s");
+                warn!("Conexión interrumpida ({err:#}); reintentando en {backoff_ms}ms");
                 if let Ok(mut guard) = shared.lock() {
                     guard.status = "reconnecting".to_string();
                     guard.error = Some(format!("{err}"));
                 }
 
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                     cmd = cmd_rx.recv() => {
                         match cmd {
                             Some(SessionCmd::Disconnect) | None => {
@@ -767,11 +768,11 @@ pub(crate) async fn punch_and_connect_quic(
         return None;
     }
 
-    for _ in 0..6 {
+    for _ in 0..8 {
         for (_, target) in &addrs {
             let _ = sock.send_to(P2P_PUNCH_MAGIC, *target);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
 
     let observed = Arc::new(Mutex::new(None));
@@ -785,13 +786,24 @@ pub(crate) async fn punch_and_connect_quic(
     .ok()?;
     ep.set_default_client_config(client_cfg);
 
+    let mut set = tokio::task::JoinSet::new();
     for (raw, addr) in addrs {
-        let Ok(connecting) = ep.connect(addr, "randydesk.local") else {
-            continue;
-        };
-        if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_millis(2200), connecting).await {
-            conn.close(0u32.into(), b"p2p-probe");
-            return Some((raw, ep));
+        let ep_clone = ep.clone();
+        set.spawn(async move {
+            let connecting = ep_clone.connect(addr, "randydesk.local").ok()?;
+            if let Ok(Ok(conn)) =
+                tokio::time::timeout(Duration::from_millis(2000), connecting).await
+            {
+                conn.close(0u32.into(), b"p2p-probe");
+                return Some(raw);
+            }
+            None
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(winner)) = res {
+            set.abort_all();
+            return Some((winner, ep));
         }
     }
     None
@@ -849,14 +861,17 @@ async fn run_single_session(
     };
     endpoint.set_default_client_config(client_cfg);
 
-    let conn = endpoint
-        .connect(addr, "randydesk.local")?
-        .await
-        .with_context(|| {
-            format!(
-                "sin respuesta en {addr} (si está en otra red usa su ID numérico vía Relay o revisa Firewall UDP)"
-            )
-        })?;
+    let conn = tokio::time::timeout(
+        Duration::from_secs(10),
+        endpoint.connect(addr, "randydesk.local")?,
+    )
+    .await
+    .map_err(|_| anyhow!("tiempo de espera agotado conectando por QUIC directo a {addr}"))?
+    .with_context(|| {
+        format!(
+            "sin respuesta en {addr} (si está en otra red usa su ID numérico vía Relay o revisa Firewall UDP)"
+        )
+    })?;
 
     let fingerprint = observed_fp.lock().ok().and_then(|g| g.clone());
     if req.expected_fingerprint.is_none() {

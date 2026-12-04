@@ -163,6 +163,11 @@ async fn handle_host_channel(
             }
             incoming = ws.next() => {
                 match incoming {
+                    Some(Ok(Message::Text(txt))) if txt == "PING" => {
+                        if ws.send(Message::Text("PONG".to_string())).await.is_err() {
+                            break;
+                        }
+                    }
                     Some(Ok(Message::Ping(payload))) => {
                         if ws.send(Message::Pong(payload)).await.is_err() {
                             break;

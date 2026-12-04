@@ -24,6 +24,45 @@ use tracing::{info, warn};
 use url::Url;
 
 const HOST_CLAIM_TOKEN_HEADER: &str = "X-RandyDesk-Host-Token";
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const RELAY_PONG_TIMEOUT: Duration = Duration::from_secs(8);
+const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const BRIDGE_IDLE_CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Calcula espera progresiva con jitter determinista ligero (`1s → 2s → 4s → 8s`) para reconexión al Relay.
+fn next_backoff_ms(attempt: u32, jitter_seed: u64) -> u64 {
+    let shift = attempt.saturating_sub(1).min(3);
+    let base_ms = 1_000u64 << shift;
+    let jitter_ms = jitter_seed % 450;
+    base_ms + jitter_ms
+}
+
+/// Refresca las IPs LAN/Tailscale actuales preservando los candidatos públicos STUN existentes.
+fn refresh_local_direct_endpoints(base: &[String], local_port: Option<u16>) -> Vec<String> {
+    let mut out = Vec::with_capacity(base.len() + 2);
+    if let Some(port) = local_port {
+        if let Some(ts) = crate::service::detect_tailscale_ip() {
+            out.push(format!("{ts}:{port}"));
+        }
+        if let Some(lan) = crate::service::detect_lan_ip() {
+            let ep = format!("{lan}:{port}");
+            if !out.contains(&ep) {
+                out.push(ep);
+            }
+        }
+    }
+    for ep in base {
+        let is_public = ep
+            .parse::<std::net::SocketAddr>()
+            .map(|sa| !randydesk_proto::is_private_or_cgnat(sa.ip()))
+            .unwrap_or(false);
+        if (is_public || local_port.is_none()) && !out.contains(ep) {
+            out.push(ep.clone());
+        }
+    }
+    out
+}
 
 fn parse_valid_claim_token(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -89,6 +128,7 @@ pub fn load_or_create_host_id() -> String {
 }
 
 /// Mantiene registrado el host en el servidor Relay y atiende solicitudes `PAIR:<session_id>`.
+/// Incluye timeout de conexión, latido `"PING"`/`"PONG"` con detección de sockets zombi y backoff con jitter.
 pub async fn run_relay_loop(
     relay_url: String,
     host_id: String,
@@ -98,6 +138,26 @@ pub async fn run_relay_loop(
 ) {
     let base = relay_url.trim_end_matches('/').to_string();
     let claim_token = load_or_create_host_claim_token();
+    let local_udp_port = cfg
+        .punch_socket
+        .as_ref()
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.port());
+    let nat_keepalive_target = if cfg.punch_socket.is_some()
+        && cfg.direct_endpoints.iter().any(|ep| {
+            ep.parse::<std::net::SocketAddr>()
+                .map(|sa| !randydesk_proto::is_private_or_cgnat(sa.ip()))
+                .unwrap_or(false)
+        }) {
+        tokio::task::spawn_blocking(randydesk_proto::stun::resolve_nat_keepalive_target)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let mut attempt: u32 = 0;
     while !stop_flag.load(Ordering::Relaxed) {
         let ws_endpoint = format!("{base}/ws/host/{host_id}");
         if let Err(err) = Url::parse(&ws_endpoint) {
@@ -120,11 +180,31 @@ pub async fn run_relay_loop(
             }
         }
 
-        match tokio_tungstenite::connect_async_with_config(ws_req, None, true).await {
-            Ok((mut ws, _)) => {
+        let connect_res = tokio::time::timeout(
+            RELAY_CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(ws_req, None, true),
+        )
+        .await;
+
+        match connect_res {
+            Ok(Ok((mut ws, _))) => {
+                let connected_at = Instant::now();
                 relay_connected.store(true, Ordering::Relaxed);
                 info!("Host registrado en Relay {base} con ID {host_id}");
-                let mut ping_ticker = tokio::time::interval(Duration::from_secs(20));
+
+                let mut live_cfg = cfg.clone();
+                live_cfg.direct_endpoints =
+                    refresh_local_direct_endpoints(&cfg.direct_endpoints, local_udp_port);
+
+                let mut ping_ticker = tokio::time::interval(RELAY_HEARTBEAT_INTERVAL);
+                ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ping_ticker.tick().await;
+                let mut watchdog_ticker = tokio::time::interval(Duration::from_secs(2));
+                watchdog_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut pending_pong_since: Option<Instant> = None;
+                let mut text_pong_supported = false;
+                let mut first_heartbeat_sent = false;
+                let mut nat_tick_counter: u32 = 0;
 
                 loop {
                     if stop_flag.load(Ordering::Relaxed) {
@@ -137,9 +217,17 @@ pub async fn run_relay_loop(
                         incoming = ws.next() => {
                             match incoming {
                                 Some(Ok(Message::Text(txt))) => {
-                                    if let Some(session_id) = txt.strip_prefix("PAIR:") {
+                                    pending_pong_since = None;
+                                    if txt == "PONG" {
+                                        // Auto-respuesta de hibernación de Cloudflare o servidor propio.
+                                        text_pong_supported = true;
+                                    } else if let Some(session_id) = txt.strip_prefix("PAIR:") {
                                         let bridge_url = format!("{base}/ws/bridge/{session_id}");
-                                        let cfg_clone = cfg.clone();
+                                        let mut cfg_clone = live_cfg.clone();
+                                        cfg_clone.direct_endpoints = refresh_local_direct_endpoints(
+                                            &cfg.direct_endpoints,
+                                            local_udp_port,
+                                        );
                                         tokio::spawn(async move {
                                             if let Err(err) = handle_relay_bridge_session(bridge_url, cfg_clone).await {
                                                 warn!("Sesión Relay finalizada con error: {err:#}");
@@ -147,7 +235,11 @@ pub async fn run_relay_loop(
                                         });
                                     }
                                 }
+                                Some(Ok(Message::Pong(_))) => {
+                                    pending_pong_since = None;
+                                }
                                 Some(Ok(Message::Ping(p))) => {
+                                    pending_pong_since = None;
                                     if ws.send(Message::Pong(p)).await.is_err() {
                                         break;
                                     }
@@ -158,21 +250,71 @@ pub async fn run_relay_loop(
                         }
                         _ = ping_ticker.tick() => {
                             crate::power::keep_system_awake();
-                            if ws.send(Message::Ping(vec![])).await.is_err() {
+                            nat_tick_counter = nat_tick_counter.wrapping_add(1);
+                            // Cada ~30s mantiene vivo el mapeo NAT UDP para que P2P siga alcanzable.
+                            if nat_tick_counter.is_multiple_of(2) {
+                                if let (Some(sock), Some(stun_target)) =
+                                    (live_cfg.punch_socket.as_ref(), nat_keepalive_target)
+                                {
+                                    let _ = sock.send_to(P2P_PUNCH_MAGIC, stun_target);
+                                }
+                            }
+                            if pending_pong_since.is_none() {
+                                pending_pong_since = Some(Instant::now());
+                            }
+                            if text_pong_supported {
+                                if ws.send(Message::Text("PING".to_string())).await.is_err() {
+                                    break;
+                                }
+                            } else if !first_heartbeat_sent {
+                                first_heartbeat_sent = true;
+                                // Sondea auto-response textual y mantiene fallback de Ping WebSocket nativo.
+                                if ws.send(Message::Text("PING".to_string())).await.is_err()
+                                    || ws.send(Message::Ping(vec![])).await.is_err()
+                                {
+                                    break;
+                                }
+                            } else if ws.send(Message::Ping(vec![])).await.is_err() {
                                 break;
+                            }
+                        }
+                        _ = watchdog_ticker.tick() => {
+                            if let Some(sent_at) = pending_pong_since {
+                                if sent_at.elapsed() >= RELAY_PONG_TIMEOUT {
+                                    warn!(
+                                        "Relay sin respuesta PONG en {}s (socket zombi); reconectando...",
+                                        RELAY_PONG_TIMEOUT.as_secs()
+                                    );
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
                 relay_connected.store(false, Ordering::Relaxed);
+                if connected_at.elapsed() >= Duration::from_secs(5) {
+                    attempt = 0;
+                }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 relay_connected.store(false, Ordering::Relaxed);
                 warn!("No se pudo conectar al Relay {base}: {err}");
             }
+            Err(_) => {
+                relay_connected.store(false, Ordering::Relaxed);
+                warn!(
+                    "Timeout ({}s) conectando al Relay {base}; reintentando...",
+                    RELAY_CONNECT_TIMEOUT.as_secs()
+                );
+            }
         }
 
-        for _ in 0..30 {
+        attempt = attempt.saturating_add(1);
+        let jitter_seed = Instant::now().elapsed().subsec_nanos() as u64 ^ (attempt as u64 * 131);
+        let wait_ms = next_backoff_ms(attempt, jitter_seed);
+        let steps = (wait_ms / 100).max(1);
+        for _ in 0..steps {
             if stop_flag.load(Ordering::Relaxed) {
                 return;
             }
@@ -189,14 +331,20 @@ enum OutboundItem {
 }
 
 async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) -> Result<()> {
-    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(&bridge_url, None, true)
-        .await
-        .with_context(|| format!("error abriendo puente Relay {bridge_url}"))?;
+    let (mut ws, _) = tokio::time::timeout(
+        BRIDGE_HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::connect_async_with_config(&bridge_url, None, true),
+    )
+    .await
+    .map_err(|_| anyhow!("timeout abriendo puente Relay {bridge_url}"))?
+    .with_context(|| format!("error abriendo puente Relay {bridge_url}"))?;
 
-    // 1. Handshake E2E X25519
+    // 1. Handshake E2E X25519 (con timeout)
     let (secret, my_pub) = E2eKeypair::generate();
     ws.send(Message::Binary(my_pub.to_vec())).await?;
-    let peer_pub = read_binary_32(&mut ws).await?;
+    let peer_pub = tokio::time::timeout(BRIDGE_HANDSHAKE_TIMEOUT, read_binary_32(&mut ws))
+        .await
+        .map_err(|_| anyhow!("timeout esperando clave pública X25519 del cliente"))??;
     let mut cipher = E2eCipher::from_handshake(secret, peer_pub, false);
 
     // 2. Cupo atómico de sesiones simultáneas (QUIC + Relay)
@@ -218,8 +366,14 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
         return Err(anyhow!("límite de sesiones simultáneas alcanzado (Relay)"));
     };
 
-    // 3. Hello cifrado
-    let client_version = match recv_e2e(&mut ws, &mut cipher).await? {
+    // 3. Hello cifrado (con timeout)
+    let client_version = match tokio::time::timeout(
+        BRIDGE_HANDSHAKE_TIMEOUT,
+        recv_e2e(&mut ws, &mut cipher),
+    )
+    .await
+    .map_err(|_| anyhow!("timeout esperando Hello cifrado del cliente"))??
+    {
         ClientMsg::Hello { version }
             if (MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) =>
         {
@@ -277,7 +431,10 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
     )
     .await?;
 
-    match recv_e2e(&mut ws, &mut cipher).await? {
+    match tokio::time::timeout(BRIDGE_HANDSHAKE_TIMEOUT, recv_e2e(&mut ws, &mut cipher))
+        .await
+        .map_err(|_| anyhow!("timeout esperando AuthResponse del cliente"))??
+    {
         ClientMsg::AuthResponse { proof } => {
             let auth_ok = cfg.password.is_empty() || verify_proof(&nonce, &cfg.password, &proof);
             if !auth_ok {
@@ -430,6 +587,9 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
     let mut clip_watcher = clipboard::ClipboardWatcher::new();
     let mut clip_ticker = tokio::time::interval(Duration::from_millis(350));
     clip_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut idle_ticker = tokio::time::interval(Duration::from_secs(10));
+    idle_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_client_activity = Instant::now();
     let mut file_mgr = crate::files::HostFileManager::new();
 
     let session_res: Result<()> = loop {
@@ -437,7 +597,9 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
             biased;
             incoming = ws_rx.next() => {
                 match incoming {
-                    Some(Ok(Message::Binary(data))) => match dec.decrypt_msg::<ClientMsg>(&data) {
+                    Some(Ok(Message::Binary(data))) => {
+                        last_client_activity = Instant::now();
+                        match dec.decrypt_msg::<ClientMsg>(&data) {
                         Ok(ClientMsg::Input(ev)) => {
                             let geom = active_monitor.lock().map(|g| *g).unwrap_or(monitor);
                             input::inject_input(&ev, geom);
@@ -506,9 +668,14 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
                             }
                         }
                         Err(err) => break Err(anyhow!("error descifrando mensaje cliente: {err}")),
-                    },
+                    }
+                    }
                     Some(Ok(Message::Ping(p))) => {
+                        last_client_activity = Instant::now();
                         let _ = ctrl_tx.try_send(OutboundItem::Pong(p));
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) => {
+                        last_client_activity = Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | None => break Ok(()),
                     Some(Err(err)) => break Err(anyhow!("error WS Relay host: {err}")),
@@ -529,6 +696,16 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
             _ = clip_ticker.tick() => {
                 if let Some(text) = clip_watcher.poll_changed() {
                     let _ = ctrl_tx.try_send(OutboundItem::Host(HostMsg::ClipboardData(text)));
+                }
+            }
+            _ = idle_ticker.tick() => {
+                if last_client_activity.elapsed() >= BRIDGE_IDLE_CLIENT_TIMEOUT {
+                    warn!(
+                        "Cliente Relay sin actividad por {}s; cerrando sesión puente",
+                        BRIDGE_IDLE_CLIENT_TIMEOUT.as_secs()
+                    );
+                    let _ = ctrl_tx.send(OutboundItem::Close).await;
+                    break Ok(());
                 }
             }
         }
@@ -600,5 +777,14 @@ mod tests {
         assert_eq!(parse_valid_claim_token(&"a".repeat(63)), None);
         assert_eq!(parse_valid_claim_token(&"z".repeat(64)), None);
         assert_eq!(parse_valid_claim_token(""), None);
+    }
+
+    #[test]
+    fn next_backoff_grows_exponentially_and_caps_at_8s() {
+        assert_eq!(next_backoff_ms(1, 0), 1_000);
+        assert_eq!(next_backoff_ms(2, 0), 2_000);
+        assert_eq!(next_backoff_ms(3, 0), 4_000);
+        assert_eq!(next_backoff_ms(4, 0), 8_000);
+        assert_eq!(next_backoff_ms(10, 250), 8_250);
     }
 }

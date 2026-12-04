@@ -25,6 +25,10 @@ use tracing::info;
 use url::Url;
 
 const ACCESS_KEY_HEADER: &str = "X-RandyDesk-Access-Key";
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_READY_TIMEOUT: Duration = Duration::from_secs(12);
+const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 enum OutboundClientItem {
     Client(ClientMsg),
@@ -64,33 +68,47 @@ pub async fn run_relay_session(
         }
     }
 
-    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(ws_req, None, true)
-        .await
-        .with_context(|| format!("no se pudo conectar al servidor Relay ({base})"))?;
+    let (mut ws, _) = tokio::time::timeout(
+        RELAY_CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async_with_config(ws_req, None, true),
+    )
+    .await
+    .map_err(|_| anyhow!("tiempo de espera agotado conectando al servidor Relay ({base})"))?
+    .with_context(|| format!("no se pudo conectar al servidor Relay ({base})"))?;
 
-    loop {
-        match ws.next().await {
-            Some(Ok(Message::Text(txt))) if txt == "READY" => break,
-            Some(Ok(Message::Text(txt))) if txt.starts_with("ERR:") => {
-                let reason = txt.trim_start_matches("ERR:").trim().to_string();
-                return Ok(SessionExit::AuthFailed(reason));
+    let ready_res = tokio::time::timeout(RELAY_READY_TIMEOUT, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(txt))) if txt == "READY" => return Ok(None),
+                Some(Ok(Message::Text(txt))) if txt.starts_with("ERR:") => {
+                    let reason = txt.trim_start_matches("ERR:").trim().to_string();
+                    return Ok(Some(SessionExit::AuthFailed(reason)));
+                }
+                Some(Ok(Message::Ping(p))) => {
+                    ws.send(Message::Pong(p)).await?;
+                }
+                Some(Ok(Message::Close(_))) | None => {
+                    return Err(anyhow!(
+                        "el servidor Relay cerró la conexión antes de emparejar"
+                    ));
+                }
+                Some(Err(err)) => return Err(anyhow!("error esperando puente Relay: {err}")),
+                _ => {}
             }
-            Some(Ok(Message::Ping(p))) => {
-                ws.send(Message::Pong(p)).await?;
-            }
-            Some(Ok(Message::Close(_))) | None => {
-                return Err(anyhow!(
-                    "el servidor Relay cerró la conexión antes de emparejar"
-                ));
-            }
-            Some(Err(err)) => return Err(anyhow!("error esperando puente Relay: {err}")),
-            _ => {}
         }
+    })
+    .await
+    .map_err(|_| anyhow!("el equipo destino tardó demasiado en responder al puente Relay"))??;
+    if let Some(early_exit) = ready_res {
+        return Ok(early_exit);
     }
 
+    // Intercambio X25519 simultáneo: enviamos nuestra clave pública antes de leer la del host (-1 RTT).
     let (secret, my_pub) = E2eKeypair::generate();
-    let peer_pub = read_binary_32(&mut ws).await?;
     ws.send(Message::Binary(my_pub.to_vec())).await?;
+    let peer_pub = tokio::time::timeout(RELAY_HANDSHAKE_TIMEOUT, read_binary_32(&mut ws))
+        .await
+        .map_err(|_| anyhow!("timeout esperando clave pública E2E del equipo remoto"))??;
     let mut cipher = E2eCipher::from_handshake(secret, peer_pub, true);
 
     send_e2e(
@@ -102,7 +120,13 @@ pub async fn run_relay_session(
     )
     .await?;
 
-    let (host_name, width, height, nonce) = match recv_e2e(&mut ws, &mut cipher).await? {
+    let (host_name, width, height, nonce) = match tokio::time::timeout(
+        RELAY_HANDSHAKE_TIMEOUT,
+        recv_e2e(&mut ws, &mut cipher),
+    )
+    .await
+    .map_err(|_| anyhow!("timeout esperando AuthChallenge del equipo remoto"))??
+    {
         HostMsg::AuthChallenge {
             version,
             nonce,
@@ -123,7 +147,10 @@ pub async fn run_relay_session(
     let proof = compute_proof(&nonce, &req.password);
     send_e2e(&mut ws, &mut cipher, &ClientMsg::AuthResponse { proof }).await?;
 
-    match recv_e2e(&mut ws, &mut cipher).await? {
+    match tokio::time::timeout(RELAY_HANDSHAKE_TIMEOUT, recv_e2e(&mut ws, &mut cipher))
+        .await
+        .map_err(|_| anyhow!("timeout esperando confirmación de acceso del equipo remoto"))??
+    {
         HostMsg::AuthResult { ok: true, .. } => {}
         HostMsg::AuthResult {
             ok: false, reason, ..
@@ -201,7 +228,7 @@ pub async fn run_relay_session(
                     }
                 }
                 OutboundClientItem::Ping => {
-                    if ws_tx.send(Message::Ping(vec![])).await.is_err() {
+                    if ws_tx.send(Message::Text("PING".to_string())).await.is_err() {
                         break;
                     }
                 }
@@ -214,7 +241,8 @@ pub async fn run_relay_session(
     });
 
     let mut ping_ticker = tokio::time::interval(Duration::from_secs(2));
-    let mut ws_ping_ticker = tokio::time::interval(Duration::from_secs(20));
+    let mut ws_ping_ticker = tokio::time::interval(Duration::from_secs(15));
+    let mut last_rx_activity = Instant::now();
     let mut stat_window_start = Instant::now();
     let mut frames_in_window: u32 = 0;
 
@@ -285,6 +313,7 @@ pub async fn run_relay_session(
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Binary(data))) => {
+                        last_rx_activity = Instant::now();
                         let msg: HostMsg = dec.decrypt_msg(&data)?;
                         match msg {
                             HostMsg::Pong(sent_ms) => {
@@ -330,38 +359,46 @@ pub async fn run_relay_session(
                                         }
                                     }
 
-                                    if !local_candidates.is_empty() {
-                                        if let Some(addr) = probe_direct_quic(
-                                            &local_candidates,
-                                            expected_fp.clone(),
+                                    // Ejecutamos sondeo LAN/Tailscale y descubrimiento STUN en paralelo para no perder 1.4s en WAN.
+                                    let lan_fut = async {
+                                        if local_candidates.is_empty() {
+                                            None
+                                        } else {
+                                            probe_direct_quic(&local_candidates, expected_fp.clone())
+                                                .await
+                                        }
+                                    };
+                                    let stun_fut = async {
+                                        if wan_candidates.is_empty() {
+                                            None
+                                        } else {
+                                            discover_client_stun().await
+                                        }
+                                    };
+                                    let (lan_winner, stun_result) = tokio::join!(lan_fut, stun_fut);
+
+                                    if let Some(addr) = lan_winner {
+                                        let _ = tx_probe.send((addr, None)).await;
+                                        return;
+                                    }
+
+                                    if let Some((sock, client_pub)) = stun_result {
+                                        let _ = out_for_punch
+                                            .send(OutboundClientItem::Client(
+                                                ClientMsg::P2pPunch {
+                                                    client_public_addr: client_pub.to_string(),
+                                                },
+                                            ))
+                                            .await;
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                        if let Some((addr, ep)) = punch_and_connect_quic(
+                                            sock,
+                                            &wan_candidates,
+                                            expected_fp,
                                         )
                                         .await
                                         {
-                                            let _ = tx_probe.send((addr, None)).await;
-                                            return;
-                                        }
-                                    }
-
-                                    if !wan_candidates.is_empty() {
-                                        if let Some((sock, client_pub)) = discover_client_stun().await
-                                        {
-                                            let _ = out_for_punch
-                                                .send(OutboundClientItem::Client(
-                                                    ClientMsg::P2pPunch {
-                                                        client_public_addr: client_pub.to_string(),
-                                                    },
-                                                ))
-                                                .await;
-                                            tokio::time::sleep(Duration::from_millis(60)).await;
-                                            if let Some((addr, ep)) = punch_and_connect_quic(
-                                                sock,
-                                                &wan_candidates,
-                                                expected_fp,
-                                            )
-                                            .await
-                                            {
-                                                let _ = tx_probe.send((addr, Some(ep))).await;
-                                            }
+                                            let _ = tx_probe.send((addr, Some(ep))).await;
                                         }
                                     }
                                 });
@@ -384,7 +421,11 @@ pub async fn run_relay_session(
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
+                        last_rx_activity = Instant::now();
                         let _ = out_tx.try_send(OutboundClientItem::Pong(p));
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) => {
+                        last_rx_activity = Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | None => {
                         break Err(anyhow!("sesión cerrada por el equipo remoto o Relay"));
@@ -402,6 +443,12 @@ pub async fn run_relay_session(
                 });
             }
             _ = ping_ticker.tick() => {
+                if last_rx_activity.elapsed() >= RELAY_SESSION_IDLE_TIMEOUT {
+                    break Err(anyhow!(
+                        "sin respuesta del equipo remoto durante {}s; reconectando...",
+                        RELAY_SESSION_IDLE_TIMEOUT.as_secs()
+                    ));
+                }
                 let now_ms = session_start.elapsed().as_millis() as u64;
                 let _ = out_tx.try_send(OutboundClientItem::Client(ClientMsg::Ping(now_ms)));
             }

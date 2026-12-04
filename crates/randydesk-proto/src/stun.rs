@@ -1,7 +1,7 @@
 //! Cliente ligero STUN (RFC 5389) y constantes de UDP hole punching P2P.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Paquete corto enviado durante el UDP hole punching simultaneo entre pares.
 pub const P2P_PUNCH_MAGIC: &[u8] = b"RDPUNCH\0";
@@ -105,39 +105,62 @@ fn parse_mapped_addr(val: &[u8], xor: bool, header_cookie_tx: &[u8]) -> Option<S
     }
 }
 
-/// Descubre la direccion publica `ip:port` del socket UDP dado usando servidores STUN.
-/// Restaura `read_timeout` al terminar para no alterar el uso posterior en QUIC.
+/// Descubre la direccion publica `ip:port` del socket UDP enviando STUN en paralelo a todos los servidores.
+/// Acepta la primera respuesta publica valida dentro de `timeout` y restaura `read_timeout` al terminar.
 pub fn discover_public_addr_sync(sock: &UdpSocket, timeout: Duration) -> Option<SocketAddr> {
     let prev_timeout = sock.read_timeout().ok().flatten();
-    let _ = sock.set_read_timeout(Some(timeout));
     let tx_id = rand::random::<[u8; 12]>();
     let req = build_binding_request(tx_id);
 
-    let mut resolved = None;
-    'outer: for server in DEFAULT_STUN_SERVERS {
+    let mut sent = 0usize;
+    for server in DEFAULT_STUN_SERVERS {
         let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(server) else {
             continue;
         };
-        for target in addrs {
-            if !target.is_ipv4() {
-                continue;
-            }
-            if sock.send_to(&req, target).is_err() {
-                continue;
-            }
-            let mut buf = [0u8; 512];
-            if let Ok((n, _)) = sock.recv_from(&mut buf) {
-                if let Some(pub_addr) = parse_binding_response(&buf[..n], &tx_id) {
-                    if !is_private_or_cgnat(pub_addr.ip()) {
-                        resolved = Some(pub_addr);
-                        break 'outer;
-                    }
-                }
+        for target in addrs.filter(|a| a.is_ipv4()).take(1) {
+            if sock.send_to(&req, target).is_ok() {
+                sent += 1;
             }
         }
     }
+
+    let mut resolved = None;
+    if sent > 0 {
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0u8; 512];
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = sock.set_read_timeout(Some(remaining));
+            match sock.recv_from(&mut buf) {
+                Ok((n, _)) => {
+                    if let Some(pub_addr) = parse_binding_response(&buf[..n], &tx_id) {
+                        if !is_private_or_cgnat(pub_addr.ip()) {
+                            resolved = Some(pub_addr);
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
     let _ = sock.set_read_timeout(prev_timeout);
     resolved
+}
+
+/// Resuelve un servidor STUN IPv4 para enviar keepalives ligeros que mantengan abierto el mapeo NAT UDP.
+pub fn resolve_nat_keepalive_target() -> Option<SocketAddr> {
+    for server in DEFAULT_STUN_SERVERS {
+        if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(server) {
+            if let Some(v4) = addrs.into_iter().find(|a| a.is_ipv4()) {
+                return Some(v4);
+            }
+        }
+    }
+    None
 }
 
 /// Indica si una IP pertenece a rango privado, loopback o CGNAT (100.64.0.0/10).

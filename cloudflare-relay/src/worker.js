@@ -21,6 +21,9 @@ const HOST_TOKEN_RE = /^[A-Fa-f0-9]{32,128}$/;
 const VALID_ROLES = new Set(["senior", "junior"]);
 
 const RATE_WINDOW_MS = 60_000;
+const POLICY_CACHE_TTL_MS = 30_000;
+const KEY_CACHE_TTL_MS = 15_000;
+const MAX_KEY_CACHE_ENTRIES = 256;
 const RATE_LIMITS = {
   status: 30,
   client: 20,
@@ -29,6 +32,63 @@ const RATE_LIMITS = {
   me: 30,
 };
 const ipRateBuckets = new Map();
+let policyCache = { value: null, expiresAt: 0 };
+const keyVerdictCache = new Map();
+
+/** Selecciona el `locationHint` de Durable Objects más cercano según el continente del request. */
+function pickLocationHint(request) {
+  const cf = request?.cf;
+  const continent = typeof cf?.continent === "string" ? cf.continent.toUpperCase() : "";
+  switch (continent) {
+    case "SA":
+      return "sam";
+    case "NA": {
+      const lon = Number(cf?.longitude);
+      return Number.isFinite(lon) && lon < -98 ? "wnam" : "enam";
+    }
+    case "EU": {
+      const lon = Number(cf?.longitude);
+      return Number.isFinite(lon) && lon > 15 ? "eeur" : "weur";
+    }
+    case "AS":
+      return "apac";
+    case "OC":
+      return "oc";
+    case "AF":
+      return "afr";
+    default:
+      return "sam";
+  }
+}
+
+/** Obtiene el stub de `HostRegistryDO` aplicando `locationHint` opcional para nuevos IDs. */
+function getHostStub(env, hostId, locationHint) {
+  const id = env.HOST_DO.idFromName(hostId);
+  return locationHint ? env.HOST_DO.get(id, { locationHint }) : env.HOST_DO.get(id);
+}
+
+/** Obtiene el stub de `BridgeSessionDO` ubicado cerca de la región del cliente. */
+function getBridgeStub(env, sessionId, locationHint) {
+  const id = env.BRIDGE_DO.idFromName(sessionId);
+  return locationHint ? env.BRIDGE_DO.get(id, { locationHint }) : env.BRIDGE_DO.get(id);
+}
+
+/** Limpia las cachés locales de control de acceso tras cambios administrativos. */
+function invalidateAccessCaches() {
+  policyCache = { value: null, expiresAt: 0 };
+  keyVerdictCache.clear();
+}
+
+/** Lee la política global con caché corta en el isolate para evitar saltos RPC en cada request. */
+async function getCachedPolicy(env, bypassCache = false) {
+  const now = Date.now();
+  if (!bypassCache && policyCache.value && policyCache.expiresAt > now) {
+    return policyCache.value;
+  }
+  const policy = await env.ACCESS_DO.getByName("global").getPolicy();
+  policyCache = { value: policy, expiresAt: now + POLICY_CACHE_TTL_MS };
+  return policy;
+}
 
 /** Comprueba y actualiza el cupo por IP en ventana de 60 s (en memoria del isolate). */
 function checkRateLimit(bucket, ip) {
@@ -341,10 +401,10 @@ export class AccessControlDO extends DurableObject {
 }
 
 /** Resuelve la identidad del solicitante a partir del header `X-RandyDesk-Access-Key`. */
-async function resolveAccessIdentity(request, env) {
+async function resolveAccessIdentity(request, env, options = {}) {
+  const bypassCache = Boolean(options.bypassCache);
   const rawKey = (request.headers.get("X-RandyDesk-Access-Key") || "").trim();
-  const accessStub = env.ACCESS_DO.getByName("global");
-  const policy = await accessStub.getPolicy();
+  const policy = await getCachedPolicy(env, bypassCache);
 
   if (!rawKey) {
     return {
@@ -373,7 +433,34 @@ async function resolveAccessIdentity(request, env) {
   }
 
   const keyHash = await sha256Hex(rawKey);
-  const verdict = await accessStub.verifyKeyHash(keyHash);
+  const now = Date.now();
+  if (!bypassCache) {
+    const cached = keyVerdictCache.get(keyHash);
+    if (cached && cached.expiresAt > now) {
+      return {
+        authenticated: cached.verdict.authenticated,
+        revoked: cached.verdict.revoked,
+        role: cached.verdict.role,
+        label: cached.verdict.label,
+        is_master: false,
+        policy,
+      };
+    }
+  }
+
+  const verdict = await env.ACCESS_DO.getByName("global").verifyKeyHash(keyHash);
+  if (keyVerdictCache.size >= MAX_KEY_CACHE_ENTRIES) {
+    for (const [k, v] of keyVerdictCache) {
+      if (v.expiresAt <= now) {
+        keyVerdictCache.delete(k);
+      }
+    }
+    if (keyVerdictCache.size >= MAX_KEY_CACHE_ENTRIES) {
+      keyVerdictCache.clear();
+    }
+  }
+  keyVerdictCache.set(keyHash, { verdict, expiresAt: now + KEY_CACHE_TTL_MS });
+
   return {
     authenticated: verdict.authenticated,
     revoked: verdict.revoked,
@@ -391,6 +478,7 @@ async function resolveAccessIdentity(request, env) {
 export class HostRegistryDO extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("PING", "PONG"));
     ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS host_meta (key TEXT PRIMARY KEY, val TEXT NOT NULL)",
@@ -510,6 +598,11 @@ export class HostRegistryDO extends DurableObject {
  * y reenvía frames binarios/texto cifrados E2E (X25519 + ChaCha20).
  */
 export class BridgeSessionDO extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("PING", "PONG"));
+  }
+
   async fetch(request) {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade", { status: 426 });
@@ -671,7 +764,7 @@ async function handleAdminRoutes(request, url, env, clientIp) {
     );
   }
 
-  const identity = await resolveAccessIdentity(request, env);
+  const identity = await resolveAccessIdentity(request, env, { bypassCache: true });
   if (!identity.authenticated || identity.role !== "senior") {
     return Response.json(
       { error: "Solo un usuario con rol Senior puede administrar accesos" },
@@ -697,6 +790,7 @@ async function handleAdminRoutes(request, url, env, clientIp) {
     if (created.error) {
       return Response.json({ error: created.error }, { status: 400 });
     }
+    invalidateAccessCaches();
     return Response.json(created, { status: 201, headers: { "Cache-Control": "no-store" } });
   }
 
@@ -716,6 +810,7 @@ async function handleAdminRoutes(request, url, env, clientIp) {
       if (!updated) {
         return Response.json({ error: "Usuario no encontrado" }, { status: 404 });
       }
+      invalidateAccessCaches();
       return Response.json({ user: updated }, { headers: { "Cache-Control": "no-store" } });
     }
     if (request.method === "DELETE") {
@@ -723,6 +818,7 @@ async function handleAdminRoutes(request, url, env, clientIp) {
       if (!deleted) {
         return Response.json({ error: "Usuario no encontrado" }, { status: 404 });
       }
+      invalidateAccessCaches();
       return Response.json({ deleted: true }, { headers: { "Cache-Control": "no-store" } });
     }
     return Response.json({ error: "Método no permitido" }, { status: 405 });
@@ -736,6 +832,7 @@ async function handleAdminRoutes(request, url, env, clientIp) {
       return Response.json({ error: "JSON inválido" }, { status: 400 });
     }
     const policy = await accessStub.setPolicy(body);
+    invalidateAccessCaches();
     return Response.json({ policy }, { headers: { "Cache-Control": "no-store" } });
   }
 
@@ -764,7 +861,7 @@ export default {
             { status: 429, headers: { "Retry-After": "60" } },
           );
         }
-        const identity = await resolveAccessIdentity(request, env);
+        const identity = await resolveAccessIdentity(request, env, { bypassCache: true });
         const canControl =
           !identity.policy.require_client_auth ||
           (identity.authenticated &&
@@ -801,7 +898,7 @@ export default {
         const ids = parseStatusIds(url.searchParams.get("ids") || "");
         const checks = await Promise.all(
           ids.map(async (id) => {
-            const online = await env.HOST_DO.getByName(id).isOnline();
+            const online = await getHostStub(env, id, null).isOnline();
             return online ? id : null;
           }),
         );
@@ -833,7 +930,8 @@ export default {
       if (!SAFE_ID_RE.test(hostId)) {
         return new Response("Invalid host ID", { status: 400 });
       }
-      return env.HOST_DO.getByName(hostId).fetch(request);
+      const locationHint = pickLocationHint(request);
+      return getHostStub(env, hostId, locationHint).fetch(request);
     }
 
     if (url.pathname.startsWith("/ws/client/")) {
@@ -864,8 +962,9 @@ export default {
         return new Response("Invalid target ID", { status: 400 });
       }
       const sessionId = randomHex(16);
+      const locationHint = pickLocationHint(request);
       const internalUrl = `https://bridge.internal/client?target=${encodeURIComponent(targetId)}&session=${sessionId}`;
-      return env.BRIDGE_DO.getByName(sessionId).fetch(new Request(internalUrl, request));
+      return getBridgeStub(env, sessionId, locationHint).fetch(new Request(internalUrl, request));
     }
 
     if (url.pathname.startsWith("/ws/bridge/")) {
@@ -873,7 +972,7 @@ export default {
       if (!SAFE_ID_RE.test(sessionId)) {
         return new Response("Invalid session ID", { status: 400 });
       }
-      return env.BRIDGE_DO.getByName(sessionId).fetch(
+      return getBridgeStub(env, sessionId, null).fetch(
         new Request("https://bridge.internal/bridge", request),
       );
     }

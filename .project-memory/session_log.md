@@ -362,3 +362,19 @@
   - `cargo build -p randydesk-tauri --release`: OK (`target\release\RandyDesk.exe` = `19.03 MB`), verificado bundle JS/CSS y flag `--install-app` incrustados + auditoría cero secretos (`ZERO_SECRETS_OK`).
 - **Próximos pasos:**
   - Validar en vivo en Windows: abrir `RandyDesk v1.0.2`, pulsar **Instalar en Windows**, verificar Menú Inicio/Escritorio, entrada en **Aplicaciones instaladas** y futura auto-actualización automática.
+
+
+## 2026-12-04 — `v1.0.3`: Pack Completo de Mejoras de Conexión, Estabilidad Relay y P2P
+- **Resumen técnico:**
+  - **`cloudflare-relay/src/worker.js`:** añadido `pickLocationHint(request)` (`sam`/`enam`/`wnam`/`weur`/`eeur`/`apac`/`oc`/`afr`) en `BridgeSessionDO` y `HostRegistryDO` para enrutar puentes en la región más cercana; caché corta en isolate para `AccessControlDO` (`policy` 30 s, `verifyKeyHash` 15 s, bypass local de `SENIOR_MASTER_KEY`, invalidación inmediata en `/api/admin/*`, `bypassCache: true` en `/api/me` y `/api/admin/*`); y `setWebSocketAutoResponse(new WebSocketRequestResponsePair("PING", "PONG"))` en `HostRegistryDO` y `BridgeSessionDO`.
+  - **`crates/randydesk-proto/src/stun.rs`:** `discover_public_addr_sync` ahora dispara solicitudes STUN en paralelo a todos los servidores `DEFAULT_STUN_SERVERS` aceptando la primera respuesta válida, más `resolve_nat_keepalive_target()`.
+  - **`crates/randydesk-relay/src/lib.rs`:** soporte de latido textual `"PING"` → `"PONG"` en `handle_host_channel`.
+  - **`crates/randydesk-host/src/relay_agent.rs`:** timeout de conexión (`10 s`), watchdog activo contra sockets zombi (`PING`/`PONG` cada 15 s con deadline de 8 s y fallback automático a `Message::Ping` si el servidor es antiguo), backoff exponencial con jitter (`1s → 2s → 4s → 8s`), refresco dinámico de IPs LAN/Tailscale en `direct_endpoints`, keepalive NAT UDP cada ~30 s, timeouts de 10 s en puente/handshake y watchdog de cliente inactivo (`60 s`).
+  - **`crates/randydesk-tauri/src/relay_session.rs` y `session.rs`:** intercambio X25519 simultáneo (`-1 RTT`, 100% compatible con hosts `v1.0.2`), timeouts explícitos (`10 s` conexión/handshake, `12 s` `READY`), watchdog de sesión congelada (`15 s` sin tráfico/Pong), reconexión rápida (`500 ms → 1.5s → 3s → 5s`), sondeo LAN + descubrimiento STUN en paralelo (`tokio::join!`) y hole punching P2P en paralelo con `JoinSet` (`8` paquetes c/ `15 ms`).
+  - **`Cargo.toml` (+ `Cargo.lock`):** versión incrementada `1.0.2` → `1.0.3`.
+- **Verificación ejecutada:**
+  - `node --check cloudflare-relay/src/worker.js`: OK (`WORKER_JS_SYNTAX_OK`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings, 0 errores.
+  - `cargo test --workspace`: **83/83** pruebas aprobadas (incluyendo `next_backoff_grows_exponentially_and_caps_at_8s` y `relay_e2e`).
+  - `cargo build -p randydesk-tauri --release`: OK, bundle incrustado y cero secretos verificados.
+- **Pendiente:** desplegar `cloudflare-relay/src/worker.js` en Cloudflare (`wrangler deploy`) una vez el usuario inicie sesión en Cloudflare.
