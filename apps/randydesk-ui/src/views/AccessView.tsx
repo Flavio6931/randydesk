@@ -22,6 +22,7 @@ import {
   HardDrive,
   Radio,
   User,
+  ArrowDownToLine,
 } from 'lucide-react';
 import type {
   AccessIdentity,
@@ -47,7 +48,10 @@ import { extractErrorMessage, formatBytes, formatRelativeTime } from '../lib/for
 
 interface AccessViewProps {
   identity: AccessIdentity | null;
+  minimizeToTray: boolean;
   onIdentityChange: (next: AccessIdentity) => void;
+  onToggleMinimizeToTray: (enabled: boolean) => Promise<void> | void;
+  onHideToTray: () => void;
   onToast: (kind: ToastKind, message: string) => void;
 }
 
@@ -126,7 +130,10 @@ type AuthTab = 'credentials' | 'key';
 /** Vista de Roles y Accesos: autenticación, consumo Cloudflare, usuarios Senior y políticas. */
 export const AccessView: React.FC<AccessViewProps> = ({
   identity,
+  minimizeToTray,
   onIdentityChange,
+  onToggleMinimizeToTray,
+  onHideToTray,
   onToast,
 }) => {
   const [authTab, setAuthTab] = useState<AuthTab>('credentials');
@@ -149,6 +156,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
   const [usageError, setUsageError] = useState<string | null>(null);
   const [loadingAdmin, setLoadingAdmin] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
+  const [savingTray, setSavingTray] = useState(false);
 
   // Barra de creación
   const [newLabel, setNewLabel] = useState('');
@@ -392,6 +400,15 @@ export const AccessView: React.FC<AccessViewProps> = ({
       onToast('error', `Error al actualizar política: ${extractErrorMessage(err)}`);
     } finally {
       setSavingPolicy(false);
+    }
+  };
+
+  const handleToggleTray = async (next: boolean) => {
+    setSavingTray(true);
+    try {
+      await onToggleMinimizeToTray(next);
+    } finally {
+      setSavingTray(false);
     }
   };
 
@@ -1027,6 +1044,47 @@ export const AccessView: React.FC<AccessViewProps> = ({
                   checked={policy.require_host_auth}
                   disabled={savingPolicy}
                   onChange={(v) => handleTogglePolicy('require_host_auth', v)}
+                />
+              </div>
+            </div>
+          </section>
+
+          {/* Comportamiento local en este equipo: bandeja del sistema */}
+          <section className="bg-[#141821] border border-[#1F2533] rounded-2xl p-5 shadow-card space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ArrowDownToLine className="w-4 h-4 text-[#2F81F7]" />
+                <h3 className="text-[14px] font-semibold text-white">
+                  Comportamiento en este equipo · Bandeja del sistema
+                </h3>
+              </div>
+              <span className="px-2 py-0.5 rounded-full bg-[#0B0D11] border border-[#1F2533] text-[10.5px] font-medium text-[#8B949E]">
+                Solo este PC
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-xl bg-[#0B0D11] border border-[#1F2533]">
+              <div className="min-w-[240px] flex-1">
+                <div className="text-[13px] font-medium text-white">
+                  Mantener en bandeja del sistema al cerrar (X)
+                </div>
+                <p className="text-[11.5px] text-[#8B949E] mt-0.5">
+                  Oculta RandyDesk en el ícono R en segundo plano en lugar de cerrarlo. Para salir del todo usa R → Salir de RandyDesk.
+                </p>
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={onHideToTray}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#1B202C] hover:bg-[#232A3A] border border-[#252D3D] hover:border-[#2F81F7]/45 text-[12px] font-medium text-[#C9D1D9] hover:text-white transition-colors"
+                >
+                  <ArrowDownToLine className="w-3.5 h-3.5 text-[#79B8FF]" />
+                  <span>Enviar a bandeja ahora</span>
+                </button>
+                <ToggleSwitch
+                  checked={minimizeToTray}
+                  disabled={savingTray}
+                  onChange={handleToggleTray}
                 />
               </div>
             </div>

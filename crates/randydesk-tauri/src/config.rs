@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-/// Preferencias globales de red y acceso del usuario (URL del Relay y clave de rol).
+/// Preferencias globales de red, acceso y comportamiento de ventana del usuario.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_relay_url_string")]
@@ -20,6 +20,9 @@ pub struct AppSettings {
     /// Clave de acceso personal (`rd_sr_...` o `rd_jr_...`) para controlar equipos vía Relay.
     #[serde(default)]
     pub access_key: String,
+    /// Si es `true`, pulsar cerrar (`X`) oculta la ventana en la bandeja en lugar de cerrar la app.
+    #[serde(default)]
+    pub minimize_to_tray: bool,
 }
 
 fn default_relay_url_string() -> String {
@@ -32,6 +35,7 @@ impl Default for AppSettings {
             relay_url: DEFAULT_RELAY_URL.to_string(),
             relay_disabled: false,
             access_key: String::new(),
+            minimize_to_tray: false,
         }
     }
 }
@@ -350,12 +354,14 @@ mod tests {
             def.normalized_relay_url().as_deref(),
             Some(DEFAULT_RELAY_URL)
         );
+        assert!(!def.minimize_to_tray);
 
         let legacy_settings: AppSettings =
             serde_json::from_str(r#"{"relay_url":"wss://example.com","relay_disabled":false}"#)
-                .expect("settings retrocompatible sin access_key");
+                .expect("settings retrocompatible sin access_key ni minimize_to_tray");
         assert!(legacy_settings.access_key.is_empty());
         assert_eq!(legacy_settings.trimmed_access_key(), None);
+        assert!(!legacy_settings.minimize_to_tray);
 
         let with_key = AppSettings {
             access_key: "  rd_jr_test123  ".to_string(),
@@ -365,6 +371,24 @@ mod tests {
             with_key.trimmed_access_key().as_deref(),
             Some("rd_jr_test123")
         );
+    }
+
+    #[test]
+    fn minimize_to_tray_defaults_false_and_roundtrips_true() {
+        let legacy_with_key: AppSettings = serde_json::from_str(
+            r#"{"relay_url":"wss://example.com","relay_disabled":false,"access_key":"rd_sr_abc"}"#,
+        )
+        .expect("settings legado sin minimize_to_tray");
+        assert!(!legacy_with_key.minimize_to_tray);
+
+        let enabled = AppSettings {
+            minimize_to_tray: true,
+            ..AppSettings::default()
+        };
+        let serialized = serde_json::to_string(&enabled).expect("serializar AppSettings");
+        let parsed: AppSettings =
+            serde_json::from_str(&serialized).expect("deserializar AppSettings con minimize_to_tray");
+        assert!(parsed.minimize_to_tray);
     }
 
     #[test]

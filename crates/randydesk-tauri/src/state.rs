@@ -16,6 +16,7 @@ pub struct AppState {
     pub sessions: SessionManager,
     pub keyboard_hook: Mutex<KeyboardHookGuard>,
     pub tray_stop: Arc<AtomicBool>,
+    pub allow_exit: AtomicBool,
     shut_down: AtomicBool,
 }
 
@@ -34,8 +35,23 @@ impl AppState {
             sessions,
             keyboard_hook: Mutex::new(KeyboardHookGuard::new()),
             tray_stop: Arc::new(AtomicBool::new(false)),
+            allow_exit: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
         }
+    }
+
+    /// Indica si la opción de ocultar la ventana en la bandeja al pulsar cerrar (`X`) está activa.
+    pub fn minimize_to_tray_enabled(&self) -> bool {
+        self.settings
+            .lock()
+            .map(|s| s.minimize_to_tray)
+            .unwrap_or(false)
+    }
+
+    /// Autoriza el cierre definitivo de la aplicación y apaga todos los subsistemas activos.
+    pub fn prepare_exit(&self) {
+        self.allow_exit.store(true, Ordering::SeqCst);
+        self.shutdown_all();
     }
 
     /// Apaga limpiamente el hook de teclado, todas las sesiones (guardando miniaturas), el host embebido y `RandyDeskService`.

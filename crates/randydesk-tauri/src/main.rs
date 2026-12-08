@@ -22,6 +22,7 @@ mod win_hook;
 use anyhow::Result;
 use state::AppState;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, WindowEvent};
 
@@ -138,15 +139,23 @@ fn main() -> Result<()> {
             let handle = app.handle();
             tray::setup_tray_and_restore_listener(handle, Arc::clone(&tray_stop), |app_handle| {
                 if let Some(st) = app_handle.try_state::<AppState>() {
-                    st.shutdown_all();
+                    st.prepare_exit();
                 }
                 app_handle.exit(0);
             });
             Ok(())
         })
         .on_window_event(|window, event| match event {
-            WindowEvent::CloseRequested { .. } => {
+            WindowEvent::CloseRequested { api, .. } => {
                 if let Some(st) = window.app_handle().try_state::<AppState>() {
+                    if !st.allow_exit.load(Ordering::Acquire) && st.minimize_to_tray_enabled() {
+                        api.prevent_close();
+                        if let Ok(mut hook) = st.keyboard_hook.lock() {
+                            hook.suspend_on_blur();
+                        }
+                        let _ = window.hide();
+                        return;
+                    }
                     st.shutdown_all();
                 }
             }
@@ -185,6 +194,8 @@ fn main() -> Result<()> {
             commands::toggle_favorite,
             commands::get_presence,
             commands::get_settings,
+            commands::set_minimize_to_tray,
+            commands::hide_to_tray,
             commands::save_relay_url,
             commands::get_access_me,
             commands::login_access_credentials,

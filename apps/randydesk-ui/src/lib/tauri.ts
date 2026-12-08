@@ -113,6 +113,7 @@ const mockStore: MockStore = {
     relay_disabled: false,
     default_relay_url: 'wss://randydesk-relay.copiaste2024.workers.dev',
     version: '1.0.0',
+    minimize_to_tray: false,
   },
   identity: {
     authenticated: true,
@@ -422,6 +423,21 @@ export async function saveRelayUrl(relayUrl: string): Promise<SaveRelayResult> {
     };
   }
   return invoke<SaveRelayResult>('save_relay_url', { relayUrl });
+}
+
+/** Activa o desactiva ocultar la ventana en la bandeja del sistema al pulsar cerrar (X). */
+export async function setMinimizeToTray(enabled: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    mockStore.settings.minimize_to_tray = enabled;
+    return enabled;
+  }
+  return invoke<boolean>('set_minimize_to_tray', { enabled });
+}
+
+/** Oculta inmediatamente la ventana principal en la bandeja del sistema (ícono R). */
+export async function hideToTray(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('hide_to_tray');
 }
 
 // ============================================================================

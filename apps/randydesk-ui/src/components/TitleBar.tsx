@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowDownToLine,
   Home,
   Minus,
   Square,
@@ -16,10 +17,12 @@ interface TitleBarProps {
   activeTab: 'home' | string;
   sessions: SessionTabItem[];
   identity: AccessIdentity | null;
+  minimizeToTray: boolean;
   onSelectHome: () => void;
   onSelectSession: (sessionId: string) => void;
   onCloseSession: (sessionId: string) => void;
   onClickRolePill: () => void;
+  onHideToTray: () => void;
 }
 
 /** Barra de título personalizada sin bordes (42px) con pestañas de sesión, rol y controles nativos. */
@@ -27,10 +30,12 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   activeTab,
   sessions,
   identity,
+  minimizeToTray,
   onSelectHome,
   onSelectSession,
   onCloseSession,
   onClickRolePill,
+  onHideToTray,
 }) => {
   const [maximized, setMaximized] = useState(false);
 
@@ -179,6 +184,15 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       <div className="flex items-center h-full shrink-0">
         <button
           type="button"
+          onClick={onHideToTray}
+          aria-label="Enviar a la bandeja"
+          title="Enviar a la bandeja del sistema (ícono R)"
+          className="w-[40px] h-full flex items-center justify-center text-[#8B949E] hover:text-[#79B8FF] hover:bg-[#1B202C] transition-colors"
+        >
+          <ArrowDownToLine className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
           onClick={() => windowApi.minimize()}
           aria-label="Minimizar"
           className="w-[44px] h-full flex items-center justify-center text-[#8B949E] hover:text-white hover:bg-[#1B202C] transition-colors"
@@ -197,6 +211,11 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           type="button"
           onClick={() => windowApi.close()}
           aria-label="Cerrar"
+          title={
+            minimizeToTray
+              ? 'Ocultar en bandeja (R → Salir para cerrar)'
+              : 'Cerrar RandyDesk'
+          }
           className="w-[46px] h-full flex items-center justify-center text-[#8B949E] hover:text-white hover:bg-[#EF4444] transition-colors"
         >
           <X className="w-4 h-4" />

@@ -45,6 +45,7 @@ export interface AppSettings {
   relay_disabled: boolean;
   default_relay_url: string;
   version: string;
+  minimize_to_tray: boolean;
 }
 
 export interface InstallStatus {

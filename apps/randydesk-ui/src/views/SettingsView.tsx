@@ -23,6 +23,7 @@ import {
   ChevronUp,
   RefreshCw,
   Activity,
+  ArrowDownToLine,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -52,6 +53,9 @@ interface SettingsViewProps {
   installStatus: InstallStatus | null;
   settings: AppSettings | null;
   isSenior: boolean;
+  minimizeToTray: boolean;
+  onToggleMinimizeToTray: (enabled: boolean) => Promise<void> | void;
+  onHideToTray: () => void;
   onRefreshAll: () => Promise<void>;
   onToast: (kind: ToastKind, message: string) => void;
 }
@@ -74,6 +78,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   installStatus,
   settings,
   isSenior,
+  minimizeToTray,
+  onToggleMinimizeToTray,
+  onHideToTray,
   onRefreshAll,
   onToast,
 }) => {
@@ -93,6 +100,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [savingTray, setSavingTray] = useState(false);
+
+  const handleToggleTray = async () => {
+    setSavingTray(true);
+    try {
+      await onToggleMinimizeToTray(!minimizeToTray);
+    } finally {
+      setSavingTray(false);
+    }
+  };
 
   const loadServerUsage = useCallback(async () => {
     if (!isSenior) return;
@@ -685,6 +702,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <Power className="w-3.5 h-3.5" />
             <span>{hostInfo?.running ? 'Detener recepción' : 'Activar recepción'}</span>
           </button>
+        </div>
+
+        {/* Comportamiento en bandeja del sistema al cerrar (X) */}
+        <div className="p-3 rounded-xl bg-[#0B0D11] border border-[#1F2533] flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-[200px] flex-1">
+            <div className="text-[13px] font-medium text-white">
+              Mantener en bandeja al cerrar (X)
+            </div>
+            <p className="text-[11.5px] text-[#8B949E]">
+              Deja RandyDesk activo en el ícono R (clic derecho en R → Salir para cerrar).
+            </p>
+          </div>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={onHideToTray}
+              className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#1B202C] hover:bg-[#232A3A] border border-[#252D3D] hover:border-[#2F81F7]/45 text-[11.5px] font-medium text-[#C9D1D9] hover:text-white transition-colors"
+            >
+              <ArrowDownToLine className="w-3 h-3 text-[#79B8FF]" />
+              <span>Enviar a bandeja</span>
+            </button>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={minimizeToTray}
+              aria-label="Mantener en bandeja al cerrar (X)"
+              disabled={savingTray}
+              onClick={handleToggleTray}
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 disabled:opacity-50 ${
+                minimizeToTray
+                  ? 'bg-[#2F81F7] border-[#3B8CFF]'
+                  : 'bg-[#1B202C] border-[#2A3347]'
+              }`}
+            >
+              <span
+                className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform duration-200 ${
+                  minimizeToTray ? 'translate-x-[22px]' : 'translate-x-[3px]'
+                }`}
+              />
+            </button>
+          </div>
         </div>
 
         {/* Botonera del servicio SYSTEM */}

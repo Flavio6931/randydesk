@@ -56,6 +56,7 @@ pub struct SettingsDto {
     pub relay_disabled: bool,
     pub default_relay_url: String,
     pub version: String,
+    pub minimize_to_tray: bool,
 }
 
 /// Resultado de actualizar la URL del servidor Relay.
@@ -168,7 +169,7 @@ pub fn uninstall_system_service(state: State<'_, AppState>) -> Result<(), String
 #[tauri::command]
 pub fn relaunch_as_admin(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     randydesk_host::input::relaunch_as_admin().map_err(|e| format!("{e}"))?;
-    state.shutdown_all();
+    state.prepare_exit();
     app.exit(0);
     Ok(())
 }
@@ -191,7 +192,7 @@ pub fn install_app_to_windows(app: AppHandle, state: State<'_, AppState>) -> Res
     };
     request_install_app_elevated(host_id.as_deref(), port, &password, relay_url.as_deref())
         .map_err(|e| format!("{e}"))?;
-    state.shutdown_all();
+    state.prepare_exit();
     app.exit(0);
     Ok(())
 }
@@ -200,7 +201,7 @@ pub fn install_app_to_windows(app: AppHandle, state: State<'_, AppState>) -> Res
 #[tauri::command]
 pub fn uninstall_app_from_windows(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     request_uninstall_app_elevated().map_err(|e| format!("{e}"))?;
-    state.shutdown_all();
+    state.prepare_exit();
     app.exit(0);
     Ok(())
 }
@@ -316,7 +317,7 @@ pub async fn get_presence(
 
 // ========================= Ajustes & Relay =========================
 
-/// Devuelve la configuración de servidor Relay y la versión actual de la aplicación.
+/// Devuelve la configuración global (servidor Relay, bandeja del sistema y versión actual).
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Result<SettingsDto, String> {
     let s = state
@@ -328,7 +329,34 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<SettingsDto, String> {
         relay_disabled: s.relay_disabled,
         default_relay_url: DEFAULT_RELAY_URL.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        minimize_to_tray: s.minimize_to_tray,
     })
+}
+
+/// Activa o desactiva ocultar RandyDesk en la bandeja del sistema al pulsar cerrar (`X`).
+#[tauri::command]
+pub fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    let mut s = state
+        .settings
+        .lock()
+        .map_err(|_| "Ajustes bloqueados".to_string())?;
+    let prev = s.minimize_to_tray;
+    s.minimize_to_tray = enabled;
+    if let Err(err) = save_settings(&s) {
+        s.minimize_to_tray = prev;
+        return Err(format!("{err}"));
+    }
+    Ok(enabled)
+}
+
+/// Suspende el hook de teclado y oculta la ventana principal en la bandeja del sistema.
+#[tauri::command]
+pub fn hide_to_tray(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut hook) = state.keyboard_hook.lock() {
+        hook.suspend_on_blur();
+    }
+    crate::tray::hide_main_window(&app);
+    Ok(())
 }
 
 /// Valida, guarda y aplica una nueva URL de servidor Relay (vacía = modo solo LAN).
@@ -597,7 +625,7 @@ pub fn apply_update_now(app: AppHandle, state: State<'_, AppState>) -> Result<()
     let app_clone = app.clone();
     state.updater.apply_now(reinstall_service, move || {
         if let Some(st) = app_clone.try_state::<AppState>() {
-            st.shutdown_all();
+            st.prepare_exit();
         }
         app_clone.exit(0);
     })

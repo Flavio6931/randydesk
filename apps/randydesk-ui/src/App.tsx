@@ -25,9 +25,11 @@ import {
   getPresence,
   getSettings,
   getUpdateState,
+  hideToTray,
   listHosts,
   openSession,
   saveHost,
+  setMinimizeToTray,
   toggleFavorite,
   type FramePacket,
 } from './lib/tauri';
@@ -347,6 +349,38 @@ export const App: React.FC = () => {
     }
   };
 
+  /** Alterna si pulsar X oculta RandyDesk en la bandeja del sistema o lo cierra por completo. */
+  const handleToggleMinimizeToTray = useCallback(
+    async (enabled: boolean) => {
+      const prevValue = Boolean(settings?.minimize_to_tray);
+      setSettings((prev) => (prev ? { ...prev, minimize_to_tray: enabled } : prev));
+      try {
+        const saved = await setMinimizeToTray(enabled);
+        setSettings((prev) => (prev ? { ...prev, minimize_to_tray: saved } : prev));
+        if (!settings) {
+          getSettings().then(setSettings).catch(() => {});
+        }
+        addToast(
+          'success',
+          saved
+            ? 'Al pulsar X, RandyDesk se ocultará en la bandeja del sistema (ícono R).'
+            : 'Al pulsar X, RandyDesk se cerrará por completo.'
+        );
+      } catch (err) {
+        setSettings((prev) => (prev ? { ...prev, minimize_to_tray: prevValue } : prev));
+        addToast('error', `No se pudo guardar el ajuste de bandeja: ${extractErrorMessage(err)}`);
+      }
+    },
+    [settings, addToast]
+  );
+
+  /** Oculta inmediatamente la ventana principal en la bandeja del sistema (ícono R). */
+  const handleHideToTray = useCallback(() => {
+    hideToTray().catch((err) => {
+      addToast('error', `No se pudo enviar a la bandeja: ${extractErrorMessage(err)}`);
+    });
+  }, [addToast]);
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B0D11] text-[#E6EDF3] overflow-hidden">
       {/* Barra de título personalizada sin bordes (42px) */}
@@ -354,6 +388,7 @@ export const App: React.FC = () => {
         activeTab={activeTab}
         sessions={sessions}
         identity={identity}
+        minimizeToTray={Boolean(settings?.minimize_to_tray)}
         onSelectHome={() => setActiveTab('home')}
         onSelectSession={(id) => setActiveTab(id)}
         onCloseSession={handleCloseSession}
@@ -361,6 +396,7 @@ export const App: React.FC = () => {
           setActiveTab('home');
           setActiveSection('access');
         }}
+        onHideToTray={handleHideToTray}
       />
 
       {/* Cuerpo principal */}
@@ -406,7 +442,10 @@ export const App: React.FC = () => {
             {activeSection === 'access' && (
               <AccessView
                 identity={identity}
+                minimizeToTray={Boolean(settings?.minimize_to_tray)}
                 onIdentityChange={setIdentity}
+                onToggleMinimizeToTray={handleToggleMinimizeToTray}
+                onHideToTray={handleHideToTray}
                 onToast={addToast}
               />
             )}
@@ -417,6 +456,9 @@ export const App: React.FC = () => {
                 installStatus={installStatus}
                 settings={settings}
                 isSenior={Boolean(identity?.is_senior)}
+                minimizeToTray={Boolean(settings?.minimize_to_tray)}
+                onToggleMinimizeToTray={handleToggleMinimizeToTray}
+                onHideToTray={handleHideToTray}
                 onRefreshAll={refreshAll}
                 onToast={addToast}
               />

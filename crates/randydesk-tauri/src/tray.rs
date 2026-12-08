@@ -14,8 +14,8 @@ use windows::Win32::Foundation::{
     WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcessId, OpenEventW, SetEvent, WaitForSingleObject,
-    EVENT_MODIFY_STATE,
+    CreateEventW, CreateMutexW, GetCurrentProcessId, OpenEventW, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject, EVENT_MODIFY_STATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetWindow, GetWindowTextW,
@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const SINGLE_INSTANCE_MUTEX: windows::core::PCWSTR = w!("Local\\RandyDesk_SingleInstance_GUI_v1");
 const RESTORE_INSTANCE_EVENT: windows::core::PCWSTR = w!("Local\\RandyDesk_RestoreEvent_v1");
+const FORCE_EXIT_EVENT: windows::core::PCWSTR = w!("Local\\RandyDesk_ForceExitEvent_v1");
 
 /// Guardia RAII que garantiza una única instancia GUI de RandyDesk por sesión de usuario.
 pub struct SingleInstanceGuard {
@@ -91,8 +92,14 @@ fn signal_existing_instance_to_restore() {
     }
 }
 
-/// Envía `WM_CLOSE` a cualquier otra ventana GUI de `RandyDesk` (usado antes de aplicar actualizaciones).
+/// Señaliza `FORCE_EXIT_EVENT` y envía `WM_CLOSE` a otras instancias GUI de `RandyDesk` (usado antes de actualizar, instalar o desinstalar).
 pub fn close_other_gui_instances() {
+    if let Ok(ev) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, FORCE_EXIT_EVENT) } {
+        unsafe {
+            let _ = SetEvent(ev);
+            let _ = CloseHandle(ev);
+        }
+    }
     for hwnd in find_all_other_randydesk_hwnds() {
         unsafe {
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -245,7 +252,14 @@ pub fn show_and_focus_main_window(app: &AppHandle) {
     }
 }
 
-/// Registra el icono de bandeja de Tauri v2 ("Abrir RandyDesk" / "Salir") y escucha restauración de instancia única.
+/// Oculta la ventana principal de Tauri hacia la bandeja del sistema.
+pub fn hide_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+}
+
+/// Registra el icono de bandeja de Tauri v2 ("Abrir RandyDesk" / "Ocultar en bandeja" / "Salir de RandyDesk") y escucha eventos de instancia única y cierre forzado.
 pub fn setup_tray_and_restore_listener<F>(
     app: &AppHandle,
     stop_flag: Arc<AtomicBool>,
@@ -261,14 +275,21 @@ pub fn setup_tray_and_restore_listener<F>(
             return;
         }
     };
-    let exit_item = match MenuItem::with_id(app, "exit", "Salir", true, None::<&str>) {
+    let hide_item = match MenuItem::with_id(app, "hide", "Ocultar en bandeja", true, None::<&str>) {
+        Ok(i) => i,
+        Err(err) => {
+            warn!("No se pudo crear item Ocultar de bandeja: {err}");
+            return;
+        }
+    };
+    let exit_item = match MenuItem::with_id(app, "exit", "Salir de RandyDesk", true, None::<&str>) {
         Ok(i) => i,
         Err(err) => {
             warn!("No se pudo crear item Salir de bandeja: {err}");
             return;
         }
     };
-    let menu = match Menu::with_items(app, &[&open_item, &exit_item]) {
+    let menu = match Menu::with_items(app, &[&open_item, &hide_item, &exit_item]) {
         Ok(m) => m,
         Err(err) => {
             warn!("No se pudo construir menú de bandeja: {err}");
@@ -287,6 +308,14 @@ pub fn setup_tray_and_restore_listener<F>(
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| match event.id.as_ref() {
             "open" => show_and_focus_main_window(app_handle),
+            "hide" => {
+                if let Some(st) = app_handle.try_state::<crate::state::AppState>() {
+                    if let Ok(mut h) = st.keyboard_hook.lock() {
+                        h.suspend_on_blur();
+                    }
+                }
+                hide_main_window(app_handle);
+            }
             "exit" => exit_cb(app_handle),
             _ => {}
         })
@@ -317,16 +346,44 @@ pub fn setup_tray_and_restore_listener<F>(
         .spawn(move || {
             let restore_ev =
                 unsafe { CreateEventW(None, false, false, RESTORE_INSTANCE_EVENT) }.ok();
+            let force_exit_ev =
+                unsafe { CreateEventW(None, false, false, FORCE_EXIT_EVENT) }.ok();
+
             while !stop_flag.load(Ordering::Relaxed) {
-                if let Some(ev) = restore_ev {
-                    if unsafe { WaitForSingleObject(ev, 100) } == WAIT_OBJECT_0 {
-                        show_and_focus_main_window(&app_clone);
+                match (restore_ev, force_exit_ev) {
+                    (Some(r_ev), Some(e_ev)) => {
+                        let handles = [e_ev, r_ev];
+                        let waited = unsafe { WaitForMultipleObjects(&handles, false, 100) };
+                        if waited == WAIT_OBJECT_0 {
+                            on_exit(&app_clone);
+                            break;
+                        } else if waited.0 == WAIT_OBJECT_0.0 + 1 {
+                            show_and_focus_main_window(&app_clone);
+                        }
                     }
-                } else {
-                    std::thread::sleep(Duration::from_millis(200));
+                    (Some(r_ev), None) => {
+                        if unsafe { WaitForSingleObject(r_ev, 100) } == WAIT_OBJECT_0 {
+                            show_and_focus_main_window(&app_clone);
+                        }
+                    }
+                    (None, Some(e_ev)) => {
+                        if unsafe { WaitForSingleObject(e_ev, 100) } == WAIT_OBJECT_0 {
+                            on_exit(&app_clone);
+                            break;
+                        }
+                    }
+                    (None, None) => {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
                 }
             }
+
             if let Some(ev) = restore_ev {
+                unsafe {
+                    let _ = CloseHandle(ev);
+                }
+            }
+            if let Some(ev) = force_exit_ev {
                 unsafe {
                     let _ = CloseHandle(ev);
                 }
