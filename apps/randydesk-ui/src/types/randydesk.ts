@@ -82,6 +82,22 @@ export interface ManagedUser {
   role: AccessRole;
   active: boolean;
   last_used_at: number | null;
+  protected?: boolean;
+}
+
+export interface ServerUsage {
+  day_utc: string;
+  resets_in_secs: number;
+  worker_requests_used: number;
+  worker_requests_limit: number;
+  worker_requests_remaining: number;
+  do_requests_used: number;
+  do_requests_limit: number;
+  do_requests_remaining: number;
+  sessions_today: number;
+  relay_bytes_today: number;
+  active_users: number;
+  bandwidth_unlimited: boolean;
 }
 
 export interface AccessPolicy {

@@ -14,6 +14,7 @@ import type {
   RemoteFileEntry,
   SavedHost,
   SaveRelayResult,
+  ServerUsage,
   SessionState,
   SpecialAction,
   UpdateState,
@@ -127,10 +128,11 @@ const mockStore: MockStore = {
   users: [
     {
       id: 'u-1',
-      label: 'Administrador Demo',
+      label: 'Senior Principal',
       role: 'senior',
       active: true,
       last_used_at: Math.floor(Date.now() / 1000) - 180,
+      protected: true,
     },
     {
       id: 'u-2',
@@ -138,6 +140,7 @@ const mockStore: MockStore = {
       role: 'junior',
       active: true,
       last_used_at: Math.floor(Date.now() / 1000) - 5400,
+      protected: false,
     },
   ],
   policy: {
@@ -429,6 +432,52 @@ export async function getAccessMe(): Promise<AccessIdentity> {
   return invoke<AccessIdentity>('get_access_me');
 }
 
+/** Inicia sesión con usuario y contraseña contra Cloudflare AccessControlDO. */
+export async function loginAccessCredentials(
+  username: string,
+  password: string
+): Promise<AccessIdentity> {
+  if (!isTauriRuntime()) {
+    const cleanUser = username.trim();
+    const cleanPass = password.trim();
+    if (!cleanUser || !cleanPass) {
+      throw new Error('Ingresa usuario y contraseña.');
+    }
+    const matched = mockStore.users.find(
+      (u) => u.label.toLowerCase() === cleanUser.toLowerCase()
+    );
+    if (matched && !matched.active) {
+      mockStore.identity = {
+        ...mockStore.identity,
+        authenticated: false,
+        revoked: true,
+        role: matched.role,
+        label: matched.label,
+        can_control: false,
+        is_senior: false,
+        has_saved_key: false,
+      };
+      return { ...mockStore.identity };
+    }
+    const isSenior = matched
+      ? matched.role === 'senior'
+      : cleanUser.toLowerCase().includes('senior') ||
+        cleanUser.toLowerCase().includes('admin');
+    mockStore.identity = {
+      ...mockStore.identity,
+      authenticated: true,
+      revoked: false,
+      role: isSenior ? 'senior' : 'junior',
+      label: matched ? matched.label : cleanUser,
+      can_control: true,
+      is_senior: isSenior,
+      has_saved_key: true,
+    };
+    return { ...mockStore.identity };
+  }
+  return invoke<AccessIdentity>('login_access_credentials', { username, password });
+}
+
 export async function saveAccessKey(key: string): Promise<AccessIdentity> {
   if (!isTauriRuntime()) {
     const trimmed = key.trim();
@@ -509,6 +558,9 @@ export async function adminPatchUser(params: {
   if (!isTauriRuntime()) {
     const idx = mockStore.users.findIndex((u) => u.id === params.id);
     if (idx >= 0) {
+      if (mockStore.users[idx].protected) {
+        throw new Error('La cuenta principal está protegida y no puede modificarse.');
+      }
       if (typeof params.active === 'boolean') mockStore.users[idx].active = params.active;
       if (params.role) mockStore.users[idx].role = params.role;
       return { user: { ...mockStore.users[idx] } };
@@ -524,10 +576,50 @@ export async function adminPatchUser(params: {
 
 export async function adminDeleteUser(id: string): Promise<void> {
   if (!isTauriRuntime()) {
+    const target = mockStore.users.find((u) => u.id === id);
+    if (target?.protected) {
+      throw new Error('La cuenta principal está protegida y no puede eliminarse.');
+    }
     mockStore.users = mockStore.users.filter((u) => u.id !== id);
     return;
   }
   return invoke<void>('admin_delete_user', { id });
+}
+
+/** Obtiene el consumo diario UTC del servidor Cloudflare Workers / Durable Objects (solo Senior). */
+export async function adminGetServerUsage(): Promise<ServerUsage> {
+  if (!isTauriRuntime()) {
+    const now = new Date();
+    const dayUtc = now.toISOString().slice(0, 10);
+    const nextMidnightUtc = Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate() + 1,
+      0,
+      0,
+      0
+    );
+    const resetsInSecs = Math.max(0, Math.floor((nextMidnightUtc - now.getTime()) / 1000));
+    const workerUsed = 12480;
+    const workerLimit = 100000;
+    const doUsed = 6940;
+    const doLimit = 100000;
+    return {
+      day_utc: dayUtc,
+      resets_in_secs: resetsInSecs,
+      worker_requests_used: workerUsed,
+      worker_requests_limit: workerLimit,
+      worker_requests_remaining: Math.max(0, workerLimit - workerUsed),
+      do_requests_used: doUsed,
+      do_requests_limit: doLimit,
+      do_requests_remaining: Math.max(0, doLimit - doUsed),
+      sessions_today: 18,
+      relay_bytes_today: 418 * 1024 * 1024,
+      active_users: mockStore.users.filter((u) => u.active).length,
+      bandwidth_unlimited: true,
+    };
+  }
+  return invoke<ServerUsage>('admin_get_server_usage');
 }
 
 export async function adminUpdatePolicy(policy: AccessPolicy): Promise<AccessPolicy> {

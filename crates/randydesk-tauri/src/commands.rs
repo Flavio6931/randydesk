@@ -1,8 +1,9 @@
 //! Comandos IPC de Tauri v2 para host/servicio, equipos, presencia, roles, updater y sesiones remotas.
 
 use crate::access::{
-    api_create_user, api_delete_user, api_patch_user, api_update_policy, fetch_admin_users,
-    fetch_me, AccessIdentityDto, AccessPolicy, AdminUsersResp, CreateUserResp, PatchUserResp,
+    api_create_user, api_delete_user, api_login, api_logout, api_patch_user, api_update_policy,
+    fetch_admin_usage, fetch_admin_users, fetch_me, AccessIdentityDto, AccessPolicy,
+    AdminUsersResp, CreateUserResp, PatchUserResp, ServerUsageDto,
 };
 use crate::config::{
     display_address, load_host_thumbnail_data_url, load_hosts, normalize_address, save_hosts,
@@ -400,6 +401,46 @@ pub async fn get_access_me(state: State<'_, AppState>) -> Result<AccessIdentityD
     Ok(AccessIdentityDto::from_identity(id, has_saved))
 }
 
+/// Inicia sesión con usuario y contraseña contra `/api/login` y guarda el token revocable en `settings.json`.
+#[tauri::command]
+pub async fn login_access_credentials(
+    state: State<'_, AppState>,
+    username: String,
+    password: String,
+) -> Result<AccessIdentityDto, String> {
+    let clean_user = username.trim();
+    if clean_user.is_empty() {
+        return Err("Ingresa tu nombre de usuario.".to_string());
+    }
+    if password.trim().is_empty() {
+        return Err("Ingresa tu contraseña.".to_string());
+    }
+    let relay_url = {
+        let s = state
+            .settings
+            .lock()
+            .map_err(|_| "Ajustes bloqueados".to_string())?;
+        s.normalized_relay_url()
+    };
+    if relay_url.is_none() {
+        return Err("Activa el servidor Relay en Ajustes antes de iniciar sesión.".to_string());
+    }
+    let resp = api_login(relay_url.as_deref(), clean_user, &password).await?;
+    let token = resp.token.trim().to_string();
+    if token.is_empty() {
+        return Err("El servidor no devolvió un token de sesión válido.".to_string());
+    }
+    {
+        let mut s = state
+            .settings
+            .lock()
+            .map_err(|_| "Ajustes bloqueados".to_string())?;
+        s.access_key = token;
+        save_settings(&s).map_err(|e| format!("{e}"))?;
+    }
+    Ok(AccessIdentityDto::from_identity(resp.identity, true))
+}
+
 /// Guarda la clave personal en `settings.json` y la valida contra `GET /api/me`.
 #[tauri::command]
 pub async fn save_access_key(
@@ -429,20 +470,25 @@ pub async fn save_access_key(
     Ok(AccessIdentityDto::from_identity(id, has_saved))
 }
 
-/// Elimina la clave personal guardada en `settings.json` y refresca la identidad anónima.
+/// Cierra la sesión en el servidor (best-effort), limpia la clave guardada en `settings.json` y refresca la identidad anónima.
 #[tauri::command]
 pub async fn clear_access_key(state: State<'_, AppState>) -> Result<AccessIdentityDto, String> {
-    let relay_url = {
+    let (relay_url, old_key) = {
         let mut s = state
             .settings
             .lock()
             .map_err(|_| "Ajustes bloqueados".to_string())?;
+        let prev_key = s.trimmed_access_key();
+        let relay = s.normalized_relay_url();
         s.access_key.clear();
         save_settings(&s).map_err(|e| format!("{e}"))?;
-        s.normalized_relay_url()
+        (relay, prev_key)
     };
     if relay_url.is_none() {
         return Ok(AccessIdentityDto::local_only(false));
+    }
+    if let Some(ref key) = old_key {
+        let _ = api_logout(relay_url.as_deref(), key).await;
     }
     let id = fetch_me(relay_url.as_deref(), None).await?;
     Ok(AccessIdentityDto::from_identity(id, false))
@@ -453,6 +499,13 @@ pub async fn clear_access_key(state: State<'_, AppState>) -> Result<AccessIdenti
 pub async fn admin_list_users(state: State<'_, AppState>) -> Result<AdminUsersResp, String> {
     let (relay_url, key) = require_access_key(&state)?;
     fetch_admin_users(relay_url.as_deref(), &key).await
+}
+
+/// Consulta las métricas diarias (UTC) de consumo del servidor Cloudflare (solo rol `senior`).
+#[tauri::command]
+pub async fn admin_get_server_usage(state: State<'_, AppState>) -> Result<ServerUsageDto, String> {
+    let (relay_url, key) = require_access_key(&state)?;
+    fetch_admin_usage(relay_url.as_deref(), &key).await
 }
 
 /// Crea una nueva clave `senior` o `junior` (aleatoria o personalizada).

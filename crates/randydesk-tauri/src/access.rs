@@ -103,7 +103,34 @@ pub struct ManagedUser {
     pub role: String,
     pub active: bool,
     #[serde(default)]
+    pub protected: bool,
+    #[serde(default)]
     pub last_used_at: Option<u64>,
+}
+
+/// Respuesta de `POST /api/login` con el token de sesión revocable y la identidad resuelta.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginResp {
+    pub token: String,
+    pub identity: AccessIdentity,
+}
+
+/// Métricas diarias (UTC) de consumo del servidor Relay Cloudflare (`GET /api/admin/usage`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerUsageDto {
+    pub day_utc: String,
+    pub resets_in_secs: u64,
+    pub worker_requests_used: u64,
+    pub worker_requests_limit: u64,
+    pub worker_requests_remaining: u64,
+    pub do_requests_used: u64,
+    pub do_requests_limit: u64,
+    pub do_requests_remaining: u64,
+    pub sessions_today: u64,
+    pub relay_bytes_today: u64,
+    pub active_users: u64,
+    #[serde(default)]
+    pub bandwidth_unlimited: bool,
 }
 
 /// Respuesta de `GET /api/admin/users`.
@@ -326,4 +353,200 @@ pub async fn api_update_policy(
     serde_json::from_str::<PolicyResp>(&text)
         .map(|p| p.policy)
         .map_err(|e| format!("Respuesta inválida al actualizar política: {e}"))
+}
+
+/// Autentica con usuario y contraseña contra `POST /api/login` y devuelve un token de sesión revocable.
+pub async fn api_login(
+    relay_url: Option<&str>,
+    username: &str,
+    password: &str,
+) -> Result<LoginResp, String> {
+    #[derive(Serialize)]
+    struct LoginReq<'a> {
+        username: &'a str,
+        password: &'a str,
+    }
+
+    let http_base = resolve_http_base(relay_url)?;
+    let body = serde_json::to_string(&LoginReq {
+        username: username.trim(),
+        password,
+    })
+    .map_err(|e| format!("Error serializando credenciales: {e}"))?;
+    let client = build_client()?;
+    let resp = client
+        .post(format!("{http_base}/api/login"))
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("No se pudo contactar el servidor Relay: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(extract_error_msg(&text, status.as_u16()));
+    }
+    serde_json::from_str::<LoginResp>(&text)
+        .map_err(|e| format!("Respuesta inválida de /api/login: {e}"))
+}
+
+/// Revoca en el servidor el token de sesión activo (`POST /api/logout`).
+pub async fn api_logout(relay_url: Option<&str>, access_key: &str) -> Result<(), String> {
+    let http_base = resolve_http_base(relay_url)?;
+    let key = access_key.trim();
+    if key.is_empty() {
+        return Ok(());
+    }
+    let client = build_client()?;
+    let resp = client
+        .post(format!("{http_base}/api/logout"))
+        .header(ACCESS_KEY_HEADER, key)
+        .send()
+        .await
+        .map_err(|e| format!("Error cerrando sesión en el servidor: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(extract_error_msg(&text, status.as_u16()));
+    }
+    Ok(())
+}
+
+/// Consulta métricas diarias (UTC) de consumo del servidor Relay (`GET /api/admin/usage`, solo Senior).
+pub async fn fetch_admin_usage(
+    relay_url: Option<&str>,
+    access_key: &str,
+) -> Result<ServerUsageDto, String> {
+    let http_base = resolve_http_base(relay_url)?;
+    let client = build_client()?;
+    let resp = client
+        .get(format!("{http_base}/api/admin/usage"))
+        .header(ACCESS_KEY_HEADER, access_key.trim())
+        .send()
+        .await
+        .map_err(|e| format!("Error consultando consumo del servidor: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(extract_error_msg(&text, status.as_u16()));
+    }
+    serde_json::from_str::<ServerUsageDto>(&text)
+        .map_err(|e| format!("Respuesta inválida de /api/admin/usage: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserialize_managed_user_with_protected_flag() {
+        let json = r#"{
+            "id": "master_senior",
+            "label": "principal",
+            "role": "senior",
+            "active": true,
+            "protected": true,
+            "last_used_at": 1730000000000
+        }"#;
+        let user: ManagedUser =
+            serde_json::from_str(json).expect("debe deserializar ManagedUser con protected=true");
+        assert_eq!(user.id, "master_senior");
+        assert_eq!(user.label, "principal");
+        assert_eq!(user.role, "senior");
+        assert!(user.active);
+        assert!(user.protected);
+        assert_eq!(user.last_used_at, Some(1_730_000_000_000));
+    }
+
+    #[test]
+    fn deserialize_managed_user_legacy_without_protected() {
+        let json = r#"{
+            "id": "usr_123",
+            "label": "Soporte Junior",
+            "role": "junior",
+            "active": true
+        }"#;
+        let user: ManagedUser = serde_json::from_str(json)
+            .expect("debe deserializar ManagedUser legado omitiendo protected");
+        assert_eq!(user.id, "usr_123");
+        assert!(!user.protected);
+        assert_eq!(user.last_used_at, None);
+    }
+
+    #[test]
+    fn deserialize_login_resp() {
+        let json = r#"{
+            "token": "rd_sess_0123456789abcdef",
+            "identity": {
+                "authenticated": true,
+                "revoked": false,
+                "role": "senior",
+                "label": "principal",
+                "can_control": true,
+                "is_senior": true,
+                "require_client_auth": true,
+                "require_host_auth": false
+            }
+        }"#;
+        let resp: LoginResp =
+            serde_json::from_str(json).expect("debe deserializar LoginResp completo");
+        assert_eq!(resp.token, "rd_sess_0123456789abcdef");
+        assert!(resp.identity.authenticated);
+        assert!(!resp.identity.revoked);
+        assert_eq!(resp.identity.role.as_deref(), Some("senior"));
+        assert_eq!(resp.identity.label.as_deref(), Some("principal"));
+        assert!(resp.identity.can_control);
+        assert!(resp.identity.is_senior);
+        assert!(resp.identity.require_client_auth);
+        assert!(!resp.identity.require_host_auth);
+    }
+
+    #[test]
+    fn deserialize_server_usage_dto() {
+        let full_json = r#"{
+            "day_utc": "2026-12-08",
+            "resets_in_secs": 43200,
+            "worker_requests_used": 1250,
+            "worker_requests_limit": 100000,
+            "worker_requests_remaining": 98750,
+            "do_requests_used": 340,
+            "do_requests_limit": 100000,
+            "do_requests_remaining": 99660,
+            "sessions_today": 14,
+            "relay_bytes_today": 52428800,
+            "active_users": 5,
+            "bandwidth_unlimited": true
+        }"#;
+        let usage: ServerUsageDto =
+            serde_json::from_str(full_json).expect("debe deserializar ServerUsageDto completo");
+        assert_eq!(usage.day_utc, "2026-12-08");
+        assert_eq!(usage.resets_in_secs, 43_200);
+        assert_eq!(usage.worker_requests_used, 1_250);
+        assert_eq!(usage.worker_requests_limit, 100_000);
+        assert_eq!(usage.worker_requests_remaining, 98_750);
+        assert_eq!(usage.do_requests_used, 340);
+        assert_eq!(usage.do_requests_limit, 100_000);
+        assert_eq!(usage.do_requests_remaining, 99_660);
+        assert_eq!(usage.sessions_today, 14);
+        assert_eq!(usage.relay_bytes_today, 52_428_800);
+        assert_eq!(usage.active_users, 5);
+        assert!(usage.bandwidth_unlimited);
+
+        let without_bandwidth_flag = r#"{
+            "day_utc": "2026-12-08",
+            "resets_in_secs": 60,
+            "worker_requests_used": 1,
+            "worker_requests_limit": 100000,
+            "worker_requests_remaining": 99999,
+            "do_requests_used": 0,
+            "do_requests_limit": 100000,
+            "do_requests_remaining": 100000,
+            "sessions_today": 0,
+            "relay_bytes_today": 0,
+            "active_users": 1
+        }"#;
+        let fallback: ServerUsageDto = serde_json::from_str(without_bandwidth_flag)
+            .expect("bandwidth_unlimited debe tomar false por defecto");
+        assert!(!fallback.bandwidth_unlimited);
+    }
 }

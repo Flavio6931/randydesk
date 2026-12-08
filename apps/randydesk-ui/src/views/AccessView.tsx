@@ -16,25 +16,34 @@ import {
   Lock,
   AlertTriangle,
   X,
+  LogOut,
+  Activity,
+  Clock,
+  HardDrive,
+  Radio,
+  User,
 } from 'lucide-react';
 import type {
   AccessIdentity,
   AccessPolicy,
   AccessRole,
   ManagedUser,
+  ServerUsage,
   ToastKind,
 } from '../types/randydesk';
 import {
   adminCreateUser,
   adminDeleteUser,
+  adminGetServerUsage,
   adminListUsers,
   adminPatchUser,
   adminUpdatePolicy,
   clearAccessKey,
   copyText,
+  loginAccessCredentials,
   saveAccessKey,
 } from '../lib/tauri';
-import { extractErrorMessage, formatRelativeTime } from '../lib/format';
+import { extractErrorMessage, formatBytes, formatRelativeTime } from '../lib/format';
 
 interface AccessViewProps {
   identity: AccessIdentity | null;
@@ -68,12 +77,63 @@ const ToggleSwitch: React.FC<{
   </button>
 );
 
-/** Vista de Roles y Accesos: clave activa, creación de usuarios, gestión Senior y políticas. */
+/** Calcula porcentaje de uso acotado entre 0 y 100. */
+function calcUsagePercent(used: number, limit: number): number {
+  if (!Number.isFinite(limit) || limit <= 0) return 0;
+  return Math.min(100, Math.max(0, (Math.max(0, used) / limit) * 100));
+}
+
+/** Formatea un porcentaje de cuota con precisión legible. */
+function formatUsagePercent(pct: number): string {
+  if (pct <= 0) return '0%';
+  if (pct < 10) return `${pct.toFixed(1)}%`;
+  return `${Math.round(pct)}%`;
+}
+
+/** Devuelve paleta de colores según umbral de cuota (<70% verde, 70-90% ámbar, >90% rojo). */
+function getQuotaTone(pct: number): { bar: string; badge: string; remaining: string } {
+  if (pct > 90) {
+    return {
+      bar: 'bg-[#EF4444]',
+      badge: 'bg-[#EF4444]/15 text-[#FCA5A5] border-[#EF4444]/35',
+      remaining: 'text-[#FCA5A5]',
+    };
+  }
+  if (pct >= 70) {
+    return {
+      bar: 'bg-[#F59E0B]',
+      badge: 'bg-[#F59E0B]/15 text-[#FCD34D] border-[#F59E0B]/35',
+      remaining: 'text-[#FCD34D]',
+    };
+  }
+  return {
+    bar: 'bg-[#10B981]',
+    badge: 'bg-[#10B981]/15 text-[#6EE7B7] border-[#10B981]/35',
+    remaining: 'text-[#6EE7B7]',
+  };
+}
+
+/** Formatea segundos restantes hasta reinicio UTC diario como `en Xh Ym`. */
+function formatResetCountdown(secs: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(secs) ? secs : 0));
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  return `en ${hours}h ${mins}m`;
+}
+
+type AuthTab = 'credentials' | 'key';
+
+/** Vista de Roles y Accesos: autenticación, consumo Cloudflare, usuarios Senior y políticas. */
 export const AccessView: React.FC<AccessViewProps> = ({
   identity,
   onIdentityChange,
   onToast,
 }) => {
+  const [authTab, setAuthTab] = useState<AuthTab>('credentials');
+  const [usernameInput, setUsernameInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+
   const [keyInput, setKeyInput] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [validating, setValidating] = useState(false);
@@ -84,6 +144,9 @@ export const AccessView: React.FC<AccessViewProps> = ({
     require_client_auth: Boolean(identity?.require_client_auth),
     require_host_auth: Boolean(identity?.require_host_auth),
   });
+  const [serverUsage, setServerUsage] = useState<ServerUsage | null>(null);
+  const [loadingUsage, setLoadingUsage] = useState(false);
+  const [usageError, setUsageError] = useState<string | null>(null);
   const [loadingAdmin, setLoadingAdmin] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
 
@@ -106,6 +169,20 @@ export const AccessView: React.FC<AccessViewProps> = ({
   const loadAdminData = useCallback(async () => {
     if (!identity?.is_senior) return;
     setLoadingAdmin(true);
+    setLoadingUsage(true);
+
+    const usagePromise = adminGetServerUsage()
+      .then((usage) => {
+        setServerUsage(usage);
+        setUsageError(null);
+      })
+      .catch((err) => {
+        setUsageError(extractErrorMessage(err));
+      })
+      .finally(() => {
+        setLoadingUsage(false);
+      });
+
     try {
       const res = await adminListUsers();
       setUsers(res.users);
@@ -115,6 +192,8 @@ export const AccessView: React.FC<AccessViewProps> = ({
     } finally {
       setLoadingAdmin(false);
     }
+
+    await usagePromise;
   }, [identity?.is_senior, onToast]);
 
   useEffect(() => {
@@ -122,8 +201,43 @@ export const AccessView: React.FC<AccessViewProps> = ({
       loadAdminData();
     } else {
       setUsers([]);
+      setServerUsage(null);
+      setUsageError(null);
     }
   }, [identity?.is_senior, loadAdminData]);
+
+  const handleLoginCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const user = usernameInput.trim();
+    const pass = passwordInput.trim();
+    if (!user || !pass) {
+      onToast('warning', 'Ingresa tu usuario y contraseña para iniciar sesión.');
+      return;
+    }
+    setValidating(true);
+    try {
+      const next = await loginAccessCredentials(user, pass);
+      onIdentityChange(next);
+      if (next.authenticated && !next.revoked) {
+        setUsernameInput('');
+        setPasswordInput('');
+        onToast(
+          'success',
+          `Sesión iniciada como ${next.role === 'senior' ? 'SENIOR' : 'JUNIOR'}${
+            next.label ? ` (${next.label})` : ''
+          }.`
+        );
+      } else if (next.revoked) {
+        onToast('error', 'Esta cuenta está revocada por un administrador Senior.');
+      } else {
+        onToast('warning', 'Usuario o contraseña incorrectos.');
+      }
+    } catch (err) {
+      onToast('error', `Error al iniciar sesión: ${extractErrorMessage(err)}`);
+    } finally {
+      setValidating(false);
+    }
+  };
 
   const handleSaveKey = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -161,7 +275,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
       const next = await clearAccessKey();
       onIdentityChange(next);
       setCreatedBanner(null);
-      onToast('info', 'Clave de acceso eliminada de este equipo.');
+      onToast('info', 'Sesión cerrada en este equipo.');
     } catch (err) {
       onToast('error', extractErrorMessage(err));
     } finally {
@@ -182,7 +296,11 @@ export const AccessView: React.FC<AccessViewProps> = ({
         role: newRole,
         custom_key: newCustomKey.trim() || null,
       });
-      setUsers((prev) => [res.user, ...prev]);
+      setUsers((prev) => {
+        const pinned = prev.filter((u) => u.protected);
+        const rest = prev.filter((u) => !u.protected);
+        return [...pinned, res.user, ...rest];
+      });
       setCreatedBanner({
         label: res.user.label,
         role: res.user.role,
@@ -294,16 +412,18 @@ export const AccessView: React.FC<AccessViewProps> = ({
           <button
             type="button"
             onClick={loadAdminData}
-            disabled={loadingAdmin}
+            disabled={loadingAdmin || loadingUsage}
             className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#141821] hover:bg-[#1B202C] border border-[#1F2533] text-[12px] font-medium text-[#C9D1D9] transition-colors"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loadingAdmin ? 'animate-spin' : ''}`} />
-            <span>Actualizar lista</span>
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${loadingAdmin || loadingUsage ? 'animate-spin' : ''}`}
+            />
+            <span>Actualizar panel</span>
           </button>
         )}
       </div>
 
-      {/* Tarjeta de clave activa */}
+      {/* Tarjeta superior de autenticación: Acceso a RandyDesk */}
       <section className="bg-[#141821] border border-[#1F2533] rounded-2xl p-5 shadow-card space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -328,7 +448,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="text-[14.5px] font-semibold text-white">Clave de acceso activa</h2>
+                <h2 className="text-[14.5px] font-semibold text-white">Acceso a RandyDesk</h2>
                 <span
                   className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold border ${
                     identity?.is_senior
@@ -341,24 +461,24 @@ export const AccessView: React.FC<AccessViewProps> = ({
                   }`}
                 >
                   {identity?.revoked
-                    ? 'CLAVE REVOCADA'
+                    ? 'CUENTA REVOCADA'
                     : identity?.role === 'senior'
                     ? 'SENIOR'
                     : identity?.role === 'junior'
                     ? 'JUNIOR'
-                    : 'SIN CLAVE'}
+                    : 'SIN SESIÓN'}
                 </span>
               </div>
               <p className="text-[12px] text-[#8B949E] mt-0.5">
                 {identity?.authenticated && !identity?.revoked
                   ? `Sesión autenticada como "${identity.label || 'Operador'}". ${
                       identity.is_senior
-                        ? 'Tienes control total de usuarios y políticas globales.'
+                        ? 'Tienes control total de usuarios, cuotas y políticas globales.'
                         : 'Puedes controlar equipos autorizados según las políticas activas.'
                     }`
                   : identity?.revoked
-                  ? 'Esta clave fue revocada por un administrador Senior. Ingresa una clave válida.'
-                  : 'Ingresa tu clave personal para activar permisos Senior o Junior.'}
+                  ? 'Esta cuenta o clave fue revocada por un administrador Senior. Inicia sesión con una credencial válida.'
+                  : 'Inicia sesión con tu usuario y contraseña o usa tu clave directa para activar permisos Senior o Junior.'}
               </p>
             </div>
           </div>
@@ -368,44 +488,272 @@ export const AccessView: React.FC<AccessViewProps> = ({
               type="button"
               disabled={validating}
               onClick={handleClearKey}
-              className="h-8 px-3 rounded-lg bg-[#1B202C] hover:bg-[#EF4444]/15 border border-[#2A3347] hover:border-[#EF4444]/35 text-[12px] font-medium text-[#C9D1D9] hover:text-[#FCA5A5] transition-colors"
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#1B202C] hover:bg-[#EF4444]/15 border border-[#2A3347] hover:border-[#EF4444]/35 text-[12px] font-medium text-[#C9D1D9] hover:text-[#FCA5A5] transition-colors"
             >
-              Limpiar clave
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Cerrar sesión</span>
             </button>
           )}
         </div>
 
-        <form onSubmit={handleSaveKey} className="flex flex-wrap items-center gap-2.5">
-          <div className="relative flex-1 min-w-[260px]">
-            <input
-              type={showKey ? 'text' : 'password'}
-              value={keyInput}
-              onChange={(e) => setKeyInput(e.target.value)}
-              placeholder="Pega aquí tu clave de acceso RandyDesk..."
-              className="w-full h-10 pl-3.5 pr-10 rounded-lg bg-[#0B0D11] border border-[#1F2533] focus:border-[#2F81F7] font-mono text-[13px] text-white placeholder-[#6E7681] outline-none transition-colors"
-            />
+        {/* Selector de modo de acceso (Usuario y contraseña / Clave directa) */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center p-1 rounded-xl bg-[#0B0D11] border border-[#1F2533]">
             <button
               type="button"
-              onClick={() => setShowKey((v) => !v)}
-              title={showKey ? 'Ocultar clave' : 'Mostrar clave'}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-[#6E7681] hover:text-white"
+              onClick={() => setAuthTab('credentials')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium transition-all ${
+                authTab === 'credentials'
+                  ? 'bg-[#1B202C] text-white shadow-sm'
+                  : 'text-[#8B949E] hover:text-[#E6EDF3]'
+              }`}
             >
-              {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              <User className="w-3.5 h-3.5" />
+              <span>Usuario y contraseña</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAuthTab('key')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium transition-all ${
+                authTab === 'key'
+                  ? 'bg-[#1B202C] text-white shadow-sm'
+                  : 'text-[#8B949E] hover:text-[#E6EDF3]'
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>Clave directa</span>
             </button>
           </div>
-          <button
-            type="submit"
-            disabled={validating || !keyInput.trim()}
-            className="h-10 px-4 rounded-lg bg-[#2F81F7] hover:bg-[#3B8CFF] disabled:opacity-45 text-[13px] font-semibold text-white transition-colors"
+        </div>
+
+        {authTab === 'credentials' ? (
+          <form
+            onSubmit={handleLoginCredentials}
+            className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center"
           >
-            {validating ? 'Validando...' : 'Guardar y validar'}
-          </button>
-        </form>
+            <div className="md:col-span-5">
+              <input
+                type="text"
+                autoComplete="username"
+                value={usernameInput}
+                onChange={(e) => setUsernameInput(e.target.value)}
+                placeholder="Usuario (ej. administrador o nombre de Junior)"
+                className="w-full h-10 px-3.5 rounded-lg bg-[#0B0D11] border border-[#1F2533] focus:border-[#2F81F7] text-[13px] text-white placeholder-[#6E7681] outline-none transition-colors"
+              />
+            </div>
+            <div className="relative md:col-span-5">
+              <input
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="current-password"
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                placeholder="Contraseña"
+                className="w-full h-10 pl-3.5 pr-10 rounded-lg bg-[#0B0D11] border border-[#1F2533] focus:border-[#2F81F7] text-[13px] text-white placeholder-[#6E7681] outline-none transition-colors"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((v) => !v)}
+                title={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-[#6E7681] hover:text-white"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            <button
+              type="submit"
+              disabled={validating || !usernameInput.trim() || !passwordInput.trim()}
+              className="md:col-span-2 h-10 px-4 rounded-lg bg-[#2F81F7] hover:bg-[#3B8CFF] disabled:opacity-45 text-[13px] font-semibold text-white transition-colors"
+            >
+              {validating ? 'Iniciando...' : 'Iniciar sesión'}
+            </button>
+          </form>
+        ) : (
+          <form onSubmit={handleSaveKey} className="flex flex-wrap items-center gap-2.5">
+            <div className="relative flex-1 min-w-[260px]">
+              <input
+                type={showKey ? 'text' : 'password'}
+                value={keyInput}
+                onChange={(e) => setKeyInput(e.target.value)}
+                placeholder="Pega aquí tu clave de acceso RandyDesk..."
+                className="w-full h-10 pl-3.5 pr-10 rounded-lg bg-[#0B0D11] border border-[#1F2533] focus:border-[#2F81F7] font-mono text-[13px] text-white placeholder-[#6E7681] outline-none transition-colors"
+              />
+              <button
+                type="button"
+                onClick={() => setShowKey((v) => !v)}
+                title={showKey ? 'Ocultar clave' : 'Mostrar clave'}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-[#6E7681] hover:text-white"
+              >
+                {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            <button
+              type="submit"
+              disabled={validating || !keyInput.trim()}
+              className="h-10 px-4 rounded-lg bg-[#2F81F7] hover:bg-[#3B8CFF] disabled:opacity-45 text-[13px] font-semibold text-white transition-colors"
+            >
+              {validating ? 'Validando...' : 'Guardar y validar'}
+            </button>
+          </form>
+        )}
       </section>
 
       {/* Panel Senior completo */}
       {identity?.is_senior ? (
         <div className="space-y-5">
+          {/* Widget de consumo del servidor Cloudflare (Hoy UTC) */}
+          <section className="bg-[#141821] border border-[#1F2533] rounded-2xl p-5 shadow-card space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-[#2F81F7]/15 border border-[#2F81F7]/30 flex items-center justify-center text-[#79B8FF]">
+                  <Activity className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-[14px] font-semibold text-white">
+                    Consumo del servidor Cloudflare · Hoy UTC
+                  </h2>
+                  <p className="text-[11.5px] text-[#8B949E]">
+                    Cuota diaria gratuita de Workers y Durable Objects en tiempo real.
+                  </p>
+                </div>
+              </div>
+              {serverUsage && (
+                <span className="px-2.5 py-0.5 rounded-full bg-[#0B0D11] border border-[#1F2533] font-mono text-[11px] text-[#8B949E]">
+                  {serverUsage.day_utc} · {serverUsage.active_users} activos
+                </span>
+              )}
+            </div>
+
+            {serverUsage ? (
+              (() => {
+                const workerPct = calcUsagePercent(
+                  serverUsage.worker_requests_used,
+                  serverUsage.worker_requests_limit
+                );
+                const doPct = calcUsagePercent(
+                  serverUsage.do_requests_used,
+                  serverUsage.do_requests_limit
+                );
+                const workerTone = getQuotaTone(workerPct);
+                const doTone = getQuotaTone(doPct);
+
+                return (
+                  <>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                      {/* Barra 1: Peticiones Workers */}
+                      <div className="p-3.5 rounded-xl bg-[#0B0D11] border border-[#1F2533] space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[12.5px] font-medium text-[#E6EDF3]">
+                            Peticiones Workers (hoy)
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold border font-mono ${workerTone.badge}`}
+                          >
+                            {formatUsagePercent(workerPct)}
+                          </span>
+                        </div>
+                        <div className="h-2 w-full rounded-full bg-[#1B202C] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${workerTone.bar}`}
+                            style={{ width: `${workerPct}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                          <span className="font-mono text-[#8B949E]">
+                            {serverUsage.worker_requests_used.toLocaleString()} /{' '}
+                            {serverUsage.worker_requests_limit.toLocaleString()}
+                          </span>
+                          <span className={`font-semibold ${workerTone.remaining}`}>
+                            Quedan {serverUsage.worker_requests_remaining.toLocaleString()}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Barra 2: Durable Objects */}
+                      <div className="p-3.5 rounded-xl bg-[#0B0D11] border border-[#1F2533] space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[12.5px] font-medium text-[#E6EDF3]">
+                            Durable Objects (hoy)
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold border font-mono ${doTone.badge}`}
+                          >
+                            {formatUsagePercent(doPct)}
+                          </span>
+                        </div>
+                        <div className="h-2 w-full rounded-full bg-[#1B202C] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${doTone.bar}`}
+                            style={{ width: `${doPct}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                          <span className="font-mono text-[#8B949E]">
+                            {serverUsage.do_requests_used.toLocaleString()} /{' '}
+                            {serverUsage.do_requests_limit.toLocaleString()}
+                          </span>
+                          <span className={`font-semibold ${doTone.remaining}`}>
+                            Quedan {serverUsage.do_requests_remaining.toLocaleString()}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Tira inferior compacta con métricas clave */}
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11.5px]">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0B0D11] border border-[#1F2533] text-[#C9D1D9]">
+                        <Radio className="w-3.5 h-3.5 text-[#79B8FF]" />
+                        <span className="text-[#8B949E]">Sesiones Relay hoy:</span>
+                        <strong className="font-mono text-white">
+                          {serverUsage.sessions_today.toLocaleString()}
+                        </strong>
+                      </span>
+
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0B0D11] border border-[#1F2533] text-[#C9D1D9]">
+                        <HardDrive className="w-3.5 h-3.5 text-[#6EE7B7]" />
+                        <span className="text-[#8B949E]">Tráfico Relay hoy:</span>
+                        <strong className="font-mono text-white">
+                          {formatBytes(serverUsage.relay_bytes_today)}
+                        </strong>
+                        {serverUsage.bandwidth_unlimited && (
+                          <span className="ml-0.5 px-1.5 py-0.5 rounded bg-[#10B981]/15 border border-[#10B981]/30 text-[10px] font-semibold text-[#6EE7B7]">
+                            Ilimitado ($0/GB)
+                          </span>
+                        )}
+                      </span>
+
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0B0D11] border border-[#1F2533] text-[#C9D1D9]">
+                        <Clock className="w-3.5 h-3.5 text-[#FCD34D]" />
+                        <span className="text-[#8B949E]">Reinicio UTC:</span>
+                        <strong className="font-mono text-white">
+                          {formatResetCountdown(serverUsage.resets_in_secs)}
+                        </strong>
+                      </span>
+                    </div>
+                  </>
+                );
+              })()
+            ) : loadingUsage ? (
+              <div className="px-3.5 py-4 rounded-xl bg-[#0B0D11] border border-[#1F2533] text-[12px] text-[#8B949E]">
+                Consultando métricas de consumo en Cloudflare...
+              </div>
+            ) : (
+              <div className="px-3.5 py-3 rounded-xl bg-[#0B0D11] border border-[#1F2533] flex items-center justify-between gap-2 text-[12px] text-[#8B949E]">
+                <span>
+                  {usageError
+                    ? `No se pudieron obtener las métricas de consumo (${usageError}).`
+                    : 'Métricas de consumo no disponibles en este momento.'}
+                </span>
+                <button
+                  type="button"
+                  onClick={loadAdminData}
+                  className="text-[11.5px] font-medium text-[#79B8FF] hover:underline shrink-0"
+                >
+                  Reintentar
+                </button>
+              </div>
+            )}
+          </section>
+
           {/* Barra de creación de nuevas claves */}
           <section className="bg-[#141821] border border-[#1F2533] rounded-2xl p-5 shadow-card space-y-4">
             <div>
@@ -413,7 +761,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
                 Panel Senior — Emitir nueva clave
               </h2>
               <p className="text-[12px] text-[#8B949E]">
-                Crea credenciales individuales para operadores Junior o administradores Senior.
+                Crea credenciales individuales para operadores Junior o Senior. Podrán iniciar sesión con <span className="text-[#C9D1D9] font-medium">Nombre + Clave</span> o con su <span className="text-[#C9D1D9] font-medium">Clave directa</span>.
               </p>
             </div>
 
@@ -425,14 +773,14 @@ export const AccessView: React.FC<AccessViewProps> = ({
                 type="text"
                 value={newLabel}
                 onChange={(e) => setNewLabel(e.target.value)}
-                placeholder="Nombre (ej. Soporte Técnico 2)"
+                placeholder="Nombre de usuario (ej. Soporte Técnico 2)"
                 className="md:col-span-4 h-10 px-3 rounded-lg bg-[#0B0D11] border border-[#1F2533] focus:border-[#2F81F7] text-[13px] text-white placeholder-[#6E7681] outline-none"
               />
               <input
                 type="text"
                 value={newCustomKey}
                 onChange={(e) => setNewCustomKey(e.target.value)}
-                placeholder="Clave personalizada (opcional)"
+                placeholder="Clave / contraseña personalizada (opcional)"
                 className="md:col-span-4 h-10 px-3 rounded-lg bg-[#0B0D11] border border-[#1F2533] focus:border-[#2F81F7] font-mono text-[12.5px] text-white placeholder-[#6E7681] outline-none"
               />
               <select
@@ -528,7 +876,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
                           }`}
                         />
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="text-[13.5px] font-medium text-white">
                               {user.label}
                             </span>
@@ -541,6 +889,12 @@ export const AccessView: React.FC<AccessViewProps> = ({
                             >
                               {user.role.toUpperCase()}
                             </span>
+                            {user.protected && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#2F81F7]/20 text-[#79B8FF] border border-[#2F81F7]/45">
+                                <Lock className="w-2.5 h-2.5" />
+                                <span>PRINCIPAL · PROTEGIDO</span>
+                              </span>
+                            )}
                             {!user.active && (
                               <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#EF4444]/15 text-[#FCA5A5] border border-[#EF4444]/30">
                                 REVOCADA
@@ -554,70 +908,79 @@ export const AccessView: React.FC<AccessViewProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleToggleActive(user)}
-                          className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-[11.5px] font-medium transition-colors disabled:opacity-50 ${
-                            user.active
-                              ? 'bg-[#1B202C] hover:bg-[#F59E0B]/15 border-[#252D3D] hover:border-[#F59E0B]/40 text-[#E6EDF3] hover:text-[#FCD34D]'
-                              : 'bg-[#10B981]/15 hover:bg-[#10B981]/25 border-[#10B981]/35 text-[#6EE7B7]'
-                          }`}
-                        >
-                          {user.active ? (
-                            <>
-                              <UserX className="w-3.5 h-3.5" />
-                              <span>Revocar</span>
-                            </>
-                          ) : (
-                            <>
-                              <UserCheck className="w-3.5 h-3.5" />
-                              <span>Reactivar</span>
-                            </>
-                          )}
-                        </button>
-
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleSwitchRole(user)}
-                          className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#1B202C] hover:bg-[#232A3A] border border-[#252D3D] text-[11.5px] font-medium text-[#C9D1D9] hover:text-white transition-colors disabled:opacity-50"
-                        >
-                          <ArrowUpDown className="w-3 h-3" />
-                          <span>
-                            {user.role === 'senior' ? 'Pasar a Junior' : 'Pasar a Senior'}
-                          </span>
-                        </button>
-
-                        {confirmingDelete ? (
-                          <div className="inline-flex items-center gap-1 bg-[#EF4444]/15 border border-[#EF4444]/40 rounded-lg px-2 py-1">
-                            <span className="text-[11px] text-[#FCA5A5] mr-1">¿Eliminar?</span>
+                        {user.protected ? (
+                          <div className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0B0D11] border border-[#1F2533] text-[11.5px] font-medium text-[#8B949E]">
+                            <Lock className="w-3.5 h-3.5 text-[#79B8FF]" />
+                            <span>Cuenta protegida · No eliminable</span>
+                          </div>
+                        ) : (
+                          <>
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() => handleDeleteUser(user)}
-                              className="px-2 py-0.5 rounded bg-[#EF4444] text-white text-[11px] font-semibold"
+                              onClick={() => handleToggleActive(user)}
+                              className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-[11.5px] font-medium transition-colors disabled:opacity-50 ${
+                                user.active
+                                  ? 'bg-[#1B202C] hover:bg-[#F59E0B]/15 border-[#252D3D] hover:border-[#F59E0B]/40 text-[#E6EDF3] hover:text-[#FCD34D]'
+                                  : 'bg-[#10B981]/15 hover:bg-[#10B981]/25 border-[#10B981]/35 text-[#6EE7B7]'
+                              }`}
                             >
-                              Sí
+                              {user.active ? (
+                                <>
+                                  <UserX className="w-3.5 h-3.5" />
+                                  <span>Revocar</span>
+                                </>
+                              ) : (
+                                <>
+                                  <UserCheck className="w-3.5 h-3.5" />
+                                  <span>Reactivar</span>
+                                </>
+                              )}
                             </button>
+
                             <button
                               type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="px-1.5 py-0.5 rounded text-[#C9D1D9] text-[11px] hover:text-white"
+                              disabled={busy}
+                              onClick={() => handleSwitchRole(user)}
+                              className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#1B202C] hover:bg-[#232A3A] border border-[#252D3D] text-[11.5px] font-medium text-[#C9D1D9] hover:text-white transition-colors disabled:opacity-50"
                             >
-                              No
+                              <ArrowUpDown className="w-3 h-3" />
+                              <span>
+                                {user.role === 'senior' ? 'Pasar a Junior' : 'Pasar a Senior'}
+                              </span>
                             </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => setConfirmDeleteId(user.id)}
-                            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[#1B202C] hover:bg-[#EF4444]/15 border border-[#252D3D] hover:border-[#EF4444]/35 text-[11.5px] font-medium text-[#8B949E] hover:text-[#FCA5A5] transition-colors disabled:opacity-50"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>Eliminar</span>
-                          </button>
+
+                            {confirmingDelete ? (
+                              <div className="inline-flex items-center gap-1 bg-[#EF4444]/15 border border-[#EF4444]/40 rounded-lg px-2 py-1">
+                                <span className="text-[11px] text-[#FCA5A5] mr-1">¿Eliminar?</span>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => handleDeleteUser(user)}
+                                  className="px-2 py-0.5 rounded bg-[#EF4444] text-white text-[11px] font-semibold"
+                                >
+                                  Sí
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="px-1.5 py-0.5 rounded text-[#C9D1D9] text-[11px] hover:text-white"
+                                >
+                                  No
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setConfirmDeleteId(user.id)}
+                                className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[#1B202C] hover:bg-[#EF4444]/15 border border-[#252D3D] hover:border-[#EF4444]/35 text-[11.5px] font-medium text-[#8B949E] hover:text-[#FCA5A5] transition-colors disabled:opacity-50"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Eliminar</span>
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
@@ -676,7 +1039,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
             Panel de administración Senior restringido
           </h3>
           <p className="text-[12.5px] text-[#8B949E] max-w-[460px] mx-auto">
-            Valida una clave con rol <span className="text-[#79B8FF] font-semibold">SENIOR</span> en la tarjeta superior para emitir llaves, revocar accesos y configurar políticas globales del Relay.
+            Inicia sesión o valida una clave con rol <span className="text-[#79B8FF] font-semibold">SENIOR</span> en la tarjeta superior para ver el consumo del servidor, emitir llaves, revocar accesos y configurar políticas globales del Relay.
           </p>
         </section>
       )}

@@ -1,11 +1,13 @@
 /**
  * Servidor Rendezvous + Relay WebSocket zero-knowledge de RandyDesk en Cloudflare Workers.
  * Seguridad y Roles:
- * - `AccessControlDO` (SQLite): gestiona 2 roles (`senior` y `junior`) con hashes SHA-256.
+ * - `AccessControlDO` (SQLite): gestiona 2 roles (`senior` y `junior`), sesiones revocables (`sessions`)
+ *   y métricas diarias UTC (`usage_daily`), almacenando únicamente hashes SHA-256.
  *   - Sin clave: puede recibir soporte (`/ws/host/`), NO puede controlar otras PCs (`/ws/client/`).
  *   - `junior`: puede controlar máquinas mientras su clave esté activa (revocable en 1 clic).
  *   - `senior`: puede controlar máquinas + gestionar claves `junior`/`senior` vía `/api/admin/*`.
- *   - La clave maestra `SENIOR_MASTER_KEY` se guarda únicamente como secreto cifrado de Cloudflare.
+ *   - Las credenciales del Senior Principal (`SENIOR_USERNAME`, `SENIOR_PASSWORD` y `SENIOR_MASTER_KEY`
+ *     legada) se guardan únicamente como secretos cifrados de Cloudflare.
  * - `HostRegistryDO`: propiedad TOFU por `host_id` con gracia offline de 15 min.
  * - `BridgeSessionDO`: puente exclusivo 1:1 E2E (X25519 + ChaCha20).
  */
@@ -24,16 +26,165 @@ const RATE_WINDOW_MS = 60_000;
 const POLICY_CACHE_TTL_MS = 30_000;
 const KEY_CACHE_TTL_MS = 15_000;
 const MAX_KEY_CACHE_ENTRIES = 256;
+const DAILY_WORKER_LIMIT = 100_000;
+const DAILY_DO_LIMIT = 100_000;
+const USAGE_FLUSH_REQ_THRESHOLD = 10;
+const USAGE_FLUSH_INTERVAL_MS = 30_000;
+const BRIDGE_USAGE_FLUSH_BYTES = 5 * 1024 * 1024;
 const RATE_LIMITS = {
   status: 30,
   client: 20,
   host: 20,
   admin: 60,
   me: 30,
+  login: 10,
 };
 const ipRateBuckets = new Map();
 let policyCache = { value: null, expiresAt: 0 };
 const keyVerdictCache = new Map();
+let pendingUsage = {
+  dayUtc: "",
+  workerReqs: 0,
+  doReqs: 0,
+  sessions: 0,
+  relayBytes: 0,
+  lastFlushMs: 0,
+};
+let inFlightUsageFlush = null;
+
+/** Devuelve la fecha UTC actual en formato `YYYY-MM-DD`. */
+function currentUtcDay(nowMs = Date.now()) {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+/** Calcula los segundos restantes hasta el próximo reinicio diario `00:00:00 UTC`. */
+function secondsUntilNextUtcMidnight(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  const nextMidnightMs = Date.UTC(
+    d.getUTCFullYear(),
+    d.getUTCMonth(),
+    d.getUTCDate() + 1,
+    0,
+    0,
+    0,
+  );
+  return Math.max(0, Math.ceil((nextMidnightMs - nowMs) / 1000));
+}
+
+/** Lee las credenciales del Senior Principal desde los secretos de entorno de Cloudflare. */
+function getSeniorPrincipalConfig(env) {
+  const username = typeof env?.SENIOR_USERNAME === "string" ? env.SENIOR_USERNAME.trim() : "";
+  const password = typeof env?.SENIOR_PASSWORD === "string" ? env.SENIOR_PASSWORD.trim() : "";
+  return {
+    username,
+    password,
+    configured: username.length > 0 && password.length > 0,
+  };
+}
+
+/** Calcula el hash de versión del Senior Principal para invalidar sesiones si rotan los secretos. */
+async function computeMasterVersion(env) {
+  const cfg = getSeniorPrincipalConfig(env);
+  if (!cfg.configured) {
+    return "";
+  }
+  return sha256Hex(`master:${cfg.username.toLowerCase()}:${cfg.password}`);
+}
+
+/** Calcula el tamaño en bytes de un mensaje WebSocket binario o de texto. */
+function messageByteLength(message) {
+  if (typeof message === "string") {
+    return new TextEncoder().encode(message).byteLength;
+  }
+  if (message && typeof message.byteLength === "number") {
+    return message.byteLength;
+  }
+  return 0;
+}
+
+/** Vacía el búfer de métricas del isolate hacia `AccessControlDO` (en segundo plano o forzado). */
+async function flushPendingUsage(env, ctx, options = {}) {
+  const force = Boolean(options.force);
+  const awaitFlush = Boolean(options.awaitFlush);
+  const now = Date.now();
+  const hasPending =
+    pendingUsage.workerReqs > 0 ||
+    pendingUsage.doReqs > 0 ||
+    pendingUsage.sessions > 0 ||
+    pendingUsage.relayBytes > 0;
+  if (!hasPending) {
+    if (awaitFlush && inFlightUsageFlush) {
+      await inFlightUsageFlush;
+    }
+    return;
+  }
+  if (
+    !force &&
+    pendingUsage.workerReqs < USAGE_FLUSH_REQ_THRESHOLD &&
+    now - pendingUsage.lastFlushMs < USAGE_FLUSH_INTERVAL_MS
+  ) {
+    return;
+  }
+
+  const day = pendingUsage.dayUtc || currentUtcDay(now);
+  const delta = {
+    workerReqs: pendingUsage.workerReqs,
+    doReqs: pendingUsage.doReqs + 1,
+    sessions: pendingUsage.sessions,
+    relayBytes: pendingUsage.relayBytes,
+  };
+  pendingUsage = {
+    dayUtc: currentUtcDay(now),
+    workerReqs: 0,
+    doReqs: 0,
+    sessions: 0,
+    relayBytes: 0,
+    lastFlushMs: now,
+  };
+
+  const prev = inFlightUsageFlush;
+  const task = (async () => {
+    if (prev) {
+      await prev;
+    }
+    await env.ACCESS_DO.getByName("global").addUsage(day, delta);
+  })()
+    .catch(() => {
+      // No degradar el tráfico si falla la telemetría de uso.
+    })
+    .finally(() => {
+      if (inFlightUsageFlush === task) {
+        inFlightUsageFlush = null;
+      }
+    });
+  inFlightUsageFlush = task;
+  if (awaitFlush) {
+    await task;
+  } else if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(task);
+  }
+}
+
+/** Acumula peticiones del Worker/DO en el búfer del isolate y dispara flush al superar umbrales. */
+function recordUsage(env, ctx, workerDelta = 0, doDelta = 0) {
+  const now = Date.now();
+  const today = currentUtcDay(now);
+  if (pendingUsage.dayUtc && pendingUsage.dayUtc !== today) {
+    void flushPendingUsage(env, ctx, { force: true, awaitFlush: false });
+  }
+  if (!pendingUsage.dayUtc) {
+    pendingUsage.dayUtc = today;
+  }
+  pendingUsage.workerReqs += workerDelta;
+  pendingUsage.doReqs += doDelta;
+
+  if (
+    pendingUsage.workerReqs >= USAGE_FLUSH_REQ_THRESHOLD ||
+    now - pendingUsage.lastFlushMs >= USAGE_FLUSH_INTERVAL_MS
+  ) {
+    void flushPendingUsage(env, ctx, { force: false, awaitFlush: false });
+  }
+}
 
 /** Selecciona el `locationHint` de Durable Objects más cercano según el continente del request. */
 function pickLocationHint(request) {
@@ -85,6 +236,7 @@ async function getCachedPolicy(env, bypassCache = false) {
   if (!bypassCache && policyCache.value && policyCache.expiresAt > now) {
     return policyCache.value;
   }
+  pendingUsage.doReqs += 1;
   const policy = await env.ACCESS_DO.getByName("global").getPolicy();
   policyCache = { value: policy, expiresAt: now + POLICY_CACHE_TTL_MS };
   return policy;
@@ -201,7 +353,173 @@ export class AccessControlDO extends DurableObject {
           val TEXT NOT NULL
         )
       `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS sessions (
+          token_hash TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        )
+      `);
+      this.ctx.storage.sql.exec(`
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id)
+      `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS usage_daily (
+          day_utc TEXT PRIMARY KEY,
+          worker_requests INTEGER NOT NULL DEFAULT 0,
+          do_requests INTEGER NOT NULL DEFAULT 0,
+          sessions_opened INTEGER NOT NULL DEFAULT 0,
+          relay_bytes INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL
+        )
+      `);
     });
+  }
+
+  /** Devuelve el último timestamp de uso registrado para el Senior Principal (o `null`). */
+  async getMasterLastUsedAt() {
+    const rows = this.ctx.storage.sql
+      .exec("SELECT val FROM policy WHERE key = 'master_last_used_at' LIMIT 1")
+      .toArray();
+    if (rows.length === 0) {
+      return null;
+    }
+    const parsed = Number(rows[0].val);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+
+  /** Registra una sesión revocable por hash SHA-256 y devuelve la política actual. */
+  async createSession(tokenHash, userId) {
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO sessions (token_hash, user_id, created_at) VALUES (?, ?, ?)",
+      tokenHash,
+      userId,
+      now,
+    );
+    if (typeof userId === "string" && userId.startsWith("master_senior:")) {
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO policy (key, val) VALUES ('master_last_used_at', ?)",
+        String(now),
+      );
+    }
+    return this.getPolicy();
+  }
+
+  /** Elimina una sesión revocable específica por su hash SHA-256. */
+  async deleteSession(tokenHash) {
+    this.ctx.storage.sql.exec("DELETE FROM sessions WHERE token_hash = ?", tokenHash);
+    return true;
+  }
+
+  /** Autentica a un usuario registrado por nombre y hash SHA-256 de su clave, emitiendo token revocable. */
+  async loginUser(username, passwordHash) {
+    const rows = this.ctx.storage.sql
+      .exec(
+        "SELECT id, label, role, active FROM users WHERE LOWER(TRIM(label)) = LOWER(TRIM(?)) AND key_hash = ? LIMIT 1",
+        username,
+        passwordHash,
+      )
+      .toArray();
+    if (rows.length === 0) {
+      return { status: "invalid" };
+    }
+    const row = rows[0];
+    if (Number(row.active) === 0) {
+      return { status: "revoked" };
+    }
+    const now = Date.now();
+    const userId = String(row.id);
+    this.ctx.storage.sql.exec("UPDATE users SET last_used_at = ? WHERE id = ?", now, userId);
+
+    const token = `rd_sess_${randomHex(24)}`;
+    const tokenHash = await sha256Hex(token);
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO sessions (token_hash, user_id, created_at) VALUES (?, ?, ?)",
+      tokenHash,
+      userId,
+      now,
+    );
+    const policy = await this.getPolicy();
+    return {
+      status: "ok",
+      token,
+      user: {
+        id: userId,
+        label: String(row.label),
+        role: String(row.role),
+      },
+      policy,
+    };
+  }
+
+  /** Acumula métricas diarias UTC de uso del servidor en la tabla `usage_daily`. */
+  async addUsage(dayUtc, delta) {
+    const day =
+      typeof dayUtc === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dayUtc)
+        ? dayUtc
+        : currentUtcDay();
+    const wReqs = Math.max(0, Math.trunc(Number(delta?.workerReqs) || 0));
+    const dReqs = Math.max(0, Math.trunc(Number(delta?.doReqs) || 0));
+    const sess = Math.max(0, Math.trunc(Number(delta?.sessions) || 0));
+    const bytes = Math.max(0, Math.trunc(Number(delta?.relayBytes) || 0));
+    if (wReqs === 0 && dReqs === 0 && sess === 0 && bytes === 0) {
+      return;
+    }
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO usage_daily (day_utc, worker_requests, do_requests, sessions_opened, relay_bytes, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(day_utc) DO UPDATE SET
+         worker_requests = worker_requests + excluded.worker_requests,
+         do_requests = do_requests + excluded.do_requests,
+         sessions_opened = sessions_opened + excluded.sessions_opened,
+         relay_bytes = relay_bytes + excluded.relay_bytes,
+         updated_at = excluded.updated_at`,
+      day,
+      wReqs,
+      dReqs,
+      sess,
+      bytes,
+      now,
+    );
+  }
+
+  /** Devuelve las métricas diarias UTC acumuladas y el conteo total de usuarios activos. */
+  async getUsage(dayUtc, hasSeniorPrincipal = false) {
+    const day =
+      typeof dayUtc === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dayUtc)
+        ? dayUtc
+        : currentUtcDay();
+    const rows = this.ctx.storage.sql
+      .exec(
+        "SELECT worker_requests, do_requests, sessions_opened, relay_bytes FROM usage_daily WHERE day_utc = ? LIMIT 1",
+        day,
+      )
+      .toArray();
+    const activeRows = this.ctx.storage.sql
+      .exec("SELECT COUNT(*) AS cnt FROM users WHERE active = 1")
+      .toArray();
+    const row = rows[0] || {};
+    const dbActive = Number(activeRows[0]?.cnt) || 0;
+    const workerUsed = Math.max(0, Number(row.worker_requests) || 0);
+    const doUsed = Math.max(0, Number(row.do_requests) || 0);
+    const sessionsToday = Math.max(0, Number(row.sessions_opened) || 0);
+    const relayBytesToday = Math.max(0, Number(row.relay_bytes) || 0);
+    return {
+      day_utc: day,
+      resets_in_secs: secondsUntilNextUtcMidnight(),
+      worker_requests_used: workerUsed,
+      worker_requests_limit: DAILY_WORKER_LIMIT,
+      worker_requests_remaining: Math.max(0, DAILY_WORKER_LIMIT - workerUsed),
+      do_requests_used: doUsed,
+      do_requests_limit: DAILY_DO_LIMIT,
+      do_requests_remaining: Math.max(0, DAILY_DO_LIMIT - doUsed),
+      sessions_today: sessionsToday,
+      relay_bytes_today: relayBytesToday,
+      active_users: dbActive + (hasSeniorPrincipal ? 1 : 0),
+      bandwidth_unlimited: true,
+    };
   }
 
   /** Devuelve las banderas de política de acceso actuales (con valores seguros por defecto). */
@@ -241,40 +559,102 @@ export class AccessControlDO extends DurableObject {
     return this.getPolicy();
   }
 
-  /** Verifica un `keyHash` SHA-256 contra SQLite y actualiza `last_used_at` si está activo. */
-  async verifyKeyHash(keyHash) {
+  /** Verifica un `keyHash` SHA-256 contra claves directas (`users`) y sesiones revocables (`sessions`). */
+  async verifyKeyHash(keyHash, masterVer = "", masterLabel = "") {
     const rows = this.ctx.storage.sql
       .exec(
         "SELECT id, label, role, active FROM users WHERE key_hash = ? LIMIT 1",
         keyHash,
       )
       .toArray();
-    if (rows.length === 0) {
-      return { authenticated: false, revoked: false, role: null, label: null, user_id: null };
-    }
-    const row = rows[0];
-    const active = Number(row.active) === 1;
-    if (!active) {
+    if (rows.length > 0) {
+      const row = rows[0];
+      const active = Number(row.active) === 1;
+      if (!active) {
+        return {
+          authenticated: false,
+          revoked: true,
+          role: null,
+          label: String(row.label),
+          user_id: String(row.id),
+        };
+      }
+      const now = Date.now();
+      this.ctx.storage.sql.exec(
+        "UPDATE users SET last_used_at = ? WHERE id = ?",
+        now,
+        String(row.id),
+      );
       return {
-        authenticated: false,
-        revoked: true,
-        role: null,
+        authenticated: true,
+        revoked: false,
+        role: String(row.role),
         label: String(row.label),
         user_id: String(row.id),
       };
     }
-    const now = Date.now();
+
+    const sessRows = this.ctx.storage.sql
+      .exec("SELECT user_id FROM sessions WHERE token_hash = ? LIMIT 1", keyHash)
+      .toArray();
+    if (sessRows.length === 0) {
+      return { authenticated: false, revoked: false, role: null, label: null, user_id: null };
+    }
+
+    const sessUserId = String(sessRows[0].user_id);
+    if (sessUserId.startsWith("master_senior:")) {
+      const expected =
+        typeof masterVer === "string" && masterVer.length > 0 ? `master_senior:${masterVer}` : "";
+      if (!expected || !constantTimeEqual(sessUserId, expected)) {
+        this.ctx.storage.sql.exec("DELETE FROM sessions WHERE token_hash = ?", keyHash);
+        return { authenticated: false, revoked: false, role: null, label: null, user_id: null };
+      }
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO policy (key, val) VALUES ('master_last_used_at', ?)",
+        String(Date.now()),
+      );
+      return {
+        authenticated: true,
+        revoked: false,
+        role: "senior",
+        label:
+          typeof masterLabel === "string" && masterLabel.trim().length > 0
+            ? masterLabel.trim()
+            : "Senior Principal",
+        user_id: "master_senior",
+      };
+    }
+
+    const userRows = this.ctx.storage.sql
+      .exec("SELECT id, label, role, active FROM users WHERE id = ? LIMIT 1", sessUserId)
+      .toArray();
+    if (userRows.length === 0) {
+      this.ctx.storage.sql.exec("DELETE FROM sessions WHERE token_hash = ?", keyHash);
+      return { authenticated: false, revoked: false, role: null, label: null, user_id: null };
+    }
+
+    const userRow = userRows[0];
+    if (Number(userRow.active) === 0) {
+      return {
+        authenticated: false,
+        revoked: true,
+        role: null,
+        label: String(userRow.label),
+        user_id: String(userRow.id),
+      };
+    }
+
     this.ctx.storage.sql.exec(
       "UPDATE users SET last_used_at = ? WHERE id = ?",
-      now,
-      String(row.id),
+      Date.now(),
+      String(userRow.id),
     );
     return {
       authenticated: true,
       revoked: false,
-      role: String(row.role),
-      label: String(row.label),
-      user_id: String(row.id),
+      role: String(userRow.role),
+      label: String(userRow.label),
+      user_id: String(userRow.id),
     };
   }
 
@@ -290,6 +670,7 @@ export class AccessControlDO extends DurableObject {
       label: String(r.label),
       role: String(r.role),
       active: Number(r.active) === 1,
+      protected: false,
       created_at: Number(r.created_at) || 0,
       last_used_at: r.last_used_at === null ? null : Number(r.last_used_at),
     }));
@@ -340,6 +721,7 @@ export class AccessControlDO extends DurableObject {
         label,
         role,
         active: true,
+        protected: false,
         created_at: now,
         last_used_at: null,
       },
@@ -349,6 +731,9 @@ export class AccessControlDO extends DurableObject {
 
   /** Actualiza estado activo (revocar/reactivar), rol o etiqueta de un usuario existente. */
   async updateUser(id, patch) {
+    if (id === "master_senior") {
+      return null;
+    }
     const existing = this.ctx.storage.sql
       .exec(
         "SELECT id, label, role, active, created_at, last_used_at FROM users WHERE id = ? LIMIT 1",
@@ -377,24 +762,32 @@ export class AccessControlDO extends DurableObject {
       nextActive,
       id,
     );
+    if (nextActive === 0) {
+      this.ctx.storage.sql.exec("DELETE FROM sessions WHERE user_id = ?", id);
+    }
     return {
       id: String(cur.id),
       label: nextLabel,
       role: nextRole,
       active: nextActive === 1,
+      protected: false,
       created_at: Number(cur.created_at) || 0,
       last_used_at: cur.last_used_at === null ? null : Number(cur.last_used_at),
     };
   }
 
-  /** Elimina permanentemente una clave de usuario. */
+  /** Elimina permanentemente una clave de usuario y revoca todas sus sesiones activas. */
   async deleteUser(id) {
+    if (id === "master_senior") {
+      return false;
+    }
     const existing = this.ctx.storage.sql
       .exec("SELECT id FROM users WHERE id = ? LIMIT 1", id)
       .toArray();
     if (existing.length === 0) {
       return false;
     }
+    this.ctx.storage.sql.exec("DELETE FROM sessions WHERE user_id = ?", id);
     this.ctx.storage.sql.exec("DELETE FROM users WHERE id = ?", id);
     return true;
   }
@@ -417,6 +810,7 @@ async function resolveAccessIdentity(request, env, options = {}) {
     };
   }
 
+  const principal = getSeniorPrincipalConfig(env);
   const masterSecret = typeof env.SENIOR_MASTER_KEY === "string" ? env.SENIOR_MASTER_KEY.trim() : "";
   if (masterSecret.length > 0) {
     const [inHash, masterHash] = await Promise.all([sha256Hex(rawKey), sha256Hex(masterSecret)]);
@@ -425,7 +819,7 @@ async function resolveAccessIdentity(request, env, options = {}) {
         authenticated: true,
         revoked: false,
         role: "senior",
-        label: "Senior Principal",
+        label: principal.username || "Senior Principal",
         is_master: true,
         policy,
       };
@@ -442,13 +836,19 @@ async function resolveAccessIdentity(request, env, options = {}) {
         revoked: cached.verdict.revoked,
         role: cached.verdict.role,
         label: cached.verdict.label,
-        is_master: false,
+        is_master: cached.verdict.user_id === "master_senior",
         policy,
       };
     }
   }
 
-  const verdict = await env.ACCESS_DO.getByName("global").verifyKeyHash(keyHash);
+  const masterVer = await computeMasterVersion(env);
+  pendingUsage.doReqs += 1;
+  const verdict = await env.ACCESS_DO.getByName("global").verifyKeyHash(
+    keyHash,
+    masterVer,
+    principal.username,
+  );
   if (keyVerdictCache.size >= MAX_KEY_CACHE_ENTRIES) {
     for (const [k, v] of keyVerdictCache) {
       if (v.expiresAt <= now) {
@@ -466,7 +866,7 @@ async function resolveAccessIdentity(request, env, options = {}) {
     revoked: verdict.revoked,
     role: verdict.role,
     label: verdict.label,
-    is_master: false,
+    is_master: verdict.user_id === "master_senior",
     policy,
   };
 }
@@ -600,7 +1000,38 @@ export class HostRegistryDO extends DurableObject {
 export class BridgeSessionDO extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.sessionBytes = 0;
+    this.sessionMsgs = 0;
+    this.sessionCounted = false;
+    this.sessionBridged = false;
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("PING", "PONG"));
+  }
+
+  /** Envía el tráfico y mensajes acumulados del puente hacia `AccessControlDO.addUsage`. */
+  async flushBridgeUsage(isClosing = false) {
+    const bytes = this.sessionBytes;
+    const msgs = this.sessionMsgs;
+    const countSession = !this.sessionCounted && (this.sessionBridged || msgs > 0);
+    if (bytes === 0 && msgs === 0 && !countSession) {
+      return;
+    }
+    this.sessionBytes = 0;
+    this.sessionMsgs = 0;
+    if (countSession) {
+      this.sessionCounted = true;
+    }
+    const doReqs =
+      msgs > 0 ? Math.max(1, Math.ceil(msgs / 20)) : isClosing && countSession ? 1 : 0;
+    try {
+      await this.env.ACCESS_DO.getByName("global").addUsage(currentUtcDay(), {
+        workerReqs: 0,
+        doReqs,
+        sessions: countSession ? 1 : 0,
+        relayBytes: bytes,
+      });
+    } catch {
+      // No interrumpir la sesión Relay si falla el registro de métricas.
+    }
   }
 
   async fetch(request) {
@@ -658,6 +1089,7 @@ export class BridgeSessionDO extends DurableObject {
       const client = pair[0];
       const server = pair[1];
       this.ctx.acceptWebSocket(server, ["bridge"]);
+      this.sessionBridged = true;
       await this.ctx.storage.deleteAlarm();
 
       for (const peer of clients) {
@@ -704,6 +1136,17 @@ export class BridgeSessionDO extends DurableObject {
       return;
     }
 
+    this.sessionMsgs += 1;
+    this.sessionBytes += messageByteLength(message);
+    if (this.sessionBytes >= BRIDGE_USAGE_FLUSH_BYTES) {
+      const flushTask = this.flushBridgeUsage(false);
+      if (typeof this.ctx.waitUntil === "function") {
+        this.ctx.waitUntil(flushTask);
+      } else {
+        void flushTask;
+      }
+    }
+
     for (const peer of peers) {
       if (peer.readyState !== WS_OPEN) {
         continue;
@@ -720,6 +1163,7 @@ export class BridgeSessionDO extends DurableObject {
   async webSocketClose(ws) {
     const tags = this.ctx.getTags(ws);
     const peerTag = tags.includes("client") ? "bridge" : "client";
+    await this.flushBridgeUsage(true);
     await this.ctx.storage.deleteAlarm();
     for (const peer of this.ctx.getWebSockets(peerTag)) {
       safeClose(peer, "peer closed");
@@ -755,8 +1199,126 @@ function parseStatusIds(rawParam) {
   return out;
 }
 
+/** Atiende `POST /api/login` con usuario + contraseña y emite una sesión revocable `rd_sess_*`. */
+async function handleLogin(request, env, clientIp) {
+  if (!checkRateLimit("login", clientIp)) {
+    return Response.json(
+      { error: "Demasiados intentos de inicio de sesión. Espera un minuto." },
+      { status: 429, headers: { "Retry-After": "60", "Cache-Control": "no-store" } },
+    );
+  }
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json(
+      { error: "JSON inválido" },
+      { status: 400, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  const username = typeof body?.username === "string" ? body.username.trim() : "";
+  const password = typeof body?.password === "string" ? body.password.trim() : "";
+  if (!username || !password) {
+    return Response.json(
+      { error: "Debes ingresar usuario y contraseña." },
+      { status: 400, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  const accessStub = env.ACCESS_DO.getByName("global");
+  const principal = getSeniorPrincipalConfig(env);
+  if (principal.configured) {
+    const [inUserHash, seniorUserHash, inPassHash, seniorPassHash] = await Promise.all([
+      sha256Hex(username.toLowerCase()),
+      sha256Hex(principal.username.toLowerCase()),
+      sha256Hex(password),
+      sha256Hex(principal.password),
+    ]);
+    const userMatches = constantTimeEqual(inUserHash, seniorUserHash);
+    const passMatches = constantTimeEqual(inPassHash, seniorPassHash);
+    if (userMatches && passMatches) {
+      const masterVer = await computeMasterVersion(env);
+      const token = `rd_sess_${randomHex(24)}`;
+      const tokenHash = await sha256Hex(token);
+      pendingUsage.doReqs += 1;
+      const policy = await accessStub.createSession(tokenHash, `master_senior:${masterVer}`);
+      return Response.json(
+        {
+          token,
+          identity: {
+            authenticated: true,
+            revoked: false,
+            role: "senior",
+            label: principal.username,
+            can_control: true,
+            is_senior: true,
+            require_client_auth: policy.require_client_auth,
+            require_host_auth: policy.require_host_auth,
+          },
+        },
+        { status: 200, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+  }
+
+  const passHash = await sha256Hex(password);
+  pendingUsage.doReqs += 1;
+  const loginResult = await accessStub.loginUser(username, passHash);
+  if (loginResult.status === "revoked") {
+    return Response.json(
+      { error: "Tu cuenta fue revocada por un Senior." },
+      { status: 403, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+  if (loginResult.status === "ok") {
+    const role = loginResult.user.role;
+    return Response.json(
+      {
+        token: loginResult.token,
+        identity: {
+          authenticated: true,
+          revoked: false,
+          role,
+          label: loginResult.user.label,
+          can_control:
+            !loginResult.policy.require_client_auth || role === "senior" || role === "junior",
+          is_senior: role === "senior",
+          require_client_auth: loginResult.policy.require_client_auth,
+          require_host_auth: loginResult.policy.require_host_auth,
+        },
+      },
+      { status: 200, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  return Response.json(
+    { error: "Usuario o contraseña incorrectos" },
+    { status: 401, headers: { "Cache-Control": "no-store" } },
+  );
+}
+
+/** Atiende `POST /api/logout`, revocando el token de sesión enviado en `X-RandyDesk-Access-Key`. */
+async function handleLogout(request, env, clientIp) {
+  if (!checkRateLimit("me", clientIp)) {
+    return Response.json(
+      { error: "Demasiadas peticiones" },
+      { status: 429, headers: { "Retry-After": "60", "Cache-Control": "no-store" } },
+    );
+  }
+  const rawKey = (request.headers.get("X-RandyDesk-Access-Key") || "").trim();
+  if (rawKey.length > 0) {
+    const tokenHash = await sha256Hex(rawKey);
+    pendingUsage.doReqs += 1;
+    await env.ACCESS_DO.getByName("global").deleteSession(tokenHash);
+    invalidateAccessCaches();
+  }
+  return Response.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+}
+
 /** Atiende las rutas administrativas `/api/admin/*` exclusivas para el rol `senior`. */
-async function handleAdminRoutes(request, url, env, clientIp) {
+async function handleAdminRoutes(request, url, env, ctx, clientIp) {
   if (!checkRateLimit("admin", clientIp)) {
     return Response.json(
       { error: "Demasiadas peticiones administrativas" },
@@ -774,8 +1336,43 @@ async function handleAdminRoutes(request, url, env, clientIp) {
 
   const accessStub = env.ACCESS_DO.getByName("global");
 
-  if (url.pathname === "/api/admin/users" && request.method === "GET") {
-    const [users, policy] = await Promise.all([accessStub.listUsers(), accessStub.getPolicy()]);
+  if (
+    (url.pathname === "/api/admin/usage" || url.pathname === "/api/admin/usage/") &&
+    request.method === "GET"
+  ) {
+    pendingUsage.doReqs += 1;
+    await flushPendingUsage(env, ctx, { force: true, awaitFlush: true });
+    const principal = getSeniorPrincipalConfig(env);
+    const usage = await accessStub.getUsage(currentUtcDay(), principal.username.length > 0);
+    return Response.json(usage, { headers: { "Cache-Control": "no-store" } });
+  }
+
+  if (
+    (url.pathname === "/api/admin/users" || url.pathname === "/api/admin/users/") &&
+    request.method === "GET"
+  ) {
+    const principal = getSeniorPrincipalConfig(env);
+    pendingUsage.doReqs += principal.username.length > 0 ? 3 : 2;
+    const [dbUsers, policy, masterLastUsedAt] = await Promise.all([
+      accessStub.listUsers(),
+      accessStub.getPolicy(),
+      principal.username.length > 0 ? accessStub.getMasterLastUsedAt() : Promise.resolve(null),
+    ]);
+    const users =
+      principal.username.length > 0
+        ? [
+            {
+              id: "master_senior",
+              label: principal.username,
+              role: "senior",
+              active: true,
+              protected: true,
+              created_at: 0,
+              last_used_at: masterLastUsedAt,
+            },
+            ...dbUsers,
+          ]
+        : dbUsers;
     return Response.json({ users, policy }, { headers: { "Cache-Control": "no-store" } });
   }
 
@@ -786,6 +1383,7 @@ async function handleAdminRoutes(request, url, env, clientIp) {
     } catch {
       return Response.json({ error: "JSON inválido" }, { status: 400 });
     }
+    pendingUsage.doReqs += 1;
     const created = await accessStub.createUser(body?.label, body?.role, body?.custom_key);
     if (created.error) {
       return Response.json({ error: created.error }, { status: 400 });
@@ -800,12 +1398,22 @@ async function handleAdminRoutes(request, url, env, clientIp) {
       return Response.json({ error: "ID de usuario inválido" }, { status: 400 });
     }
     if (request.method === "PATCH") {
+      if (userId === "master_senior") {
+        return Response.json(
+          {
+            error:
+              "La cuenta Senior Principal está protegida y no puede modificarse ni eliminarse.",
+          },
+          { status: 403, headers: { "Cache-Control": "no-store" } },
+        );
+      }
       let body = {};
       try {
         body = await request.json();
       } catch {
         return Response.json({ error: "JSON inválido" }, { status: 400 });
       }
+      pendingUsage.doReqs += 1;
       const updated = await accessStub.updateUser(userId, body);
       if (!updated) {
         return Response.json({ error: "Usuario no encontrado" }, { status: 404 });
@@ -814,6 +1422,16 @@ async function handleAdminRoutes(request, url, env, clientIp) {
       return Response.json({ user: updated }, { headers: { "Cache-Control": "no-store" } });
     }
     if (request.method === "DELETE") {
+      if (userId === "master_senior") {
+        return Response.json(
+          {
+            error:
+              "La cuenta Senior Principal está protegida y no puede modificarse ni eliminarse.",
+          },
+          { status: 403, headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      pendingUsage.doReqs += 1;
       const deleted = await accessStub.deleteUser(userId);
       if (!deleted) {
         return Response.json({ error: "Usuario no encontrado" }, { status: 404 });
@@ -831,6 +1449,7 @@ async function handleAdminRoutes(request, url, env, clientIp) {
     } catch {
       return Response.json({ error: "JSON inválido" }, { status: 400 });
     }
+    pendingUsage.doReqs += 1;
     const policy = await accessStub.setPolicy(body);
     invalidateAccessCaches();
     return Response.json({ policy }, { headers: { "Cache-Control": "no-store" } });
@@ -840,13 +1459,29 @@ async function handleAdminRoutes(request, url, env, clientIp) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
     const isWs = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
 
+    recordUsage(env, ctx, 1, 0);
+
+    if (!isWs && (url.pathname === "/api/login" || url.pathname === "/api/login/")) {
+      if (request.method !== "POST") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      return handleLogin(request, env, clientIp);
+    }
+
+    if (!isWs && (url.pathname === "/api/logout" || url.pathname === "/api/logout/")) {
+      if (request.method !== "POST") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      return handleLogout(request, env, clientIp);
+    }
+
     if (!isWs && url.pathname.startsWith("/api/admin/")) {
-      return handleAdminRoutes(request, url, env, clientIp);
+      return handleAdminRoutes(request, url, env, ctx, clientIp);
     }
 
     if (request.method !== "GET" && request.method !== "HEAD") {
@@ -896,6 +1531,7 @@ export default {
           );
         }
         const ids = parseStatusIds(url.searchParams.get("ids") || "");
+        pendingUsage.doReqs += ids.length;
         const checks = await Promise.all(
           ids.map(async (id) => {
             const online = await getHostStub(env, id, null).isOnline();
@@ -930,6 +1566,7 @@ export default {
       if (!SAFE_ID_RE.test(hostId)) {
         return new Response("Invalid host ID", { status: 400 });
       }
+      pendingUsage.doReqs += 1;
       const locationHint = pickLocationHint(request);
       return getHostStub(env, hostId, locationHint).fetch(request);
     }
@@ -962,6 +1599,7 @@ export default {
         return new Response("Invalid target ID", { status: 400 });
       }
       const sessionId = randomHex(16);
+      pendingUsage.doReqs += 2;
       const locationHint = pickLocationHint(request);
       const internalUrl = `https://bridge.internal/client?target=${encodeURIComponent(targetId)}&session=${sessionId}`;
       return getBridgeStub(env, sessionId, locationHint).fetch(new Request(internalUrl, request));
@@ -972,6 +1610,7 @@ export default {
       if (!SAFE_ID_RE.test(sessionId)) {
         return new Response("Invalid session ID", { status: 400 });
       }
+      pendingUsage.doReqs += 1;
       return getBridgeStub(env, sessionId, null).fetch(
         new Request("https://bridge.internal/bridge", request),
       );
