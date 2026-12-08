@@ -583,6 +583,7 @@ async fn run_session_loops(
     let mut clip_ticker = tokio::time::interval(Duration::from_millis(350));
     clip_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut file_mgr = crate::files::HostFileManager::new();
+    let mut input_block = crate::input_block::RemoteInputBlockGuard::new();
 
     loop {
         tokio::select! {
@@ -643,6 +644,9 @@ async fn run_session_loops(
                     }
                     Ok(ClientMsg::P2pPunch { .. }) => {
                         // Sesion ya establecida directamente por QUIC; no requiere punch.
+                    }
+                    Ok(ClientMsg::SetBlockRemoteInput(blocked)) => {
+                        input_block.set_enabled(blocked);
                     }
                     Ok(other) => {
                         if let Some(unhandled) = file_mgr.handle_client_msg(other, file_tx) {

@@ -704,6 +704,7 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
     idle_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_client_activity = Instant::now();
     let mut file_mgr = crate::files::HostFileManager::new();
+    let mut input_block = crate::input_block::RemoteInputBlockGuard::new();
 
     let session_res: Result<()> = loop {
         tokio::select! {
@@ -774,6 +775,9 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
                                     }
                                 });
                             }
+                        }
+                        Ok(ClientMsg::SetBlockRemoteInput(blocked)) => {
+                            input_block.set_enabled(blocked);
                         }
                         Ok(other) => {
                             if let Some(unhandled) = file_mgr.handle_client_msg(other, &file_tx) {

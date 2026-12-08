@@ -8,6 +8,7 @@ pub mod files;
 pub mod h264_codec;
 pub mod h264_hw;
 pub mod input;
+pub mod input_block;
 pub mod power;
 pub mod relay_agent;
 pub mod session;

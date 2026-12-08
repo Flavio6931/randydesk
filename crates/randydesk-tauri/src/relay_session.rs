@@ -187,6 +187,9 @@ pub async fn run_relay_session(
     if !req.audio_enabled {
         send_e2e(&mut ws, &mut cipher, &ClientMsg::SetAudioEnabled(false)).await?;
     }
+    if req.block_remote_input {
+        send_e2e(&mut ws, &mut cipher, &ClientMsg::SetBlockRemoteInput(true)).await?;
+    }
 
     record_recent_host(
         &req.original_address,
@@ -290,6 +293,14 @@ pub async fn run_relay_session(
                         req.h264_passthrough = enabled;
                         h264_passthrough.store(enabled, Ordering::Relaxed);
                         let _ = out_tx.send(OutboundClientItem::Client(ClientMsg::RequestKeyframe)).await;
+                    }
+                    Some(SessionCmd::SetBlockRemoteInput(blocked)) => {
+                        req.block_remote_input = blocked;
+                        let _ = out_tx
+                            .send(OutboundClientItem::Client(ClientMsg::SetBlockRemoteInput(
+                                blocked,
+                            )))
+                            .await;
                     }
                     Some(SessionCmd::LockWorkStation) => {
                         let _ = out_tx.send(OutboundClientItem::Client(ClientMsg::LockWorkStation)).await;

@@ -765,6 +765,15 @@ export async function setKeyboardCapture(
   return invoke<void>('set_keyboard_capture', { sessionId, enabled });
 }
 
+/** Bloquea o desbloquea el teclado y ratón físico del equipo remoto durante la sesión. */
+export async function setBlockRemoteInput(
+  sessionId: string,
+  enabled: boolean
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('set_block_remote_input', { sessionId, enabled });
+}
+
 export async function listRemoteFiles(
   sessionId: string,
   path: string

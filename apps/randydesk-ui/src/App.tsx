@@ -416,6 +416,7 @@ export const App: React.FC = () => {
                 hostInfo={hostInfo}
                 installStatus={installStatus}
                 settings={settings}
+                isSenior={Boolean(identity?.is_senior)}
                 onRefreshAll={refreshAll}
                 onToast={addToast}
               />

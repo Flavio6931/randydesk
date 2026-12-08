@@ -589,6 +589,7 @@ pub fn open_session(
         monitor_index: 0,
         audio_enabled: true,
         h264_passthrough: h264_passthrough.unwrap_or(false),
+        block_remote_input: false,
     };
 
     let session_id = state.sessions.open_session(req, title, on_frame)?;
@@ -632,6 +633,16 @@ pub fn set_keyboard_capture(
         hook.deactivate_for_session(&session_id);
     }
     Ok(())
+}
+
+/// Bloquea o desbloquea el teclado y ratón físico del equipo remoto (permite seguir operando desde aquí).
+#[tauri::command]
+pub fn set_block_remote_input(
+    state: State<'_, AppState>,
+    session_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    state.sessions.set_block_remote_input(&session_id, enabled)
 }
 
 /// Devuelve el estado y métricas vivas de una sesión remota.

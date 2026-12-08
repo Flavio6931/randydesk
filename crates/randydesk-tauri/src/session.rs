@@ -48,6 +48,7 @@ pub struct ConnectRequest {
     pub monitor_index: u8,
     pub audio_enabled: bool,
     pub h264_passthrough: bool,
+    pub block_remote_input: bool,
 }
 
 /// Comandos internos enviados desde los handlers IPC hacia el supervisor de sesión.
@@ -58,6 +59,7 @@ pub enum SessionCmd {
     SelectMonitor(u8),
     SetAudioEnabled(bool),
     SetH264Passthrough(bool),
+    SetBlockRemoteInput(bool),
     LockWorkStation,
     SendSas,
     RequestKeyframe,
@@ -350,6 +352,13 @@ impl SessionManager {
         };
         let _ = tx.try_send(SessionCmd::SetH264Passthrough(enabled));
         Ok(())
+    }
+
+    /// Bloquea o desbloquea el teclado y ratón físico del equipo remoto durante la sesión activa.
+    pub fn set_block_remote_input(&self, session_id: &str, enabled: bool) -> Result<(), String> {
+        let tx = self.cmd_sender(session_id)?;
+        tx.try_send(SessionCmd::SetBlockRemoteInput(enabled))
+            .map_err(|_| "No se pudo enviar la orden de bloqueo a la sesión activa".to_string())
     }
 
     /// Ejecuta una acción especial remota (`sas`, `lock`, `taskmgr`, `win`, `keyframe`, `clipboard_*`).
@@ -764,6 +773,7 @@ async fn session_supervisor(
                     continue;
                 }
                 attempt += 1;
+                req.block_remote_input = false;
                 let backoff_ms: u64 = match attempt {
                     1 => 500,
                     2 => 1_500,
@@ -1136,6 +1146,9 @@ async fn run_single_session(
     if !req.audio_enabled {
         write_msg(&mut ctrl_send, &ClientMsg::SetAudioEnabled(false)).await?;
     }
+    if req.block_remote_input {
+        write_msg(&mut ctrl_send, &ClientMsg::SetBlockRemoteInput(true)).await?;
+    }
 
     let video_recv = conn
         .accept_uni()
@@ -1209,6 +1222,10 @@ async fn run_single_session(
                         req.h264_passthrough = enabled;
                         h264_passthrough.store(enabled, Ordering::Relaxed);
                         write_msg(&mut ctrl_send, &ClientMsg::RequestKeyframe).await?;
+                    }
+                    Some(SessionCmd::SetBlockRemoteInput(blocked)) => {
+                        req.block_remote_input = blocked;
+                        write_msg(&mut ctrl_send, &ClientMsg::SetBlockRemoteInput(blocked)).await?;
                     }
                     Some(SessionCmd::LockWorkStation) => {
                         write_msg(&mut ctrl_send, &ClientMsg::LockWorkStation).await?;

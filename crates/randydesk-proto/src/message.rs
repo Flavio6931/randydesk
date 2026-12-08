@@ -213,6 +213,8 @@ pub enum ClientMsg {
     FileMkdir { parent_dir: String, name: String },
     /// Coordina UDP hole punching P2P enviando al host la IP:puerto STUN del cliente.
     P2pPunch { client_public_addr: String },
+    /// Bloquea (`true`) o desbloquea (`false`) temporalmente el teclado y ratón físico local del host.
+    SetBlockRemoteInput(bool),
 }
 
 /// Mensajes enviados por el host remoto hacia el cliente visor.
@@ -324,6 +326,8 @@ mod tests {
                 button: MouseButton::Extra2,
                 down: false,
             }),
+            ClientMsg::SetBlockRemoteInput(true),
+            ClientMsg::SetBlockRemoteInput(false),
         ] {
             let bytes = bincode::serialize(&extra).expect("serialización comando");
             let back: ClientMsg = bincode::deserialize(&bytes).expect("deserialización comando");

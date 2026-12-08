@@ -494,3 +494,19 @@
   - `cargo test --workspace`: **103/103 passed** (0 failed).
   - `cargo build -p randydesk-tauri --release`: OK (`RandyDesk.exe`, `19.30 MB`, SHA-256 `9683c3ea8f685183438a3ade973f2e142f2d008e29357de31675cc3d115fd21c`).
 - **Próximos pasos:** Actualizar a `v1.0.10` y validar scroll natural en vivo.
+
+
+## 2026-12-08 — Bloqueo de Entrada Física Remota en 1 Clic + Ajustes Limpios por Rol Senior (`v1.0.11`)
+- **Resumen técnico:**
+  - `Cargo.toml` (+ `Cargo.lock`): versión `1.0.11`.
+  - [message.rs](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/crates/randydesk-proto/src/message.rs): añadida variante `ClientMsg::SetBlockRemoteInput(bool)` al final del enum (100% compatible con `PROTOCOL_VERSION = 5`) + cobertura en `roundtrip_client_and_host_messages`.
+  - [input_block.rs](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/crates/randydesk-host/src/input_block.rs) (nuevo), [lib.rs](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/crates/randydesk-host/src/lib.rs), [session.rs (host)](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/crates/randydesk-host/src/session.rs) y [relay_agent.rs](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/crates/randydesk-host/src/relay_agent.rs): gestor ref-counted con hilo dedicado `randydesk-input-block` (`WH_KEYBOARD_LL` + `WH_MOUSE_LL`) que bloquea entrada física local dejando pasar siempre los eventos remotos marcados con `RANDYDESK_INPUT_EXTRA_INFO` y las liberaciones `KEYUP`/`*BUTTONUP`; guardia RAII `RemoteInputBlockGuard` por sesión en QUIC y Relay con desbloqueo automático en `Drop` + 3 pruebas unitarias.
+  - [session.rs (tauri)](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/crates/randydesk-tauri/src/session.rs), [relay_session.rs](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/crates/randydesk-tauri/src/relay_session.rs), [commands.rs](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/crates/randydesk-tauri/src/commands.rs) y [main.rs](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/crates/randydesk-tauri/src/main.rs): comando IPC `set_block_remote_input`, preservación de estado durante promociones Relay ↔ QUIC directo y reinicio automático en caídas de red reales.
+  - [tauri.ts](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/apps/randydesk-ui/src/lib/tauri.ts) y [SessionView.tsx](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/apps/randydesk-ui/src/views/SessionView.tsx): botón de 1 clic **Bloquear PC** en la barra flotante (sin atajo de teclado, por preferencia explícita del usuario) con indicador rojo activo, píldora clickable si la barra está contraída y sincronización automática al desconectar.
+  - [App.tsx](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/apps/randydesk-ui/src/App.tsx) y [SettingsView.tsx](file:///c:/Users/Flavio/Desktop/H4CK/Flavio/randydeskt/apps/randydesk-ui/src/views/SettingsView.tsx): **Opción A** en Ajustes — oculta URL del Relay, botones `Solo LAN`/`Guardar Relay` e identidad técnica (`IP LAN`, `Tailscale`, `Huella TLS`) a usuarios no Senior mostrando solo una tarjeta limpia de conexión automática; disponibles en un acordeón colapsado `Red y Relay avanzado [SENIOR]` exclusivo para rol Senior.
+- **Verificación ejecutada:**
+  - `npm run build` (`apps/randydesk-ui/`): OK (`1.44s`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: OK (0 warnings).
+  - `cargo test --workspace`: **106/106 passed** (0 failed).
+  - `cargo build -p randydesk-tauri --release`: OK (`RandyDesk.exe`, `19.35 MB`, SHA-256 `be9f6d950bf1920e790e7375a2e461690699c44bd622ee58bb9d963fcbda8f6f`).
+- **Próximos pasos:** Actualizar ambos equipos a `v1.0.11` y validar en vivo el botón **Bloquear PC** (y desbloqueo automático al desconectar) junto con la vista limpia de Ajustes por rol.

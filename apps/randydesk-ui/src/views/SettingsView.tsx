@@ -19,6 +19,8 @@ import {
   Lock,
   Download,
   HardDrive,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import type { AppSettings, HostInfo, InstallStatus, ToastKind } from '../types/randydesk';
 import {
@@ -40,21 +42,24 @@ interface SettingsViewProps {
   hostInfo: HostInfo | null;
   installStatus: InstallStatus | null;
   settings: AppSettings | null;
+  isSenior: boolean;
   onRefreshAll: () => Promise<void>;
   onToast: (kind: ToastKind, message: string) => void;
 }
 
-/** Vista Ajustes: Instalación en Windows, Servidor Relay, Servicio Windows SYSTEM y Guía rápida. */
+/** Vista Ajustes: Instalación en Windows, Conexión en la nube (avanzado solo Senior), Servicio SYSTEM y Guía. */
 export const SettingsView: React.FC<SettingsViewProps> = ({
   hostInfo,
   installStatus,
   settings,
+  isSenior,
   onRefreshAll,
   onToast,
 }) => {
   const [relayInput, setRelayInput] = useState('');
   const [savingRelay, setSavingRelay] = useState(false);
   const [relayFeedback, setRelayFeedback] = useState<string | null>(null);
+  const [advancedNetOpen, setAdvancedNetOpen] = useState(false);
 
   const [pinInput, setPinInput] = useState('');
   const [showPin, setShowPin] = useState(false);
@@ -202,7 +207,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <div>
         <h1 className="text-[18px] font-semibold text-white tracking-tight">Ajustes</h1>
         <p className="text-[12.5px] text-[#8B949E]">
-          Instala RandyDesk en Windows, configura el servidor Relay y gestiona el servicio SYSTEM.
+          Instala RandyDesk en Windows, protege el acceso a este equipo y gestiona el servicio SYSTEM.
         </p>
       </div>
 
@@ -312,7 +317,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Grid de 2 columnas */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start">
-        {/* Columna 1: Servidor Relay (Internet) */}
+        {/* Columna 1: Conexión en la nube (Relay E2E — ajustes técnicos solo para rol Senior) */}
         <section className="bg-[#141821] border border-[#1F2533] rounded-2xl p-5 shadow-card space-y-4">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3">
@@ -321,10 +326,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
               <div>
                 <h2 className="text-[14.5px] font-semibold text-white">
-                  Servidor Relay (Internet)
+                  Conexión en la nube (Relay E2E)
                 </h2>
                 <p className="text-[12px] text-[#8B949E]">
-                  Puente cifrado E2E para conectar equipos fuera de tu red local.
+                  Puente cifrado extremo a extremo gestionado automáticamente.
                 </p>
               </div>
             </div>
@@ -345,110 +350,145 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </span>
           </div>
 
-          <form onSubmit={handleSaveRelay} className="space-y-3">
-            <div className="space-y-1.5">
-              <label className="block text-[12px] font-medium text-[#C9D1D9]">
-                URL del servidor WebSocket (`wss://`)
-              </label>
-              <input
-                type="text"
-                value={relayInput}
-                onChange={(e) => setRelayInput(e.target.value)}
-                placeholder="wss://randydesk-relay... (vacío para solo LAN/P2P)"
-                className="w-full h-10 px-3 rounded-lg bg-[#0B0D11] border border-[#1F2533] focus:border-[#2F81F7] font-mono text-[12.5px] text-white placeholder-[#6E7681] outline-none"
-              />
+          {!isSenior ? (
+            <div className="px-3.5 py-3 rounded-xl bg-[#0B0D11] border border-[#1F2533] text-[12px] text-[#8B949E] leading-relaxed">
+              Este equipo utiliza automáticamente el servidor cifrado oficial de RandyDesk para
+              recibir soporte remoto seguro por Internet y red local (sin configuración manual).
             </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                {settings?.default_relay_url && (
-                  <button
-                    type="button"
-                    onClick={() => setRelayInput(settings.default_relay_url)}
-                    className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[#1B202C] hover:bg-[#232A3A] border border-[#252D3D] text-[11.5px] text-[#C9D1D9]"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>Usar oficial</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setRelayInput('')}
-                  className="h-8 px-2.5 rounded-lg bg-[#1B202C] hover:bg-[#232A3A] border border-[#252D3D] text-[11.5px] text-[#8B949E] hover:text-white"
-                >
-                  Solo LAN
-                </button>
-              </div>
-
+          ) : (
+            <div className="space-y-4">
               <button
-                type="submit"
-                disabled={savingRelay}
-                className="h-9 px-4 rounded-lg bg-[#2F81F7] hover:bg-[#3B8CFF] disabled:opacity-45 text-[12.5px] font-semibold text-white transition-colors"
+                type="button"
+                onClick={() => setAdvancedNetOpen((v) => !v)}
+                className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#0B0D11] hover:bg-[#10141D] border border-[#1F2533] text-[12px] font-medium text-[#C9D1D9] transition-colors"
               >
-                {savingRelay ? 'Guardando...' : 'Guardar Relay'}
+                <span className="inline-flex items-center gap-2">
+                  <span>Red y Relay avanzado</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[#2F81F7]/15 border border-[#2F81F7]/30 text-[10px] font-semibold text-[#79B8FF]">
+                    SENIOR
+                  </span>
+                </span>
+                {advancedNetOpen ? (
+                  <ChevronUp className="w-4 h-4 text-[#8B949E]" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-[#8B949E]" />
+                )}
               </button>
-            </div>
-          </form>
 
-          {relayFeedback && (
-            <div className="px-3 py-2 rounded-lg bg-[#10B981]/10 border border-[#10B981]/25 text-[12px] text-[#6EE7B7]">
-              {relayFeedback}
+              {advancedNetOpen && (
+                <div className="space-y-4 pt-1">
+                  <form onSubmit={handleSaveRelay} className="space-y-3">
+                    <div className="space-y-1.5">
+                      <label className="block text-[12px] font-medium text-[#C9D1D9]">
+                        URL del servidor WebSocket (wss://)
+                      </label>
+                      <input
+                        type="text"
+                        value={relayInput}
+                        onChange={(e) => setRelayInput(e.target.value)}
+                        placeholder="wss://randydesk-relay... (vacío para solo LAN/P2P)"
+                        className="w-full h-10 px-3 rounded-lg bg-[#0B0D11] border border-[#1F2533] focus:border-[#2F81F7] font-mono text-[12.5px] text-white placeholder-[#6E7681] outline-none"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        {settings?.default_relay_url && (
+                          <button
+                            type="button"
+                            onClick={() => setRelayInput(settings.default_relay_url)}
+                            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[#1B202C] hover:bg-[#232A3A] border border-[#252D3D] text-[11.5px] text-[#C9D1D9]"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Usar oficial</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setRelayInput('')}
+                          className="h-8 px-2.5 rounded-lg bg-[#1B202C] hover:bg-[#232A3A] border border-[#252D3D] text-[11.5px] text-[#8B949E] hover:text-white"
+                        >
+                          Solo LAN
+                        </button>
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={savingRelay}
+                        className="h-9 px-4 rounded-lg bg-[#2F81F7] hover:bg-[#3B8CFF] disabled:opacity-45 text-[12.5px] font-semibold text-white transition-colors"
+                      >
+                        {savingRelay ? 'Guardando...' : 'Guardar Relay'}
+                      </button>
+                    </div>
+                  </form>
+
+                  {relayFeedback && (
+                    <div className="px-3 py-2 rounded-lg bg-[#10B981]/10 border border-[#10B981]/25 text-[12px] text-[#6EE7B7]">
+                      {relayFeedback}
+                    </div>
+                  )}
+
+                  {/* Datos de red e identidad TLS */}
+                  <div className="pt-3 border-t border-[#1F2533] space-y-2.5">
+                    <h3 className="text-[12px] font-semibold uppercase tracking-wider text-[#8B949E]">
+                      Identidad de red de este equipo
+                    </h3>
+
+                    {[
+                      {
+                        key: 'lan',
+                        label: 'IP LAN local',
+                        value: hostInfo?.lan_ip || 'No detectada',
+                      },
+                      {
+                        key: 'ts',
+                        label: 'IP Tailscale',
+                        value: hostInfo?.tailscale_ip || 'No detectada',
+                      },
+                      {
+                        key: 'tls',
+                        label: 'Huella TLS (SHA-256)',
+                        value: hostInfo?.fingerprint_sha256 || 'No disponible',
+                      },
+                    ].map((row) => {
+                      const hasValue =
+                        row.value !== 'No detectada' && row.value !== 'No disponible';
+                      return (
+                        <div
+                          key={row.key}
+                          className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-[#0B0D11] border border-[#1F2533]"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-[11px] text-[#6E7681]">{row.label}</div>
+                            <div
+                              data-selectable="true"
+                              className="font-mono text-[12px] text-[#E6EDF3] truncate"
+                            >
+                              {row.value}
+                            </div>
+                          </div>
+                          {hasValue && (
+                            <button
+                              type="button"
+                              onClick={() => handleCopyValue(row.key, row.value, row.label)}
+                              className="p-1.5 rounded-md bg-[#1B202C] hover:bg-[#2F81F7] text-[#C9D1D9] hover:text-white transition-colors shrink-0"
+                              title={`Copiar ${row.label}`}
+                            >
+                              {copiedField === row.key ? (
+                                <Check className="w-3.5 h-3.5 text-[#10B981]" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           )}
-
-          {/* Datos de red e identidad TLS */}
-          <div className="pt-3 border-t border-[#1F2533] space-y-2.5">
-            <h3 className="text-[12px] font-semibold uppercase tracking-wider text-[#8B949E]">
-              Identidad de red de este equipo
-            </h3>
-
-            {[
-              { key: 'lan', label: 'IP LAN local', value: hostInfo?.lan_ip || 'No detectada' },
-              {
-                key: 'ts',
-                label: 'IP Tailscale',
-                value: hostInfo?.tailscale_ip || 'No detectada',
-              },
-              {
-                key: 'tls',
-                label: 'Huella TLS (SHA-256)',
-                value: hostInfo?.fingerprint_sha256 || 'No disponible',
-              },
-            ].map((row) => {
-              const hasValue =
-                row.value !== 'No detectada' && row.value !== 'No disponible';
-              return (
-                <div
-                  key={row.key}
-                  className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-[#0B0D11] border border-[#1F2533]"
-                >
-                  <div className="min-w-0">
-                    <div className="text-[11px] text-[#6E7681]">{row.label}</div>
-                    <div
-                      data-selectable="true"
-                      className="font-mono text-[12px] text-[#E6EDF3] truncate"
-                    >
-                      {row.value}
-                    </div>
-                  </div>
-                  {hasValue && (
-                    <button
-                      type="button"
-                      onClick={() => handleCopyValue(row.key, row.value, row.label)}
-                      className="p-1.5 rounded-md bg-[#1B202C] hover:bg-[#2F81F7] text-[#C9D1D9] hover:text-white transition-colors shrink-0"
-                      title={`Copiar ${row.label}`}
-                    >
-                      {copiedField === row.key ? (
-                        <Check className="w-3.5 h-3.5 text-[#10B981]" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
         </section>
 
         {/* Columna 2: Servicio Windows SYSTEM + PIN + Puerto */}

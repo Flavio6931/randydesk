@@ -26,6 +26,7 @@ import {
   Keyboard,
   Scan,
   Upload,
+  Ban,
 } from 'lucide-react';
 import type {
   CodecKind,
@@ -42,6 +43,7 @@ import {
   sendWheelEvent,
   setH264Passthrough,
   setKeyboardCapture,
+  setBlockRemoteInput,
   subscribeWindowFileDrop,
   updateSessionSettings,
   uploadDroppedFiles,
@@ -118,6 +120,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const [gpuActive, setGpuActive] = useState(false);
   const [zoomMode, setZoomMode] = useState<'fit' | 'native'>('fit');
   const [viewOnly, setViewOnly] = useState(false);
+  const [remoteInputBlocked, setRemoteInputBlocked] = useState(false);
   const [captureSystemKeys, setCaptureSystemKeys] = useState(true);
 
   // Ajustes en vivo de transmisión (siempre 100% calidad, escala nativa y 30 FPS estables)
@@ -559,6 +562,31 @@ export const SessionView: React.FC<SessionViewProps> = ({
     await windowApi.setFullscreen(next).catch(() => {});
   };
 
+  // Al desconectarse o reconectarse, el host libera automáticamente el bloqueo físico (RAII)
+  useEffect(() => {
+    if (state.status !== 'connected') {
+      setRemoteInputBlocked(false);
+    }
+  }, [state.status]);
+
+  const handleToggleBlockRemoteInput = async () => {
+    if (state.status !== 'connected') return;
+    const next = !remoteInputBlocked;
+    setRemoteInputBlocked(next);
+    try {
+      await setBlockRemoteInput(session.sessionId, next);
+      onToast(
+        next ? 'info' : 'success',
+        next
+          ? 'Teclado y ratón físico remoto bloqueados (solo tú controlas).'
+          : 'Entrada física remota desbloqueada.'
+      );
+    } catch (err) {
+      setRemoteInputBlocked(!next);
+      onToast('error', `No se pudo cambiar el bloqueo remoto: ${extractErrorMessage(err)}`);
+    }
+  };
+
   const statusDotClass =
     state.status === 'connected'
       ? 'bg-[#10B981]'
@@ -685,6 +713,17 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 <Eye className="w-3 h-3 shrink-0" />
                 Solo lectura
               </span>
+            )}
+            {remoteInputBlocked && !barExpanded && (
+              <button
+                type="button"
+                onClick={handleToggleBlockRemoteInput}
+                title="Entrada física remota bloqueada — clic para desbloquear"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EF4444]/20 border border-[#EF4444]/40 text-[10.5px] font-semibold text-[#FCA5A5] hover:bg-[#EF4444]/30 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Ban className="w-3 h-3 shrink-0" />
+                Bloqueado
+              </button>
             )}
           </div>
 
@@ -931,7 +970,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 title={
                   viewOnly
                     ? 'Desactivar modo solo lectura'
-                    : 'Activar modo solo lectura (bloquear ratón y teclado)'
+                    : 'Activar modo solo lectura (no enviar tus clics ni teclas)'
                 }
                 className={`h-7 w-7 rounded-full shrink-0 flex items-center justify-center transition-colors ${
                   viewOnly
@@ -940,6 +979,28 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 }`}
               >
                 <Eye className="w-3.5 h-3.5" />
+              </button>
+
+              {/* Bloquear entrada física remota (1 clic, sin atajo de teclado) */}
+              <button
+                type="button"
+                disabled={state.status !== 'connected'}
+                onClick={handleToggleBlockRemoteInput}
+                title={
+                  remoteInputBlocked
+                    ? 'Entrada física remota bloqueada — clic para desbloquear'
+                    : 'Bloquear teclado y ratón físico del equipo remoto (solo tú controlas)'
+                }
+                className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+                  remoteInputBlocked
+                    ? 'bg-[#EF4444]/20 text-[#FCA5A5] border border-[#EF4444]/45'
+                    : 'text-[#C9D1D9] hover:text-white hover:bg-[#1B202C]'
+                }`}
+              >
+                <Ban className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden xl:inline text-[11.5px] font-medium">
+                  {remoteInputBlocked ? 'Bloqueado' : 'Bloquear PC'}
+                </span>
               </button>
 
               {/* Captura de atajos del sistema operativo (Win / Alt+Tab) */}
