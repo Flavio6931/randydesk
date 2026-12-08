@@ -17,7 +17,7 @@ pub use e2e::{E2eCipher, E2eDecryptor, E2eEncryptor, E2eError, E2eKeypair};
 pub use framing::{read_msg, write_msg, FramedReader, FramingError};
 pub use message::{
     AudioCodec, AudioFrame, ClientMsg, CodecKind, CursorKind, EncodedTile, FileEntry, HostMsg,
-    InputEvent, MonitorInfo, MouseButton, StreamSettings,
+    InputEvent, MonitorInfo, MouseButton, StreamSettings, STABLE_TARGET_FPS,
 };
 
 /// Puerto UDP/QUIC por defecto para conexiones directas del agente host.

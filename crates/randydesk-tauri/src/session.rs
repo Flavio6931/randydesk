@@ -539,6 +539,25 @@ pub(crate) fn apply_decoded_frame(
     }
 }
 
+/// Incrementa el contador de cuadros solo una vez por `frame_id` único para que los lotes
+/// fragmentados de Relay no inflen artificialmente la lectura de FPS.
+fn count_unique_frame(
+    frame_id: Option<u64>,
+    last_counted_frame_id: &mut Option<u64>,
+    frames_in_window: &mut u32,
+) {
+    match frame_id {
+        Some(id) if *last_counted_frame_id == Some(id) => {}
+        Some(id) => {
+            *last_counted_frame_id = Some(id);
+            *frames_in_window = frames_in_window.saturating_add(1);
+        }
+        None => {
+            *frames_in_window = frames_in_window.saturating_add(1);
+        }
+    }
+}
+
 /// Procesa un `HostMsg::VideoFrame`: usa passthrough binario H.264 Annex-B si está activo, o decodifica en CPU.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_video_frame(
@@ -551,7 +570,13 @@ pub(crate) fn handle_video_frame(
     session_start: Instant,
     frames_in_window: &mut u32,
     stat_window_start: &mut Instant,
+    last_counted_frame_id: &mut Option<u64>,
 ) -> Result<()> {
+    let incoming_frame_id = match msg {
+        HostMsg::VideoFrame { frame_id, .. } => Some(*frame_id),
+        _ => None,
+    };
+
     if h264_passthrough.load(Ordering::Relaxed) {
         if let HostMsg::VideoFrame {
             width,
@@ -573,7 +598,7 @@ pub(crate) fn handle_video_frame(
                 let is_keyframe = *full_refresh || annexb_contains_keyframe(annexb);
                 let ts_us = session_start.elapsed().as_micros() as u32;
                 let packet = pack_h264_annexb_bytes(*width, *height, is_keyframe, ts_us, annexb);
-                *frames_in_window += 1;
+                count_unique_frame(incoming_frame_id, last_counted_frame_id, frames_in_window);
                 if let Ok(mut guard) = shared.lock() {
                     guard.width = *width;
                     guard.height = *height;
@@ -586,7 +611,7 @@ pub(crate) fn handle_video_frame(
     }
 
     let update = frame_decoder.decode(msg)?;
-    *frames_in_window += 1;
+    count_unique_frame(incoming_frame_id, last_counted_frame_id, frames_in_window);
     apply_decoded_frame(
         shared,
         on_frame,
@@ -1152,6 +1177,7 @@ async fn run_single_session(
     ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stat_window_start = Instant::now();
     let mut frames_in_window: u32 = 0;
+    let mut last_counted_frame_id: Option<u64> = None;
 
     loop {
         tokio::select! {
@@ -1263,6 +1289,7 @@ async fn run_single_session(
                     session_start,
                     &mut frames_in_window,
                     &mut stat_window_start,
+                    &mut last_counted_frame_id,
                 )?;
             }
             _ = ping_ticker.tick() => {
@@ -1343,5 +1370,18 @@ mod tests {
         assert_eq!(direct_probe_cooldown(2), Some(Duration::from_secs(120)));
         assert_eq!(direct_probe_cooldown(3), None);
         assert_eq!(direct_probe_cooldown(10), None);
+    }
+
+    #[test]
+    fn unique_frame_counter_deduplicates_chunked_relay_frames() {
+        let mut last_id = None;
+        let mut count = 0u32;
+        for _ in 0..6 {
+            count_unique_frame(Some(42), &mut last_id, &mut count);
+        }
+        assert_eq!(count, 1, "6 lotes del mismo frame_id deben contar como 1 cuadro real");
+        count_unique_frame(Some(43), &mut last_id, &mut count);
+        count_unique_frame(Some(44), &mut last_id, &mut count);
+        assert_eq!(count, 3);
     }
 }

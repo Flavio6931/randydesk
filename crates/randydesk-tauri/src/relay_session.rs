@@ -256,6 +256,7 @@ pub async fn run_relay_session(
     let mut last_host_activity = Instant::now();
     let mut stat_window_start = Instant::now();
     let mut frames_in_window: u32 = 0;
+    let mut last_counted_frame_id: Option<u64> = None;
 
     let session_res: Result<SessionExit> = loop {
         tokio::select! {
@@ -434,6 +435,7 @@ pub async fn run_relay_session(
                                     session_start,
                                     &mut frames_in_window,
                                     &mut stat_window_start,
+                                    &mut last_counted_frame_id,
                                 )?;
                             }
                             other => {

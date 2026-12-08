@@ -120,9 +120,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const [viewOnly, setViewOnly] = useState(false);
   const [captureSystemKeys, setCaptureSystemKeys] = useState(true);
 
-  // Ajustes en vivo de transmisión (siempre 100% calidad y escala nativa)
+  // Ajustes en vivo de transmisión (siempre 100% calidad, escala nativa y 30 FPS estables)
   const [codec, setCodec] = useState<CodecKind>(session.codec);
-  const [fps, setFps] = useState<number>(session.codec === 'Lz4Rgba' ? 30 : 60);
+  const [fps, setFps] = useState<number>(30);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
   const [audioVolume, setAudioVolume] = useState<number>(85);
 
@@ -524,15 +524,15 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
   const selectVideoMode = (mode: 'lz4' | 'h264') => {
     const nextCodec: CodecKind = mode === 'lz4' ? 'Lz4Rgba' : 'H264';
-    const nextFps = mode === 'lz4' ? 30 : 60;
+    const nextFps = 30;
     setCodec(nextCodec);
     setFps(nextFps);
     pushSettings({ codec: nextCodec, fps: nextFps });
     onToast(
       'info',
       mode === 'lz4'
-        ? 'Nitidez nativa LZ4 (100% sin pérdida) activada.'
-        : 'Modo Fluido H.264 GPU (100% nativo · 60 FPS) activado.'
+        ? 'Nitidez nativa LZ4 (100% sin pérdida · 30 FPS estables) activada.'
+        : 'Modo Fluido H.264 GPU (100% nativo · 30 FPS estables + ABR) activado.'
     );
   };
 
@@ -770,24 +770,6 @@ export const SessionView: React.FC<SessionViewProps> = ({
                     <div className="space-y-1.5">
                       <button
                         type="button"
-                        onClick={() => selectVideoMode('lz4')}
-                        className={`w-full p-2.5 rounded-xl border text-left transition-colors ${
-                          codec === 'Lz4Rgba'
-                            ? 'bg-[#2F81F7]/18 border-[#2F81F7]/60 text-white'
-                            : 'bg-[#0B0D11] border-[#1F2533] text-[#C9D1D9] hover:border-[#2A3347] hover:bg-[#1B202C]'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between text-[12px] font-semibold">
-                          <span>Nitidez nativa (LZ4)</span>
-                          <span className="font-mono text-[10px] text-[#79B8FF]">Sin pérdida</span>
-                        </div>
-                        <p className="text-[10.5px] text-[#8B949E] mt-0.5">
-                          Máxima nitidez pixel-perfect para texto y trabajo diario
-                        </p>
-                      </button>
-
-                      <button
-                        type="button"
                         onClick={() => selectVideoMode('h264')}
                         className={`w-full p-2.5 rounded-xl border text-left transition-colors ${
                           codec === 'H264'
@@ -797,10 +779,28 @@ export const SessionView: React.FC<SessionViewProps> = ({
                       >
                         <div className="flex items-center justify-between text-[12px] font-semibold">
                           <span>Fluido GPU (H.264)</span>
-                          <span className="font-mono text-[10px] text-[#6EE7B7]">60 FPS</span>
+                          <span className="font-mono text-[10px] text-[#6EE7B7]">30 FPS · ABR</span>
                         </div>
                         <p className="text-[10.5px] text-[#8B949E] mt-0.5">
-                          Resolución nativa 100% para video, movimiento o red lenta
+                          30 FPS estables con bitrate adaptativo (recomendado en Internet y LAN)
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => selectVideoMode('lz4')}
+                        className={`w-full p-2.5 rounded-xl border text-left transition-colors ${
+                          codec === 'Lz4Rgba'
+                            ? 'bg-[#2F81F7]/18 border-[#2F81F7]/60 text-white'
+                            : 'bg-[#0B0D11] border-[#1F2533] text-[#C9D1D9] hover:border-[#2A3347] hover:bg-[#1B202C]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-[12px] font-semibold">
+                          <span>Nitidez nativa (LZ4)</span>
+                          <span className="font-mono text-[10px] text-[#79B8FF]">30 FPS · Sin pérdida</span>
+                        </div>
+                        <p className="text-[10.5px] text-[#8B949E] mt-0.5">
+                          Máxima nitidez pixel-perfect para texto y lectura en red rápida
                         </p>
                       </button>
                     </div>

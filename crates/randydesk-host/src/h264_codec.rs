@@ -9,7 +9,7 @@ use openh264::encoder::{
 };
 use openh264::formats::{BgraSliceU8, YUVBuffer};
 use openh264::OpenH264API;
-use randydesk_proto::{CodecKind, EncodedTile, HostMsg, StreamSettings};
+use randydesk_proto::{CodecKind, EncodedTile, HostMsg, StreamSettings, STABLE_TARGET_FPS};
 
 /// Codificador H.264 persistente por sesión con detección rápida de cuadros estáticos y ajuste de bitrate.
 /// Prioriza codificacion hardware via Windows Media Foundation (NVENC/QuickSync/AMF) y cae a OpenH264 CPU.
@@ -63,7 +63,7 @@ impl H264FrameEncoder {
         }
     }
 
-    /// Codifica un cuadro BGRA a H.264 Annex-B, devolviendo `Ok(None)` si no hubo cambios y no es keyframe.
+    /// Codifica un cuadro BGRA a H.264 Annex-B a calidad/bitrate completo (`ratio = 1.0`).
     pub fn encode(
         &mut self,
         bgra: &[u8],
@@ -72,6 +72,22 @@ impl H264FrameEncoder {
         settings: StreamSettings,
         scale_percent: u8,
         force_keyframe: bool,
+    ) -> Result<Option<HostMsg>> {
+        self.encode_with_ratio(bgra, width, height, settings, scale_percent, force_keyframe, 1.0)
+    }
+
+    /// Codifica un cuadro BGRA a H.264 Annex-B aplicando `bitrate_ratio` (`0.25..=1.0`, ABR QoS)
+    /// y tope estable de `30 FPS`, manteniendo resolución 100% nativa.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_ratio(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        settings: StreamSettings,
+        scale_percent: u8,
+        force_keyframe: bool,
+        bitrate_ratio: f32,
     ) -> Result<Option<HostMsg>> {
         let src_stride = (width as usize) * 4;
         ensure!(
@@ -128,8 +144,10 @@ impl H264FrameEncoder {
             return Ok(None);
         }
 
-        let target_bps = bitrate_for_quality(settings.jpeg_quality);
-        let target_fps = settings.target_fps.clamp(5, 60);
+        let base_bps = bitrate_for_quality(settings.jpeg_quality);
+        let ratio = bitrate_ratio.clamp(0.25, 1.0);
+        let target_bps = ((base_bps as f32) * ratio).round().max(400_000.0) as u32;
+        let target_fps = settings.target_fps.clamp(5, STABLE_TARGET_FPS);
 
         if !self.hw_disabled && even_w >= 128 && even_h >= 128 {
             let need_hw_recreate = self.hw_encoder.as_ref().is_none_or(|hw| {
@@ -259,7 +277,8 @@ impl H264FrameEncoder {
 
 fn bitrate_for_quality(quality: u8) -> u32 {
     let q = quality.clamp(35, 100) as u32;
-    400_000 + ((q - 35) * 7_600_000) / 65
+    // A 30 FPS estables, 6.0 Mbps entrega la misma nitidez por cuadro que 12 Mbps a 60 FPS.
+    400_000 + ((q - 35) * 5_600_000) / 65
 }
 
 fn fast_sample_hash(bgra: &[u8]) -> u64 {

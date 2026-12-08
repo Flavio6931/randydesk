@@ -6,6 +6,7 @@ use crate::session::{
     global_auth_limiter, initial_monitor_dimensions, spawn_capture_worker, ActiveClientGuard,
     HostServerConfig, LatestFrameSlot, MAX_CONCURRENT_SESSIONS,
 };
+use crate::video_qos::VideoQoS;
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use randydesk_proto::{
@@ -569,6 +570,7 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let stop_capture = Arc::new(AtomicBool::new(false));
     let frame_slot = Arc::new(LatestFrameSlot::new());
+    let video_qos = Arc::new(VideoQoS::new());
     let active_monitor = Arc::new(Mutex::new(monitor));
     let requested_monitor = Arc::new(AtomicU8::new(cfg.default_monitor as u8));
     let audio_enabled = Arc::new(AtomicBool::new(client_version >= 4));
@@ -590,6 +592,7 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
         Arc::clone(&force_keyframe),
         Arc::clone(&stop_capture),
         Arc::clone(&frame_slot),
+        Arc::clone(&video_qos),
     );
 
     let audio_thread = if client_version >= 4 {
@@ -605,6 +608,7 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (mut enc, mut dec) = cipher.split();
     let writer_slot = Arc::clone(&frame_slot);
+    let writer_qos = Arc::clone(&video_qos);
 
     let writer_task = tokio::spawn(async move {
         loop {
@@ -632,6 +636,7 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
                 maybe_frame = writer_slot.recv() => {
                     match maybe_frame {
                         Some(frame_msg) => {
+                            let frame_started = Instant::now();
                             let chunks = split_video_frame_for_relay(
                                 frame_msg,
                                 RELAY_VIDEO_CHUNK_BUDGET_BYTES,
@@ -683,6 +688,7 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
                             if closed {
                                 break;
                             }
+                            writer_qos.record_send_duration(frame_started.elapsed());
                         }
                         None => break,
                     }

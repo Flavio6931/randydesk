@@ -5,6 +5,7 @@ use crate::clipboard;
 use crate::encoder::TileEncoder;
 use crate::h264_codec::H264FrameEncoder;
 use crate::input;
+use crate::video_qos::{spf_for_fps, FramePacer, VideoQoS, WinTimerResolutionGuard};
 use anyhow::{anyhow, Context, Result};
 use quinn::{Connection, Endpoint};
 use randydesk_proto::{
@@ -485,6 +486,7 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let frame_slot = Arc::new(LatestFrameSlot::new());
+    let video_qos = Arc::new(VideoQoS::new());
     let active_monitor = Arc::new(Mutex::new(monitor));
     let requested_monitor = Arc::new(AtomicU8::new(cfg.default_monitor as u8));
     let audio_enabled = Arc::new(AtomicBool::new(client_version >= 4));
@@ -505,6 +507,7 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         Arc::clone(&force_keyframe),
         Arc::clone(&stop_flag),
         Arc::clone(&frame_slot),
+        Arc::clone(&video_qos),
     );
 
     let audio_thread = if client_version >= 4 {
@@ -517,11 +520,14 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         None
     };
 
-    // Escritor de video desacoplado para que cuadros LZ4/H.264 grandes nunca bloqueen input ni Pong.
+    // Escritor de video desacoplado con telemetría de duración para VideoQoS (ABR 30 FPS).
     let video_slot = Arc::clone(&frame_slot);
+    let writer_qos = Arc::clone(&video_qos);
     let mut video_writer_task = tokio::spawn(async move {
         while let Some(frame_msg) = video_slot.recv().await {
+            let started = Instant::now();
             write_msg(&mut video_send, &frame_msg).await?;
+            writer_qos.record_send_duration(started.elapsed());
         }
         Ok::<(), anyhow::Error>(())
     });
@@ -695,10 +701,13 @@ pub(crate) fn spawn_capture_worker(
     force_keyframe: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     frame_slot: Arc<LatestFrameSlot>,
+    video_qos: Arc<VideoQoS>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         use randydesk_proto::CursorKind;
         let _slot_guard = SlotCloseGuard(Arc::clone(&frame_slot));
+        let _timer_guard = WinTimerResolutionGuard::acquire_1ms();
+        let mut pacer = FramePacer::new(Instant::now());
         let mut encoder = TileEncoder::new();
         let mut h264_encoder: Option<H264FrameEncoder> = None;
         let mut prev_codec = StreamSettings::default().codec;
@@ -764,31 +773,36 @@ pub(crate) fn spawn_capture_worker(
             }
 
             let scale = scale_percent.load(Ordering::Relaxed);
-            let fps = settings.target_fps.clamp(5, 60) as u64;
-            let frame_budget = Duration::from_millis(1000 / fps);
-            let started = Instant::now();
+            let (effective_fps, bitrate_ratio) = video_qos.evaluate(settings.target_fps);
+            let frame_budget = spf_for_fps(effective_fps);
+            let effective_settings = StreamSettings {
+                target_fps: effective_fps,
+                ..settings
+            };
 
             if frame_slot.has_pending() && !force_keyframe.load(Ordering::Relaxed) {
+                video_qos.record_backpressure();
                 std::thread::sleep(frame_budget.min(Duration::from_millis(16)));
                 continue;
             }
 
-            let timeout_ms = frame_budget.as_millis().min(100) as u32;
+            let timeout_ms = frame_budget.as_millis().min(33) as u32;
             match capturer.capture(timeout_ms) {
                 Ok(Some(captured)) => {
                     let keyframe = force_keyframe.swap(false, Ordering::Relaxed);
-                    let encode_res = if settings.codec == CodecKind::H264 {
+                    let encode_res = if effective_settings.codec == CodecKind::H264 {
                         let h264 = h264_encoder.get_or_insert_with(H264FrameEncoder::new);
-                        h264.encode(
+                        h264.encode_with_ratio(
                             &captured.bgra,
                             captured.width,
                             captured.height,
-                            settings,
+                            effective_settings,
                             scale,
                             keyframe,
+                            bitrate_ratio,
                         )
                     } else {
-                        encoder.encode_scaled(&captured, settings, scale, keyframe)
+                        encoder.encode_scaled(&captured, effective_settings, scale, keyframe)
                     };
                     match encode_res {
                         Ok(Some(msg)) => {
@@ -804,7 +818,7 @@ pub(crate) fn spawn_capture_worker(
                 Ok(None) => {
                     // Si el cliente pidió keyframe con pantalla estática, forzamos invalidación.
                     if force_keyframe.load(Ordering::Relaxed) {
-                        if settings.codec == CodecKind::H264 {
+                        if effective_settings.codec == CodecKind::H264 {
                             if let Some(h264) = h264_encoder.as_mut() {
                                 h264.invalidate();
                             }
@@ -819,9 +833,8 @@ pub(crate) fn spawn_capture_worker(
                 }
             }
 
-            let elapsed = started.elapsed();
-            if elapsed < frame_budget {
-                std::thread::sleep(frame_budget - elapsed);
+            if let Some(wait) = pacer.next_sleep_at(Instant::now(), effective_fps) {
+                std::thread::sleep(wait);
             }
         }
     })

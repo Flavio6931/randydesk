@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Tasa objetivo universal de cuadros estables (30 FPS, igual que RustDesk `video_qos.rs`).
+pub const STABLE_TARGET_FPS: u8 = 30;
+
 /// Códec utilizado para comprimir cada bloque de pantalla.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CodecKind {
@@ -21,7 +24,7 @@ pub struct StreamSettings {
     pub codec: CodecKind,
     /// Calidad JPEG en rango 35..=95.
     pub jpeg_quality: u8,
-    /// Tasa objetivo de cuadros por segundo (5..=60).
+    /// Tasa objetivo de cuadros por segundo (5..=30 estables).
     pub target_fps: u8,
 }
 
@@ -30,7 +33,7 @@ impl Default for StreamSettings {
         Self {
             codec: CodecKind::Jpeg,
             jpeg_quality: 72,
-            target_fps: 30,
+            target_fps: STABLE_TARGET_FPS,
         }
     }
 }

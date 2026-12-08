@@ -107,8 +107,8 @@ impl Drop for DxgiFrameGuard {
     }
 }
 
-/// Límite máximo de cuadros acumulados a drenar por ciclo para evitar inanición en tasas altas.
-const MAX_DRAIN_FRAMES: usize = 8;
+/// Límite máximo de cuadros acumulados a drenar por ciclo para evitar copias GPU excesivas en monitores 144 Hz.
+const MAX_DRAIN_FRAMES: usize = 4;
 
 /// Capturador de alto rendimiento basado en DXGI Desktop Duplication API.
 pub struct DxgiCapturer {
@@ -122,6 +122,7 @@ pub struct DxgiCapturer {
     geometry: MonitorGeometry,
     gdi_fallback: Option<GdiCapturer>,
     last_dxgi_retry: Instant,
+    has_captured_frame: bool,
 }
 
 impl DxgiCapturer {
@@ -182,12 +183,14 @@ impl DxgiCapturer {
             geometry,
             gdi_fallback: None,
             last_dxgi_retry: Instant::now(),
+            has_captured_frame: false,
         })
     }
 
     fn recreate_duplication(&mut self) -> Result<()> {
         let _ = crate::input::sync_thread_to_input_desktop();
         self.staging = None;
+        self.has_captured_frame = false;
         let dxgi_device: IDXGIDevice = self.device.cast()?;
         let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter()? };
         let output: IDXGIOutput = unsafe { adapter.EnumOutputs(self.monitor_index as u32)? };
@@ -297,6 +300,18 @@ impl ScreenCapturer for DxgiCapturer {
             Err(e) => return Err(e).context("error en AcquireNextFrame"),
         }
 
+        // Si ya capturamos al menos un cuadro y DXGI reporta solo movimiento de puntero sin cambios
+        // en el escritorio (`LastPresentTime == 0`), evitamos copiar la textura completa GPU->CPU.
+        if self.has_captured_frame
+            && frame_info.LastPresentTime == 0
+            && frame_info.TotalMetadataBufferSize == 0
+        {
+            let _guard = DxgiFrameGuard {
+                dup: self.dup.clone(),
+            };
+            return Ok(None);
+        }
+
         let (mut staging, mut width, mut height) = {
             let _guard = DxgiFrameGuard {
                 dup: self.dup.clone(),
@@ -313,6 +328,11 @@ impl ScreenCapturer for DxgiCapturer {
                     let _guard = DxgiFrameGuard {
                         dup: self.dup.clone(),
                     };
+                    if drained_info.LastPresentTime == 0
+                        && drained_info.TotalMetadataBufferSize == 0
+                    {
+                        continue;
+                    }
                     let (next_staging, next_w, next_h) = self.copy_resource_to_staging(drained_res)?;
                     staging = next_staging;
                     width = next_w;
@@ -327,6 +347,7 @@ impl ScreenCapturer for DxgiCapturer {
                 Err(e) => return Err(e).context("error drenando AcquireNextFrame(0)"),
             }
         }
+        self.has_captured_frame = true;
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {

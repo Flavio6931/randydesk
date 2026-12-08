@@ -63,7 +63,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
   onToggleFavorite,
 }) => {
   const [quickAddress, setQuickAddress] = useState('');
-  const [quickCodec, setQuickCodec] = useState<CodecKind>('Lz4Rgba');
+  const [quickCodec, setQuickCodec] = useState<CodecKind>('H264');
   const [filter, setFilter] = useState<FilterTab>('all');
   const [search, setSearch] = useState('');
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
@@ -108,7 +108,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
       title: saved?.name || formatAddress(norm),
       codec: quickCodec,
       quality: 100,
-      fps: saved?.fps ?? 60,
+      fps: 30,
     });
   };
 
@@ -297,7 +297,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         title: host.name,
                         codec: host.codec,
                         quality: 100,
-                        fps: host.fps,
+                        fps: 30,
                       })
                     }
                     className={`relative h-[136px] cursor-pointer overflow-hidden bg-gradient-to-br ${palette.gradient}`}
@@ -417,7 +417,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                                 title: host.name,
                                 codec: host.codec,
                                 quality: 100,
-                                fps: host.fps,
+                                fps: 30,
                               });
                             }}
                             className="w-full flex items-center gap-2 px-3 py-2 text-left text-[#E6EDF3] hover:bg-[#252D3D]"
@@ -540,7 +540,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                                 title: host.name,
                                 codec: host.codec,
                                 quality: 100,
-                                fps: host.fps,
+                                fps: 30,
                               })
                             }
                             className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#2F81F7] hover:bg-[#3B8CFF] text-white text-[11.5px] font-semibold transition-colors"
@@ -557,7 +557,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                                 title: host.name,
                                 codec: host.codec,
                                 quality: 100,
-                                fps: host.fps,
+                                fps: 30,
                               })
                             }
                             className="p-1.5 rounded-md text-[#8B949E] hover:text-[#FCD34D] hover:bg-[#1B202C]"

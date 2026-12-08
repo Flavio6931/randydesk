@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use randydesk_proto::{
     format_host_id, migrate_legacy_relay_url, normalize_relay_ws_url, parse_numeric_id, CodecKind,
-    DEFAULT_PORT, DEFAULT_RELAY_URL,
+    DEFAULT_PORT, DEFAULT_RELAY_URL, STABLE_TARGET_FPS,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -82,9 +82,9 @@ impl SavedHost {
             name: name.into(),
             address: address.into(),
             fingerprint_sha256: None,
-            codec: CodecKind::Lz4Rgba,
+            codec: CodecKind::H264,
             quality: 100,
-            fps: 30,
+            fps: STABLE_TARGET_FPS,
             favorite: false,
             last_connected: 0,
             color_idx: 0,
@@ -138,13 +138,14 @@ pub fn upsert_recent(
     fps: u8,
 ) {
     let normalized = normalize_address(address);
+    let clamped_fps = fps.clamp(5, STABLE_TARGET_FPS);
     let now = now_secs();
 
     if let Some(existing) = hosts.iter_mut().find(|h| h.address == normalized) {
         existing.last_connected = now;
         existing.codec = codec;
         existing.quality = quality;
-        existing.fps = fps;
+        existing.fps = clamped_fps;
         if existing.fingerprint_sha256.is_none() {
             existing.fingerprint_sha256 = fingerprint.map(ToOwned::to_owned);
         }
@@ -164,7 +165,7 @@ pub fn upsert_recent(
     host.fingerprint_sha256 = fingerprint.map(ToOwned::to_owned);
     host.codec = codec;
     host.quality = quality;
-    host.fps = fps;
+    host.fps = clamped_fps;
     host.last_connected = now;
     host.color_idx = color_idx;
     hosts.push(host);

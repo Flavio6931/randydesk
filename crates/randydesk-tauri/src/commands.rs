@@ -22,6 +22,7 @@ use crate::updater::UpdateStateDto;
 use arboard::Clipboard;
 use randydesk_proto::{
     normalize_relay_ws_url, CodecKind, InputEvent, StreamSettings, DEFAULT_RELAY_URL,
+    STABLE_TARGET_FPS,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -582,7 +583,7 @@ pub fn open_session(
         settings: StreamSettings {
             codec: parse_codec(&codec),
             jpeg_quality: quality.clamp(35, 100),
-            target_fps: fps.clamp(5, 60),
+            target_fps: fps.clamp(5, STABLE_TARGET_FPS),
         },
         stream_scale: 100,
         monitor_index: 0,
@@ -725,7 +726,7 @@ pub fn update_session_settings(
     let _ = tx.try_send(SessionCmd::UpdateSettings(StreamSettings {
         codec: parse_codec(&codec),
         jpeg_quality: quality.clamp(35, 100),
-        target_fps: fps.clamp(5, 60),
+        target_fps: fps.clamp(5, STABLE_TARGET_FPS),
     }));
     let _ = tx.try_send(SessionCmd::SetStreamScale(scale_pct.clamp(50, 100)));
     if let Some(idx) = monitor {

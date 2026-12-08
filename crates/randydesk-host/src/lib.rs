@@ -13,4 +13,5 @@ pub mod relay_agent;
 pub mod session;
 pub mod service;
 pub mod tls;
+pub mod video_qos;
 pub mod win_service;

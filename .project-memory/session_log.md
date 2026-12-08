@@ -466,3 +466,19 @@
   - `cargo test --workspace`: **98/98 passed** (0 failed).
   - `cargo build -p randydesk-tauri --release`: OK (`RandyDesk.exe`, `19.25 MB`, SHA-256 `ef089949cb452baace88ff9cdaa129dbd7582fb2169f71e11dc1b0c6f0e9c8eb`).
 - **Próximos pasos:** Actualizar equipos a `v1.0.8` y validar fluidez en vivo por QUIC/P2P directo y Relay E2E.
+
+## 2026-12-07 — Motor 30 FPS Estables + `VideoQoS` ABR estilo RustDesk (`v1.0.9`)
+- **Investigación REA en RustDesk:** Inspeccionado `C:\Program Files\RustDesk\librustdesk.dll` (`41.4 MB`, 346 exports PE + strings de `video_qos.rs`/`video_service.rs`: `FPS = 30`, `spf`, `fps= ratio= reduce_bitrate=`, `video_service::static_refresh`, `FullSpeedFps`, `AutoAdjustFps`).
+- **Cambios aplicados (`v1.0.9`):**
+  - `crates/randydesk-proto/src/message.rs` & `lib.rs`: constante universal `STABLE_TARGET_FPS = 30`.
+  - `crates/randydesk-host/src/video_qos.rs` (nuevo): `WinTimerResolutionGuard` (`timeBeginPeriod(1)`/`timeEndPeriod(1)` vía `winmm.dll`), `FramePacer` sin deriva (`spf = 33_333 µs`), y `VideoQoS` ABR (`ratio 1.0 → 0.25` priorizando 30 FPS sobre bitrate en congestión y recuperando FPS antes que bitrate al despejarse la red) + 3 pruebas unitarias.
+  - `crates/randydesk-host/src/capture.rs`: omite `CopyResource`/`Map` en actualizaciones DXGI de solo cursor (`LastPresentTime == 0` tras el primer cuadro) y acota drenaje a 4 frames.
+  - `crates/randydesk-host/src/h264_codec.rs`, `session.rs`, `relay_agent.rs`: telemetría real de duración de envío + backpressure hacia `VideoQoS`, tope universal `30 FPS`, y `encode_with_ratio` (`6.0 Mbps` @ 30 FPS escalable por ABR).
+  - `crates/randydesk-tauri/src/commands.rs`, `config.rs`, `session.rs`, `relay_session.rs`: tope universal `30 FPS`, `H264` por defecto en nuevos hosts (como RustDesk) y `count_unique_frame` por `frame_id` para evitar FPS inflados en lotes fragmentados de Relay + prueba unitaria.
+  - `apps/randydesk-ui/src/views/HostsView.tsx` & `SessionView.tsx`: ambos modos (`Fluido GPU H.264 30 FPS · ABR` primero y `Nitidez nativa LZ4 30 FPS · Sin pérdida`) unificados a 30 FPS estables.
+- **Verificación ejecutada:**
+  - `npm run build`: OK (`1.76s`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: OK (0 warnings).
+  - `cargo test --workspace`: **102/102 passed** (0 failed).
+  - `cargo build -p randydesk-tauri --release`: OK (`RandyDesk.exe`, `19.30 MB`, SHA-256 `27eccd135f661c21fcecefe87235a440385806dcec84419bd7acaaa88be5817c`).
+- **Próximos pasos:** Actualizar ambos equipos a `v1.0.9` y validar en vivo la estabilidad de 30 FPS + ABR.
