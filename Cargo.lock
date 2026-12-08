@@ -4768,7 +4768,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-client"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4798,7 +4798,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-host"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4825,7 +4825,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-proto"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "bincode",
  "chacha20poly1305",
@@ -4840,7 +4840,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-relay"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "anyhow",
  "clap",
@@ -4857,7 +4857,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-tauri"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "anyhow",
  "arboard",

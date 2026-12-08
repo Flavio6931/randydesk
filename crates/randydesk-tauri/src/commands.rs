@@ -678,7 +678,23 @@ pub fn send_mouse_event(
     }
 }
 
-/// Inyecta un evento de rueda del ratón vertical/horizontal.
+/// Convierte deltas de `WheelEvent` del DOM (`deltaY > 0` = bajar) al convenio Win32
+/// (`MOUSEEVENTF_WHEEL > 0` = subir, `MOUSEEVENTF_HWHEEL > 0` = derecha) sin desbordamiento.
+fn dom_wheel_to_win32(delta_x: f32, delta_y: f32) -> (i16, i16) {
+    let dx = if delta_x.is_finite() {
+        delta_x.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+    } else {
+        0
+    };
+    let dy = if delta_y.is_finite() {
+        (-delta_y).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+    } else {
+        0
+    };
+    (dx, dy)
+}
+
+/// Inyecta un evento de rueda del ratón vertical/horizontal convirtiendo signo DOM → Win32.
 #[tauri::command]
 pub fn send_wheel_event(
     state: State<'_, AppState>,
@@ -686,8 +702,10 @@ pub fn send_wheel_event(
     delta_x: f32,
     delta_y: f32,
 ) -> Result<(), String> {
-    let dx = delta_x.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-    let dy = delta_y.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    let (dx, dy) = dom_wheel_to_win32(delta_x, delta_y);
+    if dx == 0 && dy == 0 {
+        return Ok(());
+    }
     state
         .sessions
         .send_input(&session_id, InputEvent::MouseWheel { delta_x: dx, delta_y: dy })
@@ -896,4 +914,23 @@ pub async fn upload_dropped_files(
     }
 
     Ok(uploaded_paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dom_wheel_to_win32;
+
+    #[test]
+    fn converts_dom_wheel_signs_to_win32_without_overflow() {
+        // DOM bajar (+120) -> Win32 bajar (-120); DOM subir (-120) -> Win32 subir (+120)
+        assert_eq!(dom_wheel_to_win32(0.0, 120.0), (0, -120));
+        assert_eq!(dom_wheel_to_win32(0.0, -120.0), (0, 120));
+        // Horizontal conserva el mismo signo (+ = derecha, - = izquierda)
+        assert_eq!(dom_wheel_to_win32(120.0, 0.0), (120, 0));
+        assert_eq!(dom_wheel_to_win32(-120.0, 0.0), (-120, 0));
+        // Clamping seguro y valores no finitos
+        assert_eq!(dom_wheel_to_win32(f32::NAN, f32::INFINITY), (0, 0));
+        assert_eq!(dom_wheel_to_win32(99_999.0, -99_999.0), (i16::MAX, i16::MAX));
+        assert_eq!(dom_wheel_to_win32(-99_999.0, 99_999.0), (i16::MIN, i16::MIN));
+    }
 }

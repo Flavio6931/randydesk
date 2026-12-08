@@ -482,3 +482,15 @@
   - `cargo test --workspace`: **102/102 passed** (0 failed).
   - `cargo build -p randydesk-tauri --release`: OK (`RandyDesk.exe`, `19.30 MB`, SHA-256 `27eccd135f661c21fcecefe87235a440385806dcec84419bd7acaaa88be5817c`).
 - **Próximos pasos:** Actualizar ambos equipos a `v1.0.9` y validar en vivo la estabilidad de 30 FPS + ABR.
+
+## 2026-12-08 — Fix Sentido de Rueda del Mouse y Touchpad (`v1.0.10`)
+- **Causa raíz:** El evento DOM `WheelEvent` (`deltaY > 0` = bajar) tiene signo vertical inverso al API Win32 `MOUSEEVENTF_WHEEL` (`mouseData > 0` = subir, `WHEEL_DELTA = 120`).
+- **Cambios aplicados (`v1.0.10`):**
+  - `crates/randydesk-tauri/src/commands.rs`: `dom_wheel_to_win32` invierte `delta_y` con validación de finitud y clamping seguro sin overflow, conservando `delta_x` horizontal + prueba de regresión `converts_dom_wheel_signs_to_win32_without_overflow`.
+  - `apps/randydesk-ui/src/views/SessionView.tsx`: `handleWheel` normaliza `e.deltaMode` (píxeles/líneas/páginas) a escala nativa `WHEEL_DELTA = 120` preservando desplazamientos finos de touchpad.
+- **Verificación ejecutada:**
+  - `npm run build` (`apps/randydesk-ui/`): OK (`1.55s`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: OK (0 warnings).
+  - `cargo test --workspace`: **103/103 passed** (0 failed).
+  - `cargo build -p randydesk-tauri --release`: OK (`RandyDesk.exe`, `19.30 MB`, SHA-256 `9683c3ea8f685183438a3ade973f2e142f2d008e29357de31675cc3d115fd21c`).
+- **Próximos pasos:** Actualizar a `v1.0.10` y validar scroll natural en vivo.

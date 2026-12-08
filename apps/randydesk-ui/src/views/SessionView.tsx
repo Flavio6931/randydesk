@@ -458,10 +458,17 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     if (state.status !== 'connected' || viewOnly) return;
     e.preventDefault();
+    // Normaliza unidades DOM (píxeles/líneas/páginas) a escala nativa WHEEL_DELTA (120 por paso)
+    const unitScale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 360 : 1.2;
+    const scaleAxis = (raw: number) => {
+      if (raw === 0) return 0;
+      const scaled = Math.round(raw * unitScale);
+      return scaled === 0 ? Math.sign(raw) : scaled;
+    };
     sendWheelEvent({
       sessionId: session.sessionId,
-      deltaX: Math.round(e.deltaX),
-      deltaY: Math.round(e.deltaY),
+      deltaX: scaleAxis(e.deltaX),
+      deltaY: scaleAxis(e.deltaY),
     }).catch(() => {});
   };
 
