@@ -10,8 +10,8 @@ use eframe::egui;
 use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
 use randydesk_proto::{
     compute_proof, discover_public_addr_sync, is_private_or_cgnat, parse_numeric_id, read_msg,
-    write_msg, ClientMsg, CursorKind, HostMsg, InputEvent, MonitorInfo, StreamSettings,
-    MIN_PROTOCOL_VERSION, P2P_PUNCH_MAGIC, PROTOCOL_VERSION,
+    write_msg, ClientMsg, CursorKind, FramedReader, HostMsg, InputEvent, MonitorInfo,
+    StreamSettings, MIN_PROTOCOL_VERSION, P2P_PUNCH_MAGIC, PROTOCOL_VERSION,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -658,7 +658,7 @@ async fn run_single_session(
         write_msg(&mut ctrl_send, &ClientMsg::SetAudioEnabled(false)).await?;
     }
 
-    let mut video_recv = conn
+    let video_recv = conn
         .accept_uni()
         .await
         .context("el host no abrió stream de video")?;
@@ -680,6 +680,8 @@ async fn run_single_session(
     ctx.request_repaint();
     info!("Sesión QUIC autenticada con {}", req.address);
 
+    let mut ctrl_reader = FramedReader::new(ctrl_recv);
+    let mut video_reader = FramedReader::new(video_recv);
     let mut frame_decoder = FrameDecoder::new();
     let mut xfers = ClientFileTransfers::new();
     let (xfer_tx, mut xfer_rx) = mpsc::channel::<ClientMsg>(32);
@@ -746,7 +748,7 @@ async fn run_single_session(
             Some(fmsg) = xfer_rx.recv() => {
                 write_msg(&mut ctrl_send, &fmsg).await?;
             }
-            ctrl_msg = read_msg::<_, HostMsg>(&mut ctrl_recv) => {
+            ctrl_msg = ctrl_reader.read_msg::<HostMsg>() => {
                 match ctrl_msg? {
                     HostMsg::Pong(sent_ms) => {
                         let now_ms = session_start.elapsed().as_millis() as u64;
@@ -784,7 +786,7 @@ async fn run_single_session(
                     }
                 }
             }
-            video_msg = read_msg::<_, HostMsg>(&mut video_recv) => {
+            video_msg = video_reader.read_msg::<HostMsg>() => {
                 let msg = video_msg?;
                 let (frame_w, frame_h) = if let HostMsg::VideoFrame {
                     width,

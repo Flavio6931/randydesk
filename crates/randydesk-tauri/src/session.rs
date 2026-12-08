@@ -14,8 +14,8 @@ use arboard::Clipboard;
 use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
 use randydesk_proto::{
     compute_proof, discover_public_addr_sync, is_private_or_cgnat, parse_numeric_id, read_msg,
-    write_msg, ClientMsg, CodecKind, CursorKind, HostMsg, InputEvent, MonitorInfo, StreamSettings,
-    MIN_PROTOCOL_VERSION, P2P_PUNCH_MAGIC, PROTOCOL_VERSION,
+    write_msg, ClientMsg, CodecKind, CursorKind, FramedReader, HostMsg, InputEvent, MonitorInfo,
+    StreamSettings, MIN_PROTOCOL_VERSION, P2P_PUNCH_MAGIC, PROTOCOL_VERSION,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -628,6 +628,20 @@ fn is_password_error(reason: &str) -> bool {
         || lower.contains("autenticacion")
 }
 
+/// Calcula el enfriamiento antes de reintentar promoción a QUIC directo tras un fallo.
+/// Devuelve `None` a partir del 3.er fallo consecutivo para permanecer estable en Relay E2E.
+fn direct_probe_cooldown(fail_count: u32) -> Option<Duration> {
+    match fail_count {
+        0 => Some(Duration::ZERO),
+        1 => Some(Duration::from_secs(30)),
+        2 => Some(Duration::from_secs(120)),
+        _ => None,
+    }
+}
+
+/// Duración mínima en QUIC directo para considerar la ruta sana y reiniciar fallos previos.
+const DIRECT_HEALTHY_RESET_SECS: u64 = 120;
+
 async fn session_supervisor(
     mut req: ConnectRequest,
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
@@ -640,8 +654,15 @@ async fn session_supervisor(
     let session_start = Instant::now();
     let original_address = req.original_address.clone();
     let mut direct_override: Option<(String, Option<Endpoint>)> = None;
+    let mut direct_fail_count: u32 = 0;
+    let mut direct_cooldown_until: Option<Instant> = None;
 
     loop {
+        let is_direct_attempt = direct_override.is_some();
+        let direct_started_at = is_direct_attempt.then(Instant::now);
+        let allow_direct_probe = direct_probe_cooldown(direct_fail_count).is_some()
+            && direct_cooldown_until.is_none_or(|until| Instant::now() >= until);
+
         let prebound_ep = if let Some((ref direct, ref mut ep_opt)) = direct_override {
             req.address = direct.clone();
             ep_opt.take()
@@ -659,6 +680,7 @@ async fn session_supervisor(
             Arc::clone(&audio_player),
             Arc::clone(&h264_passthrough),
             prebound_ep,
+            allow_direct_probe,
         )
         .await;
 
@@ -691,7 +713,28 @@ async fn session_supervisor(
             }
             Err(err) => {
                 if direct_override.take().is_some() {
-                    warn!("Ruta directa QUIC caída ({err:#}); regresando a Relay automático");
+                    let stayed_healthy = direct_started_at
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(DIRECT_HEALTHY_RESET_SECS));
+                    direct_fail_count = if stayed_healthy {
+                        1
+                    } else {
+                        direct_fail_count.saturating_add(1)
+                    };
+                    match direct_probe_cooldown(direct_fail_count) {
+                        Some(wait) => {
+                            direct_cooldown_until = Some(Instant::now() + wait);
+                            warn!(
+                                "Ruta directa QUIC caída ({err:#}); regresando a Relay automático (enfriamiento directo: {}s, fallo #{direct_fail_count})",
+                                wait.as_secs()
+                            );
+                        }
+                        None => {
+                            direct_cooldown_until = None;
+                            warn!(
+                                "Ruta directa QUIC inestable ({err:#}); manteniendo Relay E2E el resto de la sesión"
+                            );
+                        }
+                    }
                     attempt = 0;
                     continue;
                 }
@@ -951,6 +994,7 @@ async fn run_single_session(
     audio_player: Arc<AudioPlayer>,
     h264_passthrough: Arc<AtomicBool>,
     prebound_endpoint: Option<Endpoint>,
+    allow_direct_probe: bool,
 ) -> Result<SessionExit> {
     if let Some(target_id) = parse_numeric_id(&req.address) {
         let Some(relay_url) = req.relay_url.clone() else {
@@ -969,6 +1013,7 @@ async fn run_single_session(
             session_start,
             &audio_player,
             &h264_passthrough,
+            allow_direct_probe,
         )
         .await;
     }
@@ -1067,7 +1112,7 @@ async fn run_single_session(
         write_msg(&mut ctrl_send, &ClientMsg::SetAudioEnabled(false)).await?;
     }
 
-    let mut video_recv = conn
+    let video_recv = conn
         .accept_uni()
         .await
         .context("el host no abrió stream de video")?;
@@ -1094,6 +1139,8 @@ async fn run_single_session(
     }
     info!("Sesión QUIC autenticada con {}", req.address);
 
+    let mut ctrl_reader = FramedReader::new(ctrl_recv);
+    let mut video_reader = FramedReader::new(video_recv);
     let mut frame_decoder = FrameDecoder::new();
     let tracker = shared
         .lock()
@@ -1102,6 +1149,7 @@ async fn run_single_session(
     let mut files = SessionFileBridge::with_tracker(tracker);
     let (xfer_tx, mut xfer_rx) = mpsc::channel::<ClientMsg>(32);
     let mut ping_ticker = tokio::time::interval(Duration::from_secs(2));
+    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stat_window_start = Instant::now();
     let mut frames_in_window: u32 = 0;
 
@@ -1172,7 +1220,7 @@ async fn run_single_session(
             Some(fmsg) = xfer_rx.recv() => {
                 write_msg(&mut ctrl_send, &fmsg).await?;
             }
-            ctrl_msg = read_msg::<_, HostMsg>(&mut ctrl_recv) => {
+            ctrl_msg = ctrl_reader.read_msg::<HostMsg>() => {
                 match ctrl_msg? {
                     HostMsg::Pong(sent_ms) => {
                         let now_ms = session_start.elapsed().as_millis() as u64;
@@ -1203,7 +1251,7 @@ async fn run_single_session(
                     }
                 }
             }
-            video_msg = read_msg::<_, HostMsg>(&mut video_recv) => {
+            video_msg = video_reader.read_msg::<HostMsg>() => {
                 let msg = video_msg?;
                 handle_video_frame(
                     &msg,
@@ -1286,5 +1334,14 @@ mod tests {
         for (kind, expected) in cases {
             assert_eq!(cursor_kind_to_css(kind), expected);
         }
+    }
+
+    #[test]
+    fn direct_probe_cooldown_escalates_and_disables_flapping_route() {
+        assert_eq!(direct_probe_cooldown(0), Some(Duration::ZERO));
+        assert_eq!(direct_probe_cooldown(1), Some(Duration::from_secs(30)));
+        assert_eq!(direct_probe_cooldown(2), Some(Duration::from_secs(120)));
+        assert_eq!(direct_probe_cooldown(3), None);
+        assert_eq!(direct_probe_cooldown(10), None);
     }
 }

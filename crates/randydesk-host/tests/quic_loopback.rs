@@ -6,8 +6,8 @@ use randydesk_host::capture::{CapturedFrame, MonitorGeometry, ScreenCapturer};
 use randydesk_host::session::{accept_loop, HostServerConfig};
 use randydesk_host::tls::{create_ephemeral_server_identity, ALPN_PROTOCOL};
 use randydesk_proto::{
-    compute_proof, read_msg, write_msg, ClientMsg, CodecKind, HostMsg, StreamSettings,
-    PROTOCOL_VERSION,
+    compute_proof, read_msg, write_msg, ClientMsg, CodecKind, FramedReader, HostMsg,
+    StreamSettings, PROTOCOL_VERSION,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -225,5 +225,165 @@ async fn quic_loopback_rejects_bad_password_and_streams_frame_on_valid_auth() ->
 
     server_ep.close(0u32.into(), b"fin test");
     server_task.abort();
+    Ok(())
+}
+
+struct DynamicHdCapturer {
+    seq: u32,
+}
+
+impl ScreenCapturer for DynamicHdCapturer {
+    fn capture(&mut self, _timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+        self.seq = self.seq.wrapping_add(1);
+        let w = 1280u32;
+        let h = 720u32;
+        let len = (w * h * 4) as usize;
+        // Patrón pseudoaleatorio de alta entropía que cambia cada cuadro para producir frames LZ4 >500 KiB.
+        let mut bgra = vec![0u8; len];
+        let mut x: u32 = self.seq.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_1234;
+        for chunk in bgra.as_chunks_mut::<4>().0 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            chunk[0] = (x & 0xFF) as u8;
+            chunk[1] = ((x >> 8) & 0xFF) as u8;
+            chunk[2] = ((x >> 16) & 0xFF) as u8;
+            chunk[3] = 255;
+        }
+        Ok(Some(CapturedFrame {
+            width: w,
+            height: h,
+            bgra,
+        }))
+    }
+
+    fn dimensions(&self) -> MonitorGeometry {
+        MonitorGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1280,
+            height: 720,
+        }
+    }
+}
+
+#[tokio::test]
+async fn quic_high_throughput_lz4_and_h264_survives_heavy_select_preemption() -> Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let identity = create_ephemeral_server_identity()?;
+    let server_ep = Endpoint::server(
+        identity.server_config,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )?;
+    let server_addr = server_ep.local_addr()?;
+
+    let cfg = HostServerConfig {
+        password: String::new(),
+        host_name: "PC-STRESS".to_string(),
+        default_settings: StreamSettings {
+            codec: CodecKind::Lz4Rgba,
+            jpeg_quality: 100,
+            target_fps: 60,
+        },
+        default_monitor: 0,
+        capturer_factory: Arc::new(|_| Ok(Box::new(DynamicHdCapturer { seq: 0 }))),
+        active_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        direct_endpoints: Vec::new(),
+        punch_socket: None,
+    };
+
+    let server_task = tokio::spawn(accept_loop(server_ep.clone(), cfg));
+    let client_ep = build_test_client_endpoint()?;
+
+    let conn = client_ep.connect(server_addr, "localhost")?.await?;
+    let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
+    write_msg(
+        &mut ctrl_send,
+        &ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )
+    .await?;
+    let nonce = match read_msg::<_, HostMsg>(&mut ctrl_recv).await? {
+        HostMsg::AuthChallenge { nonce, .. } => nonce,
+        other => panic!("inesperado: {other:?}"),
+    };
+    write_msg(
+        &mut ctrl_send,
+        &ClientMsg::AuthResponse {
+            proof: compute_proof(&nonce, ""),
+        },
+    )
+    .await?;
+    let auth: HostMsg = read_msg(&mut ctrl_recv).await?;
+    assert!(matches!(auth, HostMsg::AuthResult { ok: true, .. }));
+    write_msg(&mut ctrl_send, &ClientMsg::SetAudioEnabled(false)).await?;
+
+    let video_recv = conn.accept_uni().await?;
+    let mut ctrl_reader = FramedReader::new(ctrl_recv);
+    let mut video_reader = FramedReader::new(video_recv);
+
+    // Simula el bucle real del cliente con select! biased: bombardeo de Ping/control cada 4ms
+    // mientras llegan frames LZ4 HD (>500 KiB) y luego cambio en vivo a H.264.
+    let mut control_tick = tokio::time::interval(Duration::from_millis(4));
+    let mut pings_sent: u64 = 0;
+    let mut pongs_received: u64 = 0;
+    let mut lz4_frames: usize = 0;
+    let mut h264_frames: usize = 0;
+    let mut switched_to_h264 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+
+    while !(lz4_frames >= 4 && h264_frames >= 2 && pongs_received >= 12) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout en stress QUIC (lz4={lz4_frames}, h264={h264_frames}, pongs={pongs_received})"
+        );
+        tokio::select! {
+            biased;
+            _ = control_tick.tick() => {
+                if pings_sent < 30 {
+                    pings_sent += 1;
+                    write_msg(&mut ctrl_send, &ClientMsg::Ping(pings_sent)).await?;
+                } else {
+                    // Tráfico de control continuo para forzar cancelaciones de video_reader.
+                    write_msg(&mut ctrl_send, &ClientMsg::SetAudioEnabled(false)).await?;
+                }
+            }
+            ctrl = ctrl_reader.read_msg::<HostMsg>() => {
+                if let HostMsg::Pong(_) = ctrl? {
+                    pongs_received += 1;
+                }
+            }
+            video = video_reader.read_msg::<HostMsg>() => {
+                if let HostMsg::VideoFrame { tiles, .. } = video? {
+                    if tiles.iter().any(|t| t.codec == CodecKind::Lz4Rgba) {
+                        lz4_frames += 1;
+                        if lz4_frames == 4 && !switched_to_h264 {
+                            switched_to_h264 = true;
+                            write_msg(
+                                &mut ctrl_send,
+                                &ClientMsg::UpdateSettings(StreamSettings {
+                                    codec: CodecKind::H264,
+                                    jpeg_quality: 100,
+                                    target_fps: 60,
+                                }),
+                            )
+                            .await?;
+                        }
+                    } else if tiles.iter().any(|t| t.codec == CodecKind::H264) {
+                        h264_frames += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    write_msg(&mut ctrl_send, &ClientMsg::Disconnect).await?;
+    conn.close(0u32.into(), b"stress ok");
+    server_ep.close(0u32.into(), b"fin stress");
+    server_task.abort();
+    assert!(lz4_frames >= 4);
+    assert!(h264_frames >= 2);
+    assert!(pongs_received >= 12);
     Ok(())
 }

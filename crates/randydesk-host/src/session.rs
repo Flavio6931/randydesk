@@ -8,7 +8,7 @@ use crate::input;
 use anyhow::{anyhow, Context, Result};
 use quinn::{Connection, Endpoint};
 use randydesk_proto::{
-    generate_nonce, read_msg, verify_proof, write_msg, ClientMsg, CodecKind, HostMsg,
+    generate_nonce, read_msg, verify_proof, write_msg, ClientMsg, CodecKind, FramedReader, HostMsg,
     StreamSettings, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use std::collections::HashMap;
@@ -517,12 +517,20 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         None
     };
 
+    // Escritor de video desacoplado para que cuadros LZ4/H.264 grandes nunca bloqueen input ni Pong.
+    let video_slot = Arc::clone(&frame_slot);
+    let mut video_writer_task = tokio::spawn(async move {
+        while let Some(frame_msg) = video_slot.recv().await {
+            write_msg(&mut video_send, &frame_msg).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+
     let session_res = run_session_loops(
         &conn,
         &mut ctrl_send,
-        &mut ctrl_recv,
-        &mut video_send,
-        &frame_slot,
+        FramedReader::new(ctrl_recv),
+        &mut video_writer_task,
         monitor,
         &active_monitor,
         &requested_monitor,
@@ -539,6 +547,7 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
 
     stop_flag.store(true, Ordering::Relaxed);
     frame_slot.close();
+    video_writer_task.abort();
     let _ = capture_thread.join();
     if let Some(t) = audio_thread {
         let _ = t.join();
@@ -550,9 +559,8 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
 async fn run_session_loops(
     conn: &Connection,
     ctrl_send: &mut quinn::SendStream,
-    ctrl_recv: &mut quinn::RecvStream,
-    video_send: &mut quinn::SendStream,
-    frame_slot: &LatestFrameSlot,
+    mut ctrl_reader: FramedReader<quinn::RecvStream>,
+    video_writer_task: &mut tokio::task::JoinHandle<Result<()>>,
     fallback_monitor: MonitorGeometry,
     active_monitor: &Arc<Mutex<MonitorGeometry>>,
     requested_monitor: &Arc<AtomicU8>,
@@ -573,7 +581,7 @@ async fn run_session_loops(
     loop {
         tokio::select! {
             biased;
-            msg_res = read_msg::<_, ClientMsg>(ctrl_recv) => {
+            msg_res = ctrl_reader.read_msg::<ClientMsg>() => {
                 match msg_res {
                     Ok(ClientMsg::Input(ev)) => {
                         let geom = active_monitor
@@ -654,14 +662,11 @@ async fn run_session_loops(
                     write_msg(ctrl_send, &HostMsg::ClipboardData(text)).await?;
                 }
             }
-            maybe_frame = frame_slot.recv() => {
-                match maybe_frame {
-                    Some(frame_msg) => {
-                        write_msg(video_send, &frame_msg).await?;
-                    }
-                    None => {
-                        return Err(anyhow!("hilo de captura finalizado inesperadamente"));
-                    }
+            video_res = &mut *video_writer_task => {
+                match video_res {
+                    Ok(Ok(())) => return Err(anyhow!("hilo de captura finalizado inesperadamente")),
+                    Ok(Err(err)) => return Err(anyhow!("stream de video cerrado: {err}")),
+                    Err(err) => return Err(anyhow!("tarea de video cancelada: {err}")),
                 }
             }
         }
@@ -763,11 +768,8 @@ pub(crate) fn spawn_capture_worker(
             let frame_budget = Duration::from_millis(1000 / fps);
             let started = Instant::now();
 
-            if settings.codec == CodecKind::H264
-                && frame_slot.has_pending()
-                && !force_keyframe.load(Ordering::Relaxed)
-            {
-                std::thread::sleep(frame_budget.min(Duration::from_millis(20)));
+            if frame_slot.has_pending() && !force_keyframe.load(Ordering::Relaxed) {
+                std::thread::sleep(frame_budget.min(Duration::from_millis(16)));
                 continue;
             }
 

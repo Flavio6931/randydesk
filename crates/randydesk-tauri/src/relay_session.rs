@@ -29,7 +29,7 @@ const ACCESS_KEY_HEADER: &str = "X-RandyDesk-Access-Key";
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_READY_TIMEOUT: Duration = Duration::from_secs(12);
 const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const RELAY_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 
 enum OutboundClientItem {
     Client(ClientMsg),
@@ -50,6 +50,7 @@ pub async fn run_relay_session(
     session_start: Instant,
     audio_player: &AudioPlayer,
     h264_passthrough: &Arc<AtomicBool>,
+    allow_direct_probe: bool,
 ) -> Result<SessionExit> {
     let base = relay_url.trim_end_matches('/');
     let ws_endpoint = format!("{base}/ws/client/{target_id}");
@@ -212,7 +213,7 @@ pub async fn run_relay_session(
     let mut files = SessionFileBridge::with_tracker(tracker);
     let (xfer_tx, mut xfer_rx) = mpsc::channel::<ClientMsg>(32);
     let (direct_tx, mut direct_rx) = mpsc::channel::<(String, Option<quinn::Endpoint>)>(1);
-    let mut direct_probe_started = false;
+    let mut direct_probe_started = !allow_direct_probe;
 
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (mut enc, mut dec) = cipher.split();
@@ -248,8 +249,11 @@ pub async fn run_relay_session(
     });
 
     let mut ping_ticker = tokio::time::interval(Duration::from_secs(2));
+    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ws_ping_ticker = tokio::time::interval(Duration::from_secs(15));
-    let mut last_rx_activity = Instant::now();
+    ws_ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ws_ping_ticker.tick().await;
+    let mut last_host_activity = Instant::now();
     let mut stat_window_start = Instant::now();
     let mut frames_in_window: u32 = 0;
 
@@ -325,7 +329,7 @@ pub async fn run_relay_session(
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Binary(data))) => {
-                        last_rx_activity = Instant::now();
+                        last_host_activity = Instant::now();
                         let msg: HostMsg = dec.decrypt_msg(&data)?;
                         match msg {
                             HostMsg::Pong(sent_ms) => {
@@ -438,12 +442,9 @@ pub async fn run_relay_session(
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
-                        last_rx_activity = Instant::now();
                         let _ = out_tx.try_send(OutboundClientItem::Pong(p));
                     }
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) => {
-                        last_rx_activity = Instant::now();
-                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) => {}
                     Some(Ok(Message::Close(_))) | None => {
                         break Err(anyhow!("sesión cerrada por el equipo remoto o Relay"));
                     }
@@ -460,7 +461,7 @@ pub async fn run_relay_session(
                 });
             }
             _ = ping_ticker.tick() => {
-                if last_rx_activity.elapsed() >= RELAY_SESSION_IDLE_TIMEOUT {
+                if last_host_activity.elapsed() >= RELAY_SESSION_IDLE_TIMEOUT {
                     break Err(anyhow!(
                         "sin respuesta del equipo remoto durante {}s; reconectando...",
                         RELAY_SESSION_IDLE_TIMEOUT.as_secs()

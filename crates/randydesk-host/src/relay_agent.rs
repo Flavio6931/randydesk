@@ -29,6 +29,69 @@ const RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const RELAY_PONG_TIMEOUT: Duration = Duration::from_secs(8);
 const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const BRIDGE_IDLE_CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Tamaño máximo aproximado de lote de tiles por mensaje WebSocket en Relay para no bloquear Pong/control.
+const RELAY_VIDEO_CHUNK_BUDGET_BYTES: usize = 256 * 1024;
+
+/// Divide un `HostMsg::VideoFrame` multi-tile (LZ4/JPEG) en lotes pequeños para evitar bloqueos de
+/// latencia sobre WebSocket Relay; mantiene intactos los frames H.264 y cualquier mensaje de 0–1 tile.
+fn split_video_frame_for_relay(msg: HostMsg, max_chunk_bytes: usize) -> Vec<HostMsg> {
+    let HostMsg::VideoFrame {
+        frame_id,
+        width,
+        height,
+        full_refresh,
+        tiles,
+    } = msg
+    else {
+        return vec![msg];
+    };
+
+    let budget = max_chunk_bytes.max(16 * 1024);
+    let total_payload: usize = tiles.iter().map(|t| t.data.len() + 32).sum();
+    if tiles.len() <= 1 || total_payload <= budget {
+        return vec![HostMsg::VideoFrame {
+            frame_id,
+            width,
+            height,
+            full_refresh,
+            tiles,
+        }];
+    }
+
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+    let mut is_first = true;
+
+    for tile in tiles {
+        let tile_cost = tile.data.len() + 32;
+        if !current.is_empty() && current_bytes + tile_cost > budget {
+            chunks.push(HostMsg::VideoFrame {
+                frame_id,
+                width,
+                height,
+                full_refresh: is_first && full_refresh,
+                tiles: std::mem::take(&mut current),
+            });
+            is_first = false;
+            current_bytes = 0;
+        }
+        current_bytes += tile_cost;
+        current.push(tile);
+    }
+
+    if !current.is_empty() {
+        chunks.push(HostMsg::VideoFrame {
+            frame_id,
+            width,
+            height,
+            full_refresh: is_first && full_refresh,
+            tiles: current,
+        });
+    }
+
+    chunks
+}
 
 /// Calcula espera progresiva con jitter determinista ligero (`1s → 2s → 4s → 8s`) para reconexión al Relay.
 fn next_backoff_ms(attempt: u32, jitter_seed: u64) -> u64 {
@@ -569,13 +632,56 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
                 maybe_frame = writer_slot.recv() => {
                     match maybe_frame {
                         Some(frame_msg) => {
-                            let Ok(bytes) = enc.encrypt_msg(&frame_msg) else { break; };
-                            let started = Instant::now();
-                            if ws_tx.send(Message::Binary(bytes)).await.is_err() {
-                                break;
+                            let chunks = split_video_frame_for_relay(
+                                frame_msg,
+                                RELAY_VIDEO_CHUNK_BUDGET_BYTES,
+                            );
+                            let mut closed = false;
+                            for chunk in chunks {
+                                // Prioriza Pong, cursor y control entre lotes para evitar bloqueos y falsos timeouts.
+                                while let Ok(ctrl_item) = ctrl_rx.try_recv() {
+                                    match ctrl_item {
+                                        OutboundItem::Host(msg) => {
+                                            let Ok(bytes) = enc.encrypt_msg(&msg) else {
+                                                closed = true;
+                                                break;
+                                            };
+                                            if ws_tx.send(Message::Binary(bytes)).await.is_err() {
+                                                closed = true;
+                                                break;
+                                            }
+                                        }
+                                        OutboundItem::Pong(p) => {
+                                            if ws_tx.send(Message::Pong(p)).await.is_err() {
+                                                closed = true;
+                                                break;
+                                            }
+                                        }
+                                        OutboundItem::Close => {
+                                            let _ = ws_tx.close().await;
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if closed {
+                                    break;
+                                }
+                                let Ok(bytes) = enc.encrypt_msg(&chunk) else {
+                                    closed = true;
+                                    break;
+                                };
+                                let started = Instant::now();
+                                if ws_tx.send(Message::Binary(bytes)).await.is_err() {
+                                    closed = true;
+                                    break;
+                                }
+                                if started.elapsed() >= Duration::from_millis(120) {
+                                    tokio::task::yield_now().await;
+                                }
                             }
-                            if started.elapsed() >= Duration::from_millis(180) {
-                                tokio::task::yield_now().await;
+                            if closed {
+                                break;
                             }
                         }
                         None => break,
@@ -787,5 +893,69 @@ mod tests {
         assert_eq!(next_backoff_ms(3, 0), 4_000);
         assert_eq!(next_backoff_ms(4, 0), 8_000);
         assert_eq!(next_backoff_ms(10, 250), 8_250);
+    }
+
+    #[test]
+    fn split_video_frame_for_relay_chunks_large_lz4_and_preserves_all_tiles() {
+        use randydesk_proto::{CodecKind, EncodedTile};
+
+        let tiles: Vec<EncodedTile> = (0u32..10)
+            .map(|i| EncodedTile {
+                x: i * 128,
+                y: 0,
+                width: 128,
+                height: 128,
+                codec: CodecKind::Lz4Rgba,
+                data: vec![i as u8; 64 * 1024],
+            })
+            .collect();
+        let frame = HostMsg::VideoFrame {
+            frame_id: 42,
+            width: 1920,
+            height: 1080,
+            full_refresh: true,
+            tiles,
+        };
+
+        let chunks = split_video_frame_for_relay(frame, 150 * 1024);
+        assert!(chunks.len() >= 4, "debe dividir en múltiples lotes <= 150 KiB");
+
+        let mut total_tiles = 0usize;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let HostMsg::VideoFrame {
+                frame_id,
+                full_refresh,
+                tiles,
+                ..
+            } = chunk
+            else {
+                panic!("se esperaba VideoFrame");
+            };
+            assert_eq!(*frame_id, 42);
+            assert_eq!(*full_refresh, idx == 0);
+            assert!(!tiles.is_empty());
+            total_tiles += tiles.len();
+        }
+        assert_eq!(total_tiles, 10);
+
+        // Un frame H.264 de 1 solo tile nunca se fragmenta aunque supere el presupuesto.
+        let h264_frame = HostMsg::VideoFrame {
+            frame_id: 43,
+            width: 1920,
+            height: 1080,
+            full_refresh: true,
+            tiles: vec![EncodedTile {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                codec: CodecKind::H264,
+                data: vec![0xAA; 400 * 1024],
+            }],
+        };
+        assert_eq!(
+            split_video_frame_for_relay(h264_frame, 150 * 1024).len(),
+            1
+        );
     }
 }

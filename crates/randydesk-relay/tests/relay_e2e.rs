@@ -320,3 +320,170 @@ async fn next_e2e(
     }
     anyhow::bail!("stream cerrado inesperadamente")
 }
+
+struct DynamicRelayCapturer {
+    seq: u32,
+}
+
+impl ScreenCapturer for DynamicRelayCapturer {
+    fn capture(&mut self, _timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+        self.seq = self.seq.wrapping_add(1);
+        let w = 1280u32;
+        let h = 720u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mut x: u32 = self.seq.wrapping_mul(0x9E37_79B9) ^ 0x55AA_33CC;
+        for chunk in bgra.as_chunks_mut::<4>().0 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            chunk[0] = (x & 0xFF) as u8;
+            chunk[1] = ((x >> 8) & 0xFF) as u8;
+            chunk[2] = ((x >> 16) & 0xFF) as u8;
+            chunk[3] = 255;
+        }
+        Ok(Some(CapturedFrame {
+            width: w,
+            height: h,
+            bgra,
+        }))
+    }
+
+    fn dimensions(&self) -> MonitorGeometry {
+        MonitorGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1280,
+            height: 720,
+        }
+    }
+}
+
+#[tokio::test]
+async fn relay_e2e_chunks_large_lz4_frames_and_keeps_pongs_responsive() -> Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let relay_task = tokio::spawn(async move {
+        let _ = run_relay_listener(listener).await;
+    });
+
+    let host_id = "777888999".to_string();
+    let relay_ws = format!("ws://{addr}");
+    let relay_connected = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let cfg = HostServerConfig {
+        password: String::new(),
+        host_name: "PC-RELAY-STRESS".to_string(),
+        default_settings: StreamSettings {
+            codec: CodecKind::Lz4Rgba,
+            jpeg_quality: 100,
+            target_fps: 30,
+        },
+        default_monitor: 0,
+        capturer_factory: Arc::new(|_| Ok(Box::new(DynamicRelayCapturer { seq: 0 }))),
+        active_clients: Arc::new(AtomicUsize::new(0)),
+        direct_endpoints: Vec::new(),
+        punch_socket: None,
+    };
+
+    let host_task = tokio::spawn(run_relay_loop(
+        relay_ws.clone(),
+        host_id.clone(),
+        cfg,
+        Arc::clone(&relay_connected),
+        Arc::clone(&stop_flag),
+    ));
+
+    for _ in 0..40 {
+        if relay_connected.load(Ordering::Relaxed) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(relay_connected.load(Ordering::Relaxed));
+
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{relay_ws}/ws/client/{host_id}")).await?;
+    assert_eq!(ws.next().await.expect("ready")?, Message::Text("READY".to_string()));
+
+    let (c_sec, c_pub) = E2eKeypair::generate();
+    ws.send(Message::Binary(c_pub.to_vec())).await?;
+    let h_pub: [u8; 32] = match ws.next().await.expect("h_pub")? {
+        Message::Binary(b) => b.try_into().expect("32 bytes"),
+        other => panic!("inesperado: {other:?}"),
+    };
+    let mut cipher = E2eCipher::try_from_handshake(c_sec, h_pub, true)?;
+
+    ws.send(Message::Binary(
+        cipher.encrypt_msg(&ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+        })?,
+    ))
+    .await?;
+    let nonce = match next_e2e(&mut ws, &mut cipher).await? {
+        HostMsg::AuthChallenge { nonce, .. } => nonce,
+        other => panic!("inesperado: {other:?}"),
+    };
+    ws.send(Message::Binary(
+        cipher.encrypt_msg(&ClientMsg::AuthResponse {
+            proof: compute_proof(&nonce, ""),
+        })?,
+    ))
+    .await?;
+    assert!(matches!(
+        next_e2e(&mut ws, &mut cipher).await?,
+        HostMsg::AuthResult { ok: true, .. }
+    ));
+    ws.send(Message::Binary(
+        cipher.encrypt_msg(&ClientMsg::SetAudioEnabled(false))?,
+    ))
+    .await?;
+
+    let mut video_chunks = 0usize;
+    let mut max_ws_payload = 0usize;
+    let mut pongs = 0u64;
+    let mut pings_sent = 0u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+
+    while !(video_chunks >= 8 && pongs >= 8) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout en stress Relay E2E (chunks={video_chunks}, pongs={pongs})"
+        );
+        if pings_sent < 8 {
+            pings_sent += 1;
+            ws.send(Message::Binary(
+                cipher.encrypt_msg(&ClientMsg::Ping(pings_sent))?,
+            ))
+            .await?;
+        }
+        if let Some(item) = ws.next().await {
+            if let Message::Binary(bytes) = item? {
+                max_ws_payload = max_ws_payload.max(bytes.len());
+                match cipher.decrypt_msg::<HostMsg>(&bytes)? {
+                    HostMsg::VideoFrame { tiles, .. } if !tiles.is_empty() => {
+                        video_chunks += 1;
+                    }
+                    HostMsg::Pong(_) => {
+                        pongs += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    ws.send(Message::Binary(cipher.encrypt_msg(&ClientMsg::Disconnect)?))
+        .await?;
+    stop_flag.store(true, Ordering::Relaxed);
+    host_task.abort();
+    relay_task.abort();
+
+    assert!(video_chunks >= 8);
+    assert!(pongs >= 8);
+    assert!(
+        max_ws_payload <= 512 * 1024,
+        "los lotes LZ4 fragmentados en Relay deben mantenerse acotados (máx observado: {max_ws_payload} B)"
+    );
+    Ok(())
+}

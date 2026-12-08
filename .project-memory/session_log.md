@@ -445,3 +445,24 @@
   - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings.
   - `cargo test --workspace`: **92/92** pruebas aprobadas.
   - `cargo build -p randydesk-tauri --release`: OK, `RandyDesk.exe.sha256` generado, bundle embebido y cero secretos verificados.
+
+## 2026-12-07 — Fix Crítico de Desconexiones y Fluidez QUIC/P2P + Relay E2E (`v1.0.8`)
+- **Diagnóstico (Root-Cause First):**
+  - Verificados en vivo `RandyDeskService` local (`832618306`, estable en TCP `23115` sin cortes) y Cloudflare `BridgeSessionDO` (entrega hasta 6 MiB sin cierres).
+  - Confirmados 3 bugs críticos responsables del ciclo infinito *"se conecta y se desconecta"* bajo LZ4 100% nativo (`DESKTOP-U4MVG76`, `DESKTOP-HPHK3E7`):
+    1. `read_msg` (`framing.rs`) usaba `read_exact` (NO cancel-safe) dentro de `tokio::select! { biased; }` en cliente (`randydesk-tauri/src/session.rs`, `randydesk-client/src/net.rs`) y host (`randydesk-host/src/session.rs`): cada vez que ratón 90 Hz, audio 20 ms, cursor 50 ms o ping 2 s cancelaba una lectura multi-paquete LZ4, se perdían bytes parciales y fallaba con `FrameTooLarge`/desincronización.
+    2. `session_supervisor` regresaba a Relay reiniciando `direct_probe_started = false` sin enfriamiento, provocando un bucle infinito `Relay → SwitchToDirect → caída QUIC → Relay`.
+    3. En Relay E2E (`relay_agent.rs`), frames LZ4 grandes bloqueaban `writer_task` impidiendo enviar `HostMsg::Pong`, audio y cursor; y `RELAY_SESSION_IDLE_TIMEOUT` (`15s`) coincidía con `ws_ping_ticker` (`15s`) mientras el auto-`"PONG"` de Cloudflare ocultaba hosts colgados.
+- **Cambios aplicados (`v1.0.8`):**
+  - `crates/randydesk-proto/src/framing.rs` & `lib.rs`: nuevo `FramedReader<R>` 100% cancel-safe con reutilización de buffer y tests bajo preempción continua de `select!`.
+  - `crates/randydesk-host/src/session.rs`: `FramedReader` en `ctrl_recv`, escritor dedicado `video_writer_task` (cero Head-of-Line blocking sobre entrada/control) y backpressure en `spawn_capture_worker` para todos los códecs.
+  - `crates/randydesk-host/src/relay_agent.rs`: `split_video_frame_for_relay` (lotes `<= 256 KiB` para LZ4/JPEG, intercalando `ctrl_rx` entre lotes, 100% retrocompatible).
+  - `crates/randydesk-host/src/tls.rs`: fallback seguro a `%APPDATA%` si `ProgramData\host_key.der` tiene ACL solo para `SYSTEM`/`Admin` en modo no elevado.
+  - `crates/randydesk-tauri/src/session.rs`, `relay_session.rs` & `crates/randydesk-client/src/net.rs`: `FramedReader` en `ctrl_recv`/`video_recv`, circuito `direct_probe_cooldown` (`30s → 120s → Relay fijo`, reset si QUIC sano `>= 120s`) y watchdog Relay `25s` sobre actividad real del host.
+  - `crates/randydesk-host/tests/quic_loopback.rs` & `crates/randydesk-relay/tests/relay_e2e.rs`: pruebas de estrés end-to-end HD LZ4 + cambio en vivo a H.264 bajo preempción cada 4 ms y Relay E2E fragmentado con Pongs continuos.
+- **Verificación ejecutada:**
+  - `npm run build` (`apps/randydesk-ui/`): OK (`1.87s`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: OK (0 warnings).
+  - `cargo test --workspace`: **98/98 passed** (0 failed).
+  - `cargo build -p randydesk-tauri --release`: OK (`RandyDesk.exe`, `19.25 MB`, SHA-256 `ef089949cb452baace88ff9cdaa129dbd7582fb2169f71e11dc1b0c6f0e9c8eb`).
+- **Próximos pasos:** Actualizar equipos a `v1.0.8` y validar fluidez en vivo por QUIC/P2P directo y Relay E2E.

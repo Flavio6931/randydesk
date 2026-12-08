@@ -14,7 +14,7 @@ pub use auth::{
     parse_numeric_id, verify_proof,
 };
 pub use e2e::{E2eCipher, E2eDecryptor, E2eEncryptor, E2eError, E2eKeypair};
-pub use framing::{read_msg, write_msg, FramingError};
+pub use framing::{read_msg, write_msg, FramedReader, FramingError};
 pub use message::{
     AudioCodec, AudioFrame, ClientMsg, CodecKind, CursorKind, EncodedTile, FileEntry, HostMsg,
     InputEvent, MonitorInfo, MouseButton, StreamSettings,

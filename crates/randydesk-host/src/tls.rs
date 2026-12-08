@@ -95,5 +95,14 @@ pub fn format_sha256_fingerprint(cert_der: &[u8]) -> String {
 }
 
 fn identity_dir() -> Result<PathBuf> {
-    Ok(crate::win_service::shared_host_data_dir())
+    let primary = crate::win_service::shared_host_data_dir();
+    let key_path = primary.join("host_key.der");
+    // Si ProgramData tiene ACL endurecida solo para SYSTEM/Admin y corremos sin privilegios,
+    // hacemos fallback seguro al directorio del usuario para evitar fallo de arranque.
+    if key_path.exists() && fs::File::open(&key_path).is_err() {
+        if let Some(proj) = directories::ProjectDirs::from("com", "RandyDesk", "RandyDesk") {
+            return Ok(proj.config_dir().to_path_buf());
+        }
+    }
+    Ok(primary)
 }
