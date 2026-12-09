@@ -33,7 +33,7 @@ pub const DEFAULT_RELAY_URL: &str = "wss://randydesk-relay.copiaste2024.workers.
 pub const LEGACY_RELAY_URL: &str = "wss://randydesk-relay.onrender.com";
 
 /// Versión actual del protocolo de comunicación.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Tamaño de bloque usado en transferencias de archivos cifradas (128 KiB).
 pub const FILE_CHUNK_SIZE: usize = 128 * 1024;

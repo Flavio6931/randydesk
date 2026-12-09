@@ -713,6 +713,9 @@ export async function openSession(params: {
       ],
       active_monitor: 0,
       cursor: 'default',
+      remote_is_system: true,
+      remote_is_elevated: true,
+      remote_uipi_blocked: false,
     };
     const entry = { state, timer: null as number | null, frameTick: 0 };
     entry.timer = window.setInterval(() => {
@@ -880,6 +883,12 @@ export async function setBlockRemoteInput(
 ): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>('set_block_remote_input', { sessionId, enabled });
+}
+
+/** Solicita al anfitrión remoto iniciar la instalación de RandyDesk como servicio Windows SYSTEM. */
+export async function requestRemoteInstall(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('request_remote_install', { sessionId });
 }
 
 export async function listRemoteFiles(

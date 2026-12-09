@@ -195,9 +195,11 @@ async fn relay_healthcheck_and_e2e_session_work_end_to_end() -> Result<()> {
 
         let mut got_pong = false;
         let mut got_frame = false;
-        while !(got_pong && got_frame) {
+        let mut got_privilege = false;
+        while !(got_pong && got_frame && got_privilege) {
             match next_e2e(&mut ws, &mut cipher).await? {
                 HostMsg::Pong(777) => got_pong = true,
+                HostMsg::PrivilegeState { .. } => got_privilege = true,
                 HostMsg::VideoFrame {
                     width,
                     height,

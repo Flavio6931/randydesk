@@ -418,7 +418,12 @@ pub fn is_foreground_window_elevated() -> bool {
         }
         match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             Ok(proc_handle) => {
-                let res = is_handle_elevated(proc_handle).unwrap_or(false);
+                let res = match is_handle_elevated(proc_handle) {
+                    Ok(elevated) => elevated,
+                    Err(err) => {
+                        err.code() == ERROR_ACCESS_DENIED.to_hresult() && !is_process_elevated()
+                    }
+                };
                 let _ = CloseHandle(proc_handle);
                 res
             }
@@ -427,9 +432,17 @@ pub fn is_foreground_window_elevated() -> bool {
     }
 }
 
-unsafe fn is_handle_elevated(proc_handle: HANDLE) -> Option<bool> {
+/// Indica en tiempo real si la ventana activa en primer plano está bloqueada por UIPI para este proceso.
+pub fn is_uipi_currently_blocked() -> bool {
+    if crate::win_service::is_running_as_system() || is_process_elevated() {
+        return false;
+    }
+    is_foreground_window_elevated()
+}
+
+unsafe fn is_handle_elevated(proc_handle: HANDLE) -> windows::core::Result<bool> {
     let mut token = HANDLE::default();
-    OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token).ok()?;
+    OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token)?;
     let mut elevation = TOKEN_ELEVATION::default();
     let mut ret_len = 0u32;
     let res = GetTokenInformation(
@@ -440,8 +453,8 @@ unsafe fn is_handle_elevated(proc_handle: HANDLE) -> Option<bool> {
         &mut ret_len,
     );
     let _ = CloseHandle(token);
-    res.ok()?;
-    Some(elevation.TokenIsElevated != 0)
+    res?;
+    Ok(elevation.TokenIsElevated != 0)
 }
 
 /// Indica si se detectó un bloqueo UIPI reciente (ventana remota elevada con RandyDesk sin elevar).

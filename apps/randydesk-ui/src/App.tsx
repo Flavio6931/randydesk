@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ShieldAlert, X } from 'lucide-react';
 import type {
   AccessIdentity,
   AppSettings,
@@ -26,10 +27,13 @@ import {
   getSettings,
   getUpdateState,
   hideToTray,
+  installAppToWindows,
+  installOrUpdateService,
   listHosts,
   openSession,
   saveHost,
   setMinimizeToTray,
+  startSystemService,
   toggleFavorite,
   type FramePacket,
 } from './lib/tauri';
@@ -62,6 +66,8 @@ export const App: React.FC = () => {
   const [sessions, setSessions] = useState<SessionTabItem[]>([]);
   const [copiedId, setCopiedId] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [systemNoticeDismissed, setSystemNoticeDismissed] = useState(false);
+  const [systemNoticeBusy, setSystemNoticeBusy] = useState(false);
 
   // Modales
   const [hostModalOpen, setHostModalOpen] = useState(false);
@@ -381,6 +387,49 @@ export const App: React.FC = () => {
     });
   }, [addToast]);
 
+  const showLocalSystemNotice =
+    activeTab === 'home' &&
+    hostInfo !== null &&
+    !hostInfo.is_system &&
+    hostInfo.service_status !== 'running' &&
+    hostInfo.service_status !== 'pending' &&
+    !systemNoticeDismissed;
+
+  const needsWindowsInstall =
+    !installStatus?.installed || !installStatus?.running_from_installed;
+  const localSystemActionLabel = needsWindowsInstall
+    ? 'Instalar en Windows'
+    : hostInfo?.service_status === 'stopped'
+    ? 'Iniciar servicio SYSTEM'
+    : 'Activar servicio SYSTEM';
+
+  /** Ejecuta la acción de 1 clic para instalar RandyDesk o activar el servicio local SYSTEM. */
+  const handleLocalSystemNoticeAction = useCallback(async () => {
+    if (!hostInfo || systemNoticeBusy) return;
+    setSystemNoticeBusy(true);
+    try {
+      if (!installStatus?.installed || !installStatus?.running_from_installed) {
+        await installAppToWindows();
+        addToast(
+          'success',
+          'Instalando RandyDesk en Windows... La versión instalada se abrirá en unos segundos.'
+        );
+      } else if (hostInfo.service_status === 'stopped') {
+        await startSystemService();
+        await refreshAll();
+        addToast('success', 'Servicio Windows SYSTEM iniciado correctamente.');
+      } else {
+        await installOrUpdateService();
+        await refreshAll();
+        addToast('success', 'Servicio Windows SYSTEM activado correctamente.');
+      }
+    } catch (err) {
+      addToast('error', extractErrorMessage(err));
+    } finally {
+      setSystemNoticeBusy(false);
+    }
+  }, [hostInfo, installStatus, systemNoticeBusy, addToast, refreshAll]);
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B0D11] text-[#E6EDF3] overflow-hidden">
       {/* Barra de título personalizada sin bordes (42px) */}
@@ -418,6 +467,43 @@ export const App: React.FC = () => {
           />
 
           <main className="flex-1 flex flex-col min-w-0 bg-[#0B0D11] overflow-hidden">
+            {showLocalSystemNotice && (
+              <div className="shrink-0 px-4 py-2.5 bg-[#F59E0B]/10 border-b border-[#F59E0B]/30 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <div className="w-8 h-8 rounded-lg bg-[#F59E0B]/15 border border-[#F59E0B]/35 flex items-center justify-center shrink-0">
+                    <ShieldAlert className="w-4 h-4 text-[#FCD34D]" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[12.5px] font-semibold text-[#FEF3C7] leading-snug">
+                      Permisos limitados — Instala RandyDesk para control completo (SYSTEM)
+                    </p>
+                    <p className="text-[11.5px] text-[#FCD34D]/80 leading-snug">
+                      Sin el servicio instalado, Windows bloquea el Administrador de tareas, ventanas UAC y Ctrl+Alt+Supr.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={systemNoticeBusy}
+                    onClick={handleLocalSystemNoticeAction}
+                    className="h-8 px-3 rounded-lg bg-[#F59E0B] hover:bg-[#FBBF24] text-[#0B0D11] text-[12px] font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    <span>{systemNoticeBusy ? 'Aplicando...' : localSystemActionLabel}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSystemNoticeDismissed(true)}
+                    title="Ocultar aviso por ahora"
+                    aria-label="Ocultar aviso por ahora"
+                    className="h-7 w-7 rounded-lg flex items-center justify-center text-[#FCD34D]/75 hover:text-[#FEF3C7] hover:bg-[#F59E0B]/20 transition-colors shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {activeSection === 'hosts' && (
               <HostsView
                 hosts={hosts}

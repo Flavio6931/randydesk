@@ -9,6 +9,7 @@ use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{error, info};
 use windows::core::{w, PCWSTR, PWSTR};
@@ -63,6 +64,7 @@ const PROGRAM_DATA_DIR: &str = r"C:\ProgramData\RandyDesk";
 const REG_POLICY_SYSTEM_SUBKEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
 const STATE_STALE_SECS: u64 = 20;
+const REMOTE_ELEV_COOLDOWN: Duration = Duration::from_secs(15);
 /// DACL segura: SYSTEM y Administradores tienen control total; el usuario interactivo local (`IU`)
 /// solo puede iniciar, detener y consultar el servicio bajo demanda (sin permiso de modificar ni borrar).
 const ON_DEMAND_SERVICE_SDDL: &str =
@@ -70,6 +72,7 @@ const ON_DEMAND_SERVICE_SDDL: &str =
 
 static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SERVICE_STATUS_HANDLE_RAW: AtomicIsize = AtomicIsize::new(0);
+static LAST_REMOTE_ELEV_REQ: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 /// Estado instalado del servicio de Windows en el equipo local.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -405,6 +408,96 @@ pub fn request_install_service_elevated(
 pub fn request_uninstall_service_elevated() -> Result<()> {
     let exe = std::env::current_exe()?;
     launch_elevated_action(&exe, "--uninstall-service")
+}
+
+/// Evalúa y actualiza la ventana de enfriamiento para solicitudes remotas de elevación UAC.
+pub(crate) fn should_allow_remote_elevation_request(
+    last_req: &mut Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+) -> bool {
+    if let Some(prev) = *last_req {
+        if now.saturating_duration_since(prev) < cooldown {
+            return false;
+        }
+    }
+    *last_req = Some(now);
+    true
+}
+
+/// Compara dos rutas Windows de forma insensible a mayúsculas, barras y prefijo `\\?\`.
+pub(crate) fn paths_equal_ci(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// Construye argumentos CLI para `--install-app` desde una solicitud remota de elevación.
+pub(crate) fn build_remote_install_app_args(host_id: &str, source_dir: Option<&Path>) -> String {
+    let mut args = String::from("--install-app");
+    let trimmed_id = host_id.trim();
+    if !trimmed_id.is_empty() {
+        args.push_str(&format!(" --host-id {}", quote_arg(trimmed_id)));
+    }
+    if let Some(dir) = source_dir {
+        let dir_str = dir.to_string_lossy();
+        let trimmed_dir = dir_str.trim();
+        if !trimmed_dir.is_empty() {
+            args.push_str(&format!(" --source-dir {}", quote_arg(trimmed_dir)));
+        }
+    }
+    args
+}
+
+/// Solicita elevación UAC remota para instalar RandyDesk o iniciar el servicio `SYSTEM` (con cooldown de 15s).
+pub fn request_remote_install_elevated(
+    host_id: &str,
+    port: u16,
+    password: &str,
+    relay_url: Option<&str>,
+) -> Result<()> {
+    if is_running_as_system() {
+        return Ok(());
+    }
+
+    let lock = LAST_REMOTE_ELEV_REQ.get_or_init(|| Mutex::new(None));
+    {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !should_allow_remote_elevation_request(&mut guard, Instant::now(), REMOTE_ELEV_COOLDOWN) {
+            info!("Solicitud remota de instalación/elevación omitida por cooldown activo (15s)");
+            return Ok(());
+        }
+    }
+
+    let cfg = ServiceConfig {
+        port,
+        password: password.to_string(),
+        relay_url: relay_url.map(ToString::to_string),
+        monitor: 0,
+    };
+    let _ = save_service_config(&cfg);
+
+    let exe = std::env::current_exe().context("no se pudo resolver el ejecutable actual")?;
+    if paths_equal_ci(&exe, &installed_exe_path()) {
+        return request_install_service_elevated(host_id, port, password, relay_url);
+    }
+
+    let is_randydesk_gui = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("RandyDesk.exe"));
+    if is_randydesk_gui {
+        let source_dir =
+            ProjectDirs::from("com", "RandyDesk", "RandyDesk").map(|p| p.config_dir().to_path_buf());
+        let args = build_remote_install_app_args(host_id, source_dir.as_deref());
+        return launch_elevated_action(&exe, &args);
+    }
+
+    request_install_service_elevated(host_id, port, password, relay_url)
 }
 
 fn launch_elevated_action(exe: &Path, args: &str) -> Result<()> {
@@ -1148,5 +1241,54 @@ mod tests {
         assert!(!iu_ace.contains("SD"), "IU no debe poder borrar el servicio");
         assert!(!iu_ace.contains("WD"), "IU no debe poder alterar la DACL");
         assert!(!iu_ace.contains("WO"), "IU no debe poder tomar propiedad");
+    }
+
+    #[test]
+    fn remote_elevation_cooldown_throttles_within_window_and_allows_after() {
+        let mut last = None;
+        let t0 = Instant::now();
+        let cooldown = Duration::from_secs(15);
+
+        assert!(should_allow_remote_elevation_request(&mut last, t0, cooldown));
+        assert_eq!(last, Some(t0));
+        assert!(!should_allow_remote_elevation_request(
+            &mut last,
+            t0 + Duration::from_secs(1),
+            cooldown
+        ));
+        assert!(!should_allow_remote_elevation_request(
+            &mut last,
+            t0 + Duration::from_secs(14),
+            cooldown
+        ));
+        assert_eq!(last, Some(t0));
+
+        let t_ok = t0 + Duration::from_secs(15);
+        assert!(should_allow_remote_elevation_request(&mut last, t_ok, cooldown));
+        assert_eq!(last, Some(t_ok));
+        assert!(!should_allow_remote_elevation_request(
+            &mut last,
+            t_ok + Duration::from_secs(5),
+            cooldown
+        ));
+    }
+
+    #[test]
+    fn builds_remote_install_app_args_and_compares_paths_ci() {
+        assert_eq!(
+            build_remote_install_app_args(
+                "482910331",
+                Some(Path::new(r"C:\Users\Flavio\AppData\Roaming\RandyDesk\config"))
+            ),
+            r#"--install-app --host-id "482910331" --source-dir "C:\Users\Flavio\AppData\Roaming\RandyDesk\config""#
+        );
+        assert!(paths_equal_ci(
+            Path::new(r"C:\Program Files\RandyDesk\RandyDesk.exe"),
+            Path::new(r"\\?\c:/program files/randydesk/randydesk.exe")
+        ));
+        assert!(!paths_equal_ci(
+            Path::new(r"C:\Users\Flavio\Downloads\RandyDesk.exe"),
+            Path::new(r"C:\Program Files\RandyDesk\RandyDesk.exe")
+        ));
     }
 }

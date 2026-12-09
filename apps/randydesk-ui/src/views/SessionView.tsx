@@ -27,6 +27,7 @@ import {
   Scan,
   Upload,
   Ban,
+  X,
 } from 'lucide-react';
 import type {
   CodecKind,
@@ -37,6 +38,7 @@ import type {
 } from '../types/randydesk';
 import {
   getSessionState,
+  requestRemoteInstall,
   sendKeyEvent,
   sendMouseEvent,
   sendSpecialAction,
@@ -106,6 +108,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
     monitors: [],
     active_monitor: 0,
     cursor: 'default',
+    remote_is_system: null,
+    remote_is_elevated: null,
+    remote_uipi_blocked: false,
   });
 
   // Barra flotante 2.0 y modos de sesión
@@ -122,6 +127,11 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const [viewOnly, setViewOnly] = useState(false);
   const [remoteInputBlocked, setRemoteInputBlocked] = useState(false);
   const [captureSystemKeys, setCaptureSystemKeys] = useState(true);
+  const [uipiDismissed, setUipiDismissed] = useState(false);
+  const [requestingRemoteInstall, setRequestingRemoteInstall] = useState(false);
+  const [installRequestCooldown, setInstallRequestCooldown] = useState(false);
+  const prevUipiBlockedRef = useRef<boolean>(false);
+  const installCooldownTimerRef = useRef<number | null>(null);
 
   // Ajustes en vivo de transmisión (siempre 100% calidad, escala nativa y 30 FPS estables)
   const [codec, setCodec] = useState<CodecKind>(session.codec);
@@ -566,8 +576,66 @@ export const SessionView: React.FC<SessionViewProps> = ({
   useEffect(() => {
     if (state.status !== 'connected') {
       setRemoteInputBlocked(false);
+      setUipiDismissed(false);
+      prevUipiBlockedRef.current = false;
     }
   }, [state.status]);
+
+  // Reinicia el descarte del aviso UIPI cada vez que ocurre un nuevo episodio de bloqueo (false -> true)
+  useEffect(() => {
+    const blocked = Boolean(state.remote_uipi_blocked);
+    if (blocked && !prevUipiBlockedRef.current) {
+      setUipiDismissed(false);
+    }
+    prevUipiBlockedRef.current = blocked;
+  }, [state.remote_uipi_blocked]);
+
+  useEffect(() => {
+    return () => {
+      if (installCooldownTimerRef.current !== null) {
+        window.clearTimeout(installCooldownTimerRef.current);
+      }
+    };
+  }, []);
+
+  const remoteInstallBusy = requestingRemoteInstall || installRequestCooldown;
+
+  /** Solicita al equipo remoto lanzar la instalación de RandyDesk como servicio SYSTEM (UAC local). */
+  const handleRequestRemoteInstall = useCallback(async () => {
+    if (state.status !== 'connected' || requestingRemoteInstall || installRequestCooldown) {
+      return;
+    }
+    setActivePopover('none');
+    setRequestingRemoteInstall(true);
+    try {
+      await requestRemoteInstall(session.sessionId);
+      onToast(
+        'success',
+        'Solicitud enviada al equipo remoto. Pide al usuario que pulse Sí en el aviso de Windows.'
+      );
+      setInstallRequestCooldown(true);
+      if (installCooldownTimerRef.current !== null) {
+        window.clearTimeout(installCooldownTimerRef.current);
+      }
+      installCooldownTimerRef.current = window.setTimeout(() => {
+        setInstallRequestCooldown(false);
+        installCooldownTimerRef.current = null;
+      }, 6000);
+    } catch (err) {
+      onToast(
+        'error',
+        `No se pudo solicitar la instalación remota: ${extractErrorMessage(err)}`
+      );
+    } finally {
+      setRequestingRemoteInstall(false);
+    }
+  }, [
+    state.status,
+    requestingRemoteInstall,
+    installRequestCooldown,
+    session.sessionId,
+    onToast,
+  ]);
 
   const handleToggleBlockRemoteInput = async () => {
     if (state.status !== 'connected') return;
@@ -668,7 +736,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
         className="absolute top-2 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center max-w-[calc(100%-16px)]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex flex-nowrap items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#141821]/92 backdrop-blur-xl border border-[#2A3347] shadow-glass text-[12px] whitespace-nowrap">
+        <div className="relative z-20 flex flex-nowrap items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#141821]/92 backdrop-blur-xl border border-[#2A3347] shadow-glass text-[12px] whitespace-nowrap">
           {/* Telemetría compacta siempre visible */}
           <div className="flex items-center gap-1.5 pl-1 pr-1 shrink-0 whitespace-nowrap">
             <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotClass}`} />
@@ -708,6 +776,26 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 GPU
               </span>
             )}
+            {state.status === 'connected' &&
+              state.remote_is_system === false &&
+              !state.remote_is_elevated && (
+                <button
+                  type="button"
+                  disabled={remoteInstallBusy}
+                  onClick={handleRequestRemoteInstall}
+                  title="El equipo remoto no tiene RandyDesk instalado como servicio SYSTEM — clic para solicitar instalación"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 border border-[#F59E0B]/40 text-[10.5px] font-semibold text-[#FCD34D] transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  <ShieldAlert className="w-3 h-3 shrink-0" />
+                  <span>
+                    {requestingRemoteInstall
+                      ? 'Enviando…'
+                      : installRequestCooldown
+                      ? 'Solicitado'
+                      : 'Sin SYSTEM'}
+                  </span>
+                </button>
+              )}
             {viewOnly && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#F59E0B]/15 border border-[#F59E0B]/35 text-[10.5px] font-semibold text-[#FCD34D] whitespace-nowrap shrink-0">
                 <Eye className="w-3 h-3 shrink-0" />
@@ -913,7 +1001,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 </button>
 
                 {activePopover === 'actions' && (
-                  <div className="absolute right-0 top-10 w-56 p-1.5 rounded-xl bg-[#141821] border border-[#2A3347] shadow-glass space-y-0.5 text-[12px]">
+                  <div className="absolute right-0 top-10 w-64 p-1.5 rounded-xl bg-[#141821] border border-[#2A3347] shadow-glass space-y-0.5 text-[12px] whitespace-normal">
                     {[
                       { action: 'sas' as SpecialAction, label: 'Ctrl + Alt + Supr (SAS)', icon: ShieldAlert },
                       { action: 'lock' as SpecialAction, label: 'Bloquear equipo', icon: Lock },
@@ -931,11 +1019,31 @@ export const SessionView: React.FC<SessionViewProps> = ({
                           onClick={() => triggerAction(item.action, item.label)}
                           className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-[#E6EDF3] hover:bg-[#1B202C] transition-colors"
                         >
-                          <Icon className="w-3.5 h-3.5 text-[#79B8FF]" />
+                          <Icon className="w-3.5 h-3.5 text-[#79B8FF] shrink-0" />
                           <span>{item.label}</span>
                         </button>
                       );
                     })}
+                    {state.remote_is_system === false && (
+                      <>
+                        <div className="my-1 border-t border-[#1F2533]" />
+                        <button
+                          type="button"
+                          disabled={state.status !== 'connected' || remoteInstallBusy}
+                          onClick={handleRequestRemoteInstall}
+                          className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-[#FCD34D] bg-[#F59E0B]/10 hover:bg-[#F59E0B]/20 border border-[#F59E0B]/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          <ShieldAlert className="w-3.5 h-3.5 text-[#FCD34D] shrink-0" />
+                          <span className="leading-snug font-medium">
+                            {requestingRemoteInstall
+                              ? 'Enviando solicitud...'
+                              : installRequestCooldown
+                              ? 'Solicitud enviada al equipo'
+                              : 'Instalar servicio SYSTEM en PC remota'}
+                          </span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -1088,6 +1196,43 @@ export const SessionView: React.FC<SessionViewProps> = ({
             )}
           </button>
         </div>
+
+        {/* Aviso flotante cuando una ventana elevada de Windows (UIPI) bloquea el control remoto */}
+        {state.status === 'connected' &&
+          Boolean(state.remote_uipi_blocked) &&
+          !uipiDismissed && (
+            <div className="relative z-10 mt-2 w-full max-w-[680px] px-3.5 py-2 rounded-xl bg-[#1A1610]/95 backdrop-blur-xl border border-[#F59E0B]/45 shadow-glass flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 text-[11.5px]">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldAlert className="w-4 h-4 text-[#FCD34D] shrink-0" />
+                <span className="text-[#FEF3C7] leading-snug">
+                  Ventana de Administrador bloqueada por Windows (UIPI) — este equipo remoto necesita RandyDesk instalado (SYSTEM) para controlar Administrador de tareas y UAC.
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={remoteInstallBusy}
+                  onClick={handleRequestRemoteInstall}
+                  className="h-7 px-2.5 rounded-lg bg-[#F59E0B] hover:bg-[#FBBF24] text-[#0B0D11] text-[11px] font-semibold whitespace-nowrap transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {requestingRemoteInstall
+                    ? 'Enviando...'
+                    : installRequestCooldown
+                    ? 'Solicitud enviada'
+                    : 'Solicitar instalación en PC remota'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUipiDismissed(true)}
+                  title="Ocultar aviso"
+                  aria-label="Ocultar aviso"
+                  className="h-6 w-6 rounded-md flex items-center justify-center text-[#FCD34D]/80 hover:text-[#FEF3C7] hover:bg-[#F59E0B]/20 transition-colors shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
       </div>
 
       {/* ================================================================= */}

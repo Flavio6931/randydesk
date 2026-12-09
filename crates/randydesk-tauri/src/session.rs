@@ -63,6 +63,7 @@ pub enum SessionCmd {
     LockWorkStation,
     SendSas,
     RequestKeyframe,
+    RequestRemoteInstall,
     ClipboardSet(String),
     ClipboardGet,
     ListFiles {
@@ -97,6 +98,9 @@ pub struct SessionStateDto {
     pub active_monitor: u8,
     pub cursor: String,
     pub transfers: Vec<FileTransferProgressDto>,
+    pub remote_is_system: Option<bool>,
+    pub remote_is_elevated: Option<bool>,
+    pub remote_uipi_blocked: bool,
 }
 
 /// Estado compartido entre el supervisor de red y las lecturas de `get_session_state`.
@@ -118,6 +122,9 @@ pub struct SharedSessionState {
     pub last_thumb_save: Instant,
     pub last_frame_at: Option<Instant>,
     pub transfer_tracker: TransferTracker,
+    pub remote_is_system: Option<bool>,
+    pub remote_is_elevated: Option<bool>,
+    pub remote_uipi_blocked: bool,
 }
 
 impl SharedSessionState {
@@ -140,6 +147,9 @@ impl SharedSessionState {
             last_thumb_save: Instant::now() - Duration::from_secs(40),
             last_frame_at: None,
             transfer_tracker: TransferTracker::new(),
+            remote_is_system: None,
+            remote_is_elevated: None,
+            remote_uipi_blocked: false,
         }
     }
 
@@ -161,6 +171,9 @@ impl SharedSessionState {
             active_monitor: self.active_monitor,
             cursor: self.cursor.clone(),
             transfers: self.transfer_tracker.snapshot(),
+            remote_is_system: self.remote_is_system,
+            remote_is_elevated: self.remote_is_elevated,
+            remote_uipi_blocked: self.remote_uipi_blocked,
         }
     }
 }
@@ -285,6 +298,9 @@ impl SessionManager {
                 active_monitor: 0,
                 cursor: "default".to_string(),
                 transfers: Vec::new(),
+                remote_is_system: None,
+                remote_is_elevated: None,
+                remote_uipi_blocked: false,
             });
         };
         let guard = sess
@@ -359,6 +375,14 @@ impl SessionManager {
         let tx = self.cmd_sender(session_id)?;
         tx.try_send(SessionCmd::SetBlockRemoteInput(enabled))
             .map_err(|_| "No se pudo enviar la orden de bloqueo a la sesión activa".to_string())
+    }
+
+    /// Solicita al equipo remoto iniciar la instalación de RandyDesk como servicio SYSTEM (con UAC local).
+    pub fn request_remote_install(&self, session_id: &str) -> Result<(), String> {
+        let tx = self.cmd_sender(session_id)?;
+        tx.try_send(SessionCmd::RequestRemoteInstall).map_err(|_| {
+            "No se pudo enviar la solicitud de instalación a la sesión activa".to_string()
+        })
     }
 
     /// Ejecuta una acción especial remota (`sas`, `lock`, `taskmgr`, `win`, `keyframe`, `clipboard_*`).
@@ -784,6 +808,7 @@ async fn session_supervisor(
                 if let Ok(mut guard) = shared.lock() {
                     guard.status = "reconnecting".to_string();
                     guard.error = Some(format!("{err}"));
+                    guard.remote_uipi_blocked = false;
                 }
 
                 tokio::select! {
@@ -1236,6 +1261,9 @@ async fn run_single_session(
                     Some(SessionCmd::RequestKeyframe) => {
                         write_msg(&mut ctrl_send, &ClientMsg::RequestKeyframe).await?;
                     }
+                    Some(SessionCmd::RequestRemoteInstall) => {
+                        write_msg(&mut ctrl_send, &ClientMsg::RequestRemoteInstall).await?;
+                    }
                     Some(SessionCmd::ClipboardSet(text)) => {
                         write_msg(&mut ctrl_send, &ClientMsg::ClipboardSet(text)).await?;
                     }
@@ -1288,6 +1316,17 @@ async fn run_single_session(
                     }
                     HostMsg::AudioData(frame) => {
                         audio_player.push_frame(&frame);
+                    }
+                    HostMsg::PrivilegeState {
+                        is_system,
+                        is_elevated,
+                        uipi_blocked,
+                    } => {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.remote_is_system = Some(is_system);
+                            guard.remote_is_elevated = Some(is_elevated);
+                            guard.remote_uipi_blocked = uipi_blocked;
+                        }
                     }
                     other => {
                         files.handle_host_msg(other);
@@ -1400,5 +1439,22 @@ mod tests {
         count_unique_frame(Some(43), &mut last_id, &mut count);
         count_unique_frame(Some(44), &mut last_id, &mut count);
         assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn shared_session_state_initializes_and_propagates_privilege_fields() {
+        let mut st = SharedSessionState::connecting("PC-Remota".to_string());
+        let initial = st.to_dto();
+        assert_eq!(initial.remote_is_system, None);
+        assert_eq!(initial.remote_is_elevated, None);
+        assert!(!initial.remote_uipi_blocked);
+
+        st.remote_is_system = Some(false);
+        st.remote_is_elevated = Some(true);
+        st.remote_uipi_blocked = true;
+        let updated = st.to_dto();
+        assert_eq!(updated.remote_is_system, Some(false));
+        assert_eq!(updated.remote_is_elevated, Some(true));
+        assert!(updated.remote_uipi_blocked);
     }
 }

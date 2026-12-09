@@ -190,17 +190,25 @@ async fn quic_loopback_rejects_bad_password_and_streams_frame_on_valid_auth() ->
         assert!(matches!(res, HostMsg::AuthResult { ok: true, .. }));
         assert_eq!(capturer_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // Ping -> Pong (ignorando mensajes auxiliares como MonitorList/CursorShape)
+        // Ping -> Pong (verificando PrivilegeState v6 e ignorando mensajes auxiliares como MonitorList/CursorShape)
         write_msg(&mut tx, &ClientMsg::Ping(12345)).await?;
+        let mut saw_privilege_state = false;
         loop {
             match read_msg::<_, HostMsg>(&mut rx).await? {
                 HostMsg::Pong(12345) => break,
+                HostMsg::PrivilegeState { .. } => {
+                    saw_privilege_state = true;
+                }
                 HostMsg::MonitorList { .. } | HostMsg::CursorShape(_) | HostMsg::AudioData(_) => {
                     continue
                 }
                 other => panic!("se esperaba Pong(12345), llegó {other:?}"),
             }
         }
+        assert!(
+            saw_privilege_state,
+            "el host v6 debe emitir HostMsg::PrivilegeState tras autenticar"
+        );
 
         // Recibir VideoFrame por el stream unidireccional de video
         let mut video_rx = conn.accept_uni().await?;

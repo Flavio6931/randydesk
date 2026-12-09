@@ -172,6 +172,9 @@ export interface SessionState {
   active_monitor: number;
   cursor?: string;
   transfers?: FileTransferProgress[];
+  remote_is_system?: boolean | null;
+  remote_is_elevated?: boolean | null;
+  remote_uipi_blocked?: boolean;
 }
 
 export type SpecialAction =

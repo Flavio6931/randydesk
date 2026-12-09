@@ -14,8 +14,8 @@ use randydesk_proto::{
     E2eKeypair, HostMsg, MIN_PROTOCOL_VERSION, P2P_PUNCH_MAGIC, PROTOCOL_VERSION,
 };
 use std::fs;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -32,6 +32,47 @@ const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const BRIDGE_IDLE_CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Tamaño máximo aproximado de lote de tiles por mensaje WebSocket en Relay para no bloquear Pong/control.
 const RELAY_VIDEO_CHUNK_BUDGET_BYTES: usize = 256 * 1024;
+
+static ACTIVE_RELAY_URL: OnceLock<Mutex<Option<(u64, String)>>> = OnceLock::new();
+static ACTIVE_RELAY_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Devuelve la URL del Relay actualmente registrada en el bucle saliente del host (si está activo).
+pub(crate) fn active_relay_url() -> Option<String> {
+    ACTIVE_RELAY_URL
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.as_ref().map(|(_, url)| url.clone()))
+}
+
+struct ActiveRelayUrlGuard {
+    generation: u64,
+}
+
+impl ActiveRelayUrlGuard {
+    fn enter(url: String) -> Self {
+        let generation = ACTIVE_RELAY_GEN
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let lock = ACTIVE_RELAY_URL.get_or_init(|| Mutex::new(None));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((generation, url));
+        Self { generation }
+    }
+}
+
+impl Drop for ActiveRelayUrlGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = ACTIVE_RELAY_URL.get() {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|(current_gen, _)| *current_gen == self.generation)
+            {
+                *guard = None;
+            }
+        }
+    }
+}
 
 /// Divide un `HostMsg::VideoFrame` multi-tile (LZ4/JPEG) en lotes pequeños para evitar bloqueos de
 /// latencia sobre WebSocket Relay; mantiene intactos los frames H.264 y cualquier mensaje de 0–1 tile.
@@ -201,12 +242,20 @@ pub async fn run_relay_loop(
     stop_flag: Arc<AtomicBool>,
 ) {
     let base = relay_url.trim_end_matches('/').to_string();
+    let _active_relay_guard = ActiveRelayUrlGuard::enter(base.clone());
     let claim_token = load_or_create_host_claim_token();
     let local_udp_port = cfg
         .punch_socket
         .as_ref()
         .and_then(|s| s.local_addr().ok())
         .map(|a| a.port());
+    let local_port = local_udp_port
+        .or_else(|| {
+            cfg.direct_endpoints
+                .iter()
+                .find_map(|ep| ep.parse::<std::net::SocketAddr>().ok().map(|sa| sa.port()))
+        })
+        .unwrap_or(randydesk_proto::DEFAULT_PORT);
     let nat_keepalive_target = if cfg.punch_socket.is_some()
         && cfg.direct_endpoints.iter().any(|ep| {
             ep.parse::<std::net::SocketAddr>()
@@ -287,13 +336,23 @@ pub async fn run_relay_loop(
                                         text_pong_supported = true;
                                     } else if let Some(session_id) = txt.strip_prefix("PAIR:") {
                                         let bridge_url = format!("{base}/ws/bridge/{session_id}");
+                                        let bridge_host_id = host_id.clone();
+                                        let bridge_relay_url = base.clone();
                                         let mut cfg_clone = live_cfg.clone();
                                         cfg_clone.direct_endpoints = refresh_local_direct_endpoints(
                                             &cfg.direct_endpoints,
                                             local_udp_port,
                                         );
                                         tokio::spawn(async move {
-                                            if let Err(err) = handle_relay_bridge_session(bridge_url, cfg_clone).await {
+                                            if let Err(err) = handle_relay_bridge_session(
+                                                bridge_url,
+                                                bridge_host_id,
+                                                bridge_relay_url,
+                                                local_port,
+                                                cfg_clone,
+                                            )
+                                            .await
+                                            {
                                                 warn!("Sesión Relay finalizada con error: {err:#}");
                                             }
                                         });
@@ -394,7 +453,13 @@ enum OutboundItem {
     Close,
 }
 
-async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) -> Result<()> {
+async fn handle_relay_bridge_session(
+    bridge_url: String,
+    host_id: String,
+    relay_url: String,
+    local_port: u16,
+    cfg: HostServerConfig,
+) -> Result<()> {
     let (mut ws, _) = tokio::time::timeout(
         BRIDGE_HANDSHAKE_TIMEOUT,
         tokio_tungstenite::connect_async_with_config(&bridge_url, None, true),
@@ -556,6 +621,25 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
         .await;
     }
 
+    let is_system = crate::win_service::is_running_as_system();
+    let is_elevated = input::is_process_elevated();
+    let mut last_uipi_blocked = if client_version >= 6 {
+        let uipi_blocked = input::is_uipi_currently_blocked();
+        let _ = send_e2e(
+            &mut ws,
+            &mut cipher,
+            &HostMsg::PrivilegeState {
+                is_system,
+                is_elevated,
+                uipi_blocked,
+            },
+        )
+        .await;
+        uipi_blocked
+    } else {
+        false
+    };
+
     if client_version >= 2 && !cfg.direct_endpoints.is_empty() {
         let _ = send_e2e(
             &mut ws,
@@ -700,6 +784,14 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
     let mut clip_watcher = clipboard::ClipboardWatcher::new();
     let mut clip_ticker = tokio::time::interval(Duration::from_millis(350));
     clip_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut privilege_ticker = if client_version >= 6 && !is_system && !is_elevated {
+        let mut t = tokio::time::interval(Duration::from_millis(500));
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        t.tick().await;
+        Some(t)
+    } else {
+        None
+    };
     let mut idle_ticker = tokio::time::interval(Duration::from_secs(10));
     idle_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_client_activity = Instant::now();
@@ -779,6 +871,25 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
                         Ok(ClientMsg::SetBlockRemoteInput(blocked)) => {
                             input_block.set_enabled(blocked);
                         }
+                        Ok(ClientMsg::RequestRemoteInstall) => {
+                            let req_host_id = host_id.clone();
+                            let req_password = cfg.password.clone();
+                            let req_relay = Some(relay_url.clone());
+                            tokio::task::spawn_blocking(move || {
+                                if let Err(err) =
+                                    crate::win_service::request_remote_install_elevated(
+                                        &req_host_id,
+                                        local_port,
+                                        &req_password,
+                                        req_relay.as_deref(),
+                                    )
+                                {
+                                    warn!(
+                                        "No se pudo solicitar instalación/elevación remota (Relay): {err:#}"
+                                    );
+                                }
+                            });
+                        }
                         Ok(other) => {
                             if let Some(unhandled) = file_mgr.handle_client_msg(other, &file_tx) {
                                 warn!("Mensaje inesperado en sesión Relay: {unhandled:?}");
@@ -813,6 +924,24 @@ async fn handle_relay_bridge_session(bridge_url: String, cfg: HostServerConfig) 
             _ = clip_ticker.tick() => {
                 if let Some(text) = clip_watcher.poll_changed() {
                     let _ = ctrl_tx.try_send(OutboundItem::Host(HostMsg::ClipboardData(text)));
+                }
+            }
+            _ = async {
+                if let Some(t) = privilege_ticker.as_mut() {
+                    t.tick().await;
+                }
+            }, if privilege_ticker.is_some() => {
+                let uipi_blocked = input::is_uipi_currently_blocked();
+                if uipi_blocked != last_uipi_blocked
+                    && ctrl_tx
+                        .try_send(OutboundItem::Host(HostMsg::PrivilegeState {
+                            is_system,
+                            is_elevated,
+                            uipi_blocked,
+                        }))
+                        .is_ok()
+                {
+                    last_uipi_blocked = uipi_blocked;
                 }
             }
             _ = idle_ticker.tick() => {
@@ -967,5 +1096,30 @@ mod tests {
             split_video_frame_for_relay(h264_frame, 150 * 1024).len(),
             1
         );
+    }
+
+    #[test]
+    fn active_relay_url_guard_ignores_stale_drop_on_overlap() {
+        let guard_old = ActiveRelayUrlGuard::enter("wss://relay-old.example.com".to_string());
+        assert_eq!(
+            active_relay_url().as_deref(),
+            Some("wss://relay-old.example.com")
+        );
+
+        let guard_new = ActiveRelayUrlGuard::enter("wss://relay-new.example.com".to_string());
+        assert_eq!(
+            active_relay_url().as_deref(),
+            Some("wss://relay-new.example.com")
+        );
+
+        // Soltar la guardia antigua tras iniciar una nueva no debe limpiar la URL activa.
+        drop(guard_old);
+        assert_eq!(
+            active_relay_url().as_deref(),
+            Some("wss://relay-new.example.com")
+        );
+
+        drop(guard_new);
+        assert_eq!(active_relay_url(), None);
     }
 }

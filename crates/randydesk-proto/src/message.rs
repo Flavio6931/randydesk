@@ -215,6 +215,8 @@ pub enum ClientMsg {
     P2pPunch { client_public_addr: String },
     /// Bloquea (`true`) o desbloquea (`false`) temporalmente el teclado y ratón físico local del host.
     SetBlockRemoteInput(bool),
+    /// Solicita al equipo remoto iniciar la instalación o elevación del servicio Windows SYSTEM (dispara UAC local).
+    RequestRemoteInstall,
 }
 
 /// Mensajes enviados por el host remoto hacia el cliente visor.
@@ -279,6 +281,12 @@ pub enum HostMsg {
     FileTransferDone { transfer_id: u64, saved_path: String },
     /// Error o cancelación de una transferencia de archivos.
     FileTransferError { transfer_id: u64, message: String },
+    /// Estado de privilegios del host remoto y detección en vivo de bloqueo UIPI sobre ventanas elevadas.
+    PrivilegeState {
+        is_system: bool,
+        is_elevated: bool,
+        uipi_blocked: bool,
+    },
 }
 
 #[cfg(test)]
@@ -328,6 +336,7 @@ mod tests {
             }),
             ClientMsg::SetBlockRemoteInput(true),
             ClientMsg::SetBlockRemoteInput(false),
+            ClientMsg::RequestRemoteInstall,
         ] {
             let bytes = bincode::serialize(&extra).expect("serialización comando");
             let back: ClientMsg = bincode::deserialize(&bytes).expect("deserialización comando");
@@ -435,5 +444,23 @@ mod tests {
         let enc_fl = bincode::serialize(&flist).expect("serialización file list");
         let dec_fl: HostMsg = bincode::deserialize(&enc_fl).expect("deserialización file list");
         assert_eq!(flist, dec_fl);
+
+        for priv_msg in [
+            HostMsg::PrivilegeState {
+                is_system: false,
+                is_elevated: false,
+                uipi_blocked: true,
+            },
+            HostMsg::PrivilegeState {
+                is_system: true,
+                is_elevated: true,
+                uipi_blocked: false,
+            },
+        ] {
+            let enc_p = bincode::serialize(&priv_msg).expect("serialización privilege_state");
+            let dec_p: HostMsg =
+                bincode::deserialize(&enc_p).expect("deserialización privilege_state");
+            assert_eq!(priv_msg, dec_p);
+        }
     }
 }

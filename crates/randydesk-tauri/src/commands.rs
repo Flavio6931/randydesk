@@ -726,6 +726,15 @@ pub fn set_block_remote_input(
     state.sessions.set_block_remote_input(&session_id, enabled)
 }
 
+/// Solicita al equipo remoto iniciar la instalación de RandyDesk como servicio SYSTEM (muestra UAC local).
+#[tauri::command]
+pub fn request_remote_install(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    state.sessions.request_remote_install(&session_id)
+}
+
 /// Devuelve el estado y métricas vivas de una sesión remota.
 #[tauri::command]
 pub fn get_session_state(

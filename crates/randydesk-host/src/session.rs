@@ -475,6 +475,24 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         .await?;
     }
 
+    let is_system = crate::win_service::is_running_as_system();
+    let is_elevated = input::is_process_elevated();
+    let initial_uipi_blocked = if client_version >= 6 {
+        let uipi_blocked = input::is_uipi_currently_blocked();
+        write_msg(
+            &mut ctrl_send,
+            &HostMsg::PrivilegeState {
+                is_system,
+                is_elevated,
+                uipi_blocked,
+            },
+        )
+        .await?;
+        uipi_blocked
+    } else {
+        false
+    };
+
     // 4. Abrir stream dedicado unidireccional para video (sin Head-of-Line con control)
     let mut video_send = conn
         .open_uni()
@@ -532,6 +550,15 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         Ok::<(), anyhow::Error>(())
     });
 
+    let priv_ctx = SessionPrivilegeCtx {
+        client_version,
+        is_system,
+        is_elevated,
+        last_uipi_blocked: initial_uipi_blocked,
+        local_port: resolve_local_port(&cfg),
+        password: cfg.password.clone(),
+    };
+
     let session_res = run_session_loops(
         &conn,
         &mut ctrl_send,
@@ -548,6 +575,7 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         &shared_settings,
         &scale_percent,
         &force_keyframe,
+        priv_ctx,
     )
     .await;
 
@@ -559,6 +587,29 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         let _ = t.join();
     }
     session_res
+}
+
+/// Contexto de privilegios y configuración local para notificaciones UIPI y elevación remota.
+struct SessionPrivilegeCtx {
+    client_version: u16,
+    is_system: bool,
+    is_elevated: bool,
+    last_uipi_blocked: bool,
+    local_port: u16,
+    password: String,
+}
+
+fn resolve_local_port(cfg: &HostServerConfig) -> u16 {
+    cfg.punch_socket
+        .as_ref()
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.port())
+        .or_else(|| {
+            cfg.direct_endpoints
+                .iter()
+                .find_map(|ep| ep.parse::<std::net::SocketAddr>().ok().map(|sa| sa.port()))
+        })
+        .unwrap_or(randydesk_proto::DEFAULT_PORT)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -578,10 +629,20 @@ async fn run_session_loops(
     shared_settings: &Arc<Mutex<StreamSettings>>,
     scale_percent: &Arc<AtomicU8>,
     force_keyframe: &Arc<AtomicBool>,
+    mut priv_ctx: SessionPrivilegeCtx,
 ) -> Result<()> {
     let mut clip_watcher = clipboard::ClipboardWatcher::new();
     let mut clip_ticker = tokio::time::interval(Duration::from_millis(350));
     clip_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut privilege_ticker =
+        if priv_ctx.client_version >= 6 && !priv_ctx.is_system && !priv_ctx.is_elevated {
+            let mut t = tokio::time::interval(Duration::from_millis(500));
+            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            t.tick().await;
+            Some(t)
+        } else {
+            None
+        };
     let mut file_mgr = crate::files::HostFileManager::new();
     let mut input_block = crate::input_block::RemoteInputBlockGuard::new();
 
@@ -648,6 +709,25 @@ async fn run_session_loops(
                     Ok(ClientMsg::SetBlockRemoteInput(blocked)) => {
                         input_block.set_enabled(blocked);
                     }
+                    Ok(ClientMsg::RequestRemoteInstall) => {
+                        let req_port = priv_ctx.local_port;
+                        let req_password = priv_ctx.password.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let host_id = crate::relay_agent::load_or_create_host_id();
+                            let relay_url = crate::relay_agent::active_relay_url()
+                                .or_else(|| crate::win_service::load_service_config().relay_url);
+                            if let Err(err) = crate::win_service::request_remote_install_elevated(
+                                &host_id,
+                                req_port,
+                                &req_password,
+                                relay_url.as_deref(),
+                            ) {
+                                warn!(
+                                    "No se pudo solicitar instalación/elevación remota (QUIC): {err:#}"
+                                );
+                            }
+                        });
+                    }
                     Ok(other) => {
                         if let Some(unhandled) = file_mgr.handle_client_msg(other, file_tx) {
                             warn!("Mensaje inesperado en sesión autenticada: {unhandled:?}");
@@ -670,6 +750,25 @@ async fn run_session_loops(
             _ = clip_ticker.tick() => {
                 if let Some(text) = clip_watcher.poll_changed() {
                     write_msg(ctrl_send, &HostMsg::ClipboardData(text)).await?;
+                }
+            }
+            _ = async {
+                if let Some(t) = privilege_ticker.as_mut() {
+                    t.tick().await;
+                }
+            }, if privilege_ticker.is_some() => {
+                let uipi_blocked = input::is_uipi_currently_blocked();
+                if uipi_blocked != priv_ctx.last_uipi_blocked {
+                    priv_ctx.last_uipi_blocked = uipi_blocked;
+                    write_msg(
+                        ctrl_send,
+                        &HostMsg::PrivilegeState {
+                            is_system: priv_ctx.is_system,
+                            is_elevated: priv_ctx.is_elevated,
+                            uipi_blocked,
+                        },
+                    )
+                    .await?;
                 }
             }
             video_res = &mut *video_writer_task => {

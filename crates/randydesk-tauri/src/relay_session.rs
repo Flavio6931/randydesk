@@ -311,6 +311,11 @@ pub async fn run_relay_session(
                     Some(SessionCmd::RequestKeyframe) => {
                         let _ = out_tx.send(OutboundClientItem::Client(ClientMsg::RequestKeyframe)).await;
                     }
+                    Some(SessionCmd::RequestRemoteInstall) => {
+                        let _ = out_tx
+                            .send(OutboundClientItem::Client(ClientMsg::RequestRemoteInstall))
+                            .await;
+                    }
                     Some(SessionCmd::ClipboardSet(text)) => {
                         let _ = out_tx.send(OutboundClientItem::Client(ClientMsg::ClipboardSet(text))).await;
                     }
@@ -367,6 +372,17 @@ pub async fn run_relay_session(
                             }
                             HostMsg::AudioData(frame) => {
                                 audio_player.push_frame(&frame);
+                            }
+                            HostMsg::PrivilegeState {
+                                is_system,
+                                is_elevated,
+                                uipi_blocked,
+                            } => {
+                                if let Ok(mut guard) = shared.lock() {
+                                    guard.remote_is_system = Some(is_system);
+                                    guard.remote_is_elevated = Some(is_elevated);
+                                    guard.remote_uipi_blocked = uipi_blocked;
+                                }
                             }
                             HostMsg::DirectEndpoints(candidates)
                                 if !direct_probe_started && !candidates.is_empty() =>

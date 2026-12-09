@@ -215,6 +215,7 @@ fn main() -> Result<()> {
             commands::set_h264_passthrough,
             commands::set_keyboard_capture,
             commands::set_block_remote_input,
+            commands::request_remote_install,
             commands::get_session_state,
             commands::send_mouse_event,
             commands::send_wheel_event,
