@@ -906,8 +906,10 @@ async fn handle_relay_bridge_session(
                             });
                         }
                         Ok(other) => {
-                            if let Some(unhandled) =
-                                file_mgr.handle_client_msg_async(other, &file_tx).await
+                            let geom = active_monitor.lock().map(|g| *g).unwrap_or(monitor);
+                            if let Some(unhandled) = file_mgr
+                                .handle_client_msg_async_with_monitor(other, &file_tx, Some(geom))
+                                .await
                             {
                                 warn!("Mensaje inesperado en sesión Relay: {unhandled:?}");
                             }

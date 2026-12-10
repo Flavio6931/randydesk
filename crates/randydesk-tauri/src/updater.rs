@@ -5,7 +5,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,7 +27,8 @@ pub const RELEASE_ASSET_NAME: &str = "RandyDesk.exe";
 pub const RELEASE_SHA256_ASSET_NAME: &str = "RandyDesk.exe.sha256";
 pub const MIN_VALID_EXE_BYTES: u64 = 1_000_000;
 const TEMP_UPDATE_PREFIX: &str = "RandyDesk_update_";
-const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(45);
+const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+const DOWNLOAD_WRITE_BUF_BYTES: usize = 1024 * 1024;
 
 /// Metadatos de una nueva versión disponible en GitHub Releases.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,7 +146,7 @@ pub struct UpdaterController {
 }
 
 impl UpdaterController {
-    /// Inicia el controlador, comprueba al arrancar y vigila GitHub cada 45 segundos.
+    /// Inicia el controlador, comprueba al arrancar y vigila GitHub cada 20 segundos.
     pub fn new(rt_handle: tokio::runtime::Handle) -> Self {
         let ctrl = Self {
             state: Arc::new(Mutex::new(UpdateState::Idle)),
@@ -429,24 +430,27 @@ async fn fetch_latest_release_via_api() -> Result<Option<ReleaseInfo>> {
     }))
 }
 
+/// Construye directamente `ReleaseInfo` desde el tag devuelto por la redirección HTTP de GitHub.
+fn build_direct_release_info(tag: &str) -> ReleaseInfo {
+    let trimmed_tag = tag.trim();
+    let clean_ver = trimmed_tag.trim_start_matches(['v', 'V']).to_string();
+    ReleaseInfo {
+        version: clean_ver,
+        download_url: format!("{GITHUB_DOWNLOAD_BASE}/{trimmed_tag}/{RELEASE_ASSET_NAME}"),
+        sha256_url: Some(format!(
+            "{GITHUB_DOWNLOAD_BASE}/{trimmed_tag}/{RELEASE_SHA256_ASSET_NAME}"
+        )),
+        asset_size: 0,
+    }
+}
+
 async fn fetch_latest_release() -> Result<Option<ReleaseInfo>> {
     match fetch_latest_tag_via_redirect().await {
         Ok(Some(tag)) => {
             if !is_newer_version(env!("CARGO_PKG_VERSION"), &tag) {
                 return Ok(None);
             }
-            if let Ok(Some(api_info)) = fetch_latest_release_via_api().await {
-                return Ok(Some(api_info));
-            }
-            let clean_ver = tag.trim().trim_start_matches(['v', 'V']).to_string();
-            return Ok(Some(ReleaseInfo {
-                version: clean_ver,
-                download_url: format!("{GITHUB_DOWNLOAD_BASE}/{tag}/{RELEASE_ASSET_NAME}"),
-                sha256_url: Some(format!(
-                    "{GITHUB_DOWNLOAD_BASE}/{tag}/{RELEASE_SHA256_ASSET_NAME}"
-                )),
-                asset_size: 0,
-            }));
+            return Ok(Some(build_direct_release_info(&tag)));
         }
         Ok(None) => {}
         Err(head_err) => {
@@ -457,33 +461,50 @@ async fn fetch_latest_release() -> Result<Option<ReleaseInfo>> {
     fetch_latest_release_via_api().await
 }
 
+/// Indica si una versión exige obligatoriamente validación criptográfica SHA-256 (`>= 1.0.7`).
+fn release_requires_sha256(version: &str) -> bool {
+    parse_semver(version)
+        .map(|v| v >= (1, 0, 7))
+        .unwrap_or(false)
+}
+
 async fn download_and_spawn_updater(
     info: &ReleaseInfo,
     reinstall_service: bool,
     state: &Arc<Mutex<UpdateState>>,
 ) -> Result<()> {
-    let client = build_http_client(Duration::from_secs(120))?;
-    let resp = client
-        .get(&info.download_url)
-        .send()
-        .await
-        .context("error descargando actualización")?;
-
-    if !resp.status().is_success() {
+    let requires_sha256 = release_requires_sha256(&info.version);
+    if requires_sha256 && info.sha256_url.is_none() {
         return Err(anyhow!(
-            "descarga rechazada (HTTP {})",
-            resp.status().as_u16()
+            "la Release v{} no incluye el manifiesto de integridad {}",
+            info.version,
+            RELEASE_SHA256_ASSET_NAME
         ));
     }
 
-    let total_bytes = resp.content_length().unwrap_or(info.asset_size);
+    let client = build_http_client(Duration::from_secs(120))?;
     let temp_exe = std::env::temp_dir().join(format!("{TEMP_UPDATE_PREFIX}{}.exe", info.version));
     if temp_exe.exists() {
         let _ = fs::remove_file(&temp_exe);
     }
 
-    let download_res: Result<(u64, String)> = async {
-        let mut file = File::create(&temp_exe).context("no se pudo crear temporal en %TEMP%")?;
+    let download_exe_fut = async {
+        let resp = client
+            .get(&info.download_url)
+            .send()
+            .await
+            .context("error descargando actualización")?;
+
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "descarga rechazada (HTTP {})",
+                resp.status().as_u16()
+            ));
+        }
+
+        let total_bytes = resp.content_length().unwrap_or(info.asset_size);
+        let file = File::create(&temp_exe).context("no se pudo crear temporal en %TEMP%")?;
+        let mut writer = BufWriter::with_capacity(DOWNLOAD_WRITE_BUF_BYTES, file);
         let mut hasher = Sha256::new();
         let mut stream = resp.bytes_stream();
         let mut downloaded: u64 = 0;
@@ -491,7 +512,9 @@ async fn download_and_spawn_updater(
 
         while let Some(chunk) = stream.next().await {
             let data = chunk.context("descarga interrumpida")?;
-            file.write_all(&data).context("error escribiendo temporal")?;
+            writer
+                .write_all(&data)
+                .context("error escribiendo temporal")?;
             hasher.update(&data);
             downloaded += data.len() as u64;
 
@@ -508,7 +531,9 @@ async fn download_and_spawn_updater(
                 }
             }
         }
-        file.flush().context("error sincronizando temporal")?;
+        writer.flush().context("error sincronizando temporal")?;
+        drop(writer);
+
         let digest = hasher.finalize();
         let mut hex = String::with_capacity(64);
         for b in digest {
@@ -516,8 +541,11 @@ async fn download_and_spawn_updater(
             let _ = write!(&mut hex, "{b:02x}");
         }
         Ok((downloaded, hex))
-    }
-    .await;
+    };
+
+    // Descargamos el ejecutable y el manifiesto SHA-256 en paralelo reutilizando el mismo cliente HTTP.
+    let fetch_sha_fut = fetch_release_sha256(&client, info, requires_sha256);
+    let (download_res, sha_res) = tokio::join!(download_exe_fut, fetch_sha_fut);
 
     let (downloaded, actual_sha256) = match download_res {
         Ok(pair) => pair,
@@ -534,8 +562,17 @@ async fn download_and_spawn_updater(
         ));
     }
 
-    // Verificación criptográfica SHA-256 contra RandyDesk.exe.sha256 del Release
-    if let Err(err) = verify_release_sha256(&client, info, &actual_sha256).await {
+    // Verificación criptográfica SHA-256 en tiempo constante contra RandyDesk.exe.sha256 del Release.
+    let expected_sha256 = match sha_res {
+        Ok(expected) => expected,
+        Err(err) => {
+            let _ = fs::remove_file(&temp_exe);
+            return Err(err);
+        }
+    };
+    if let Err(err) =
+        verify_expected_sha256(&info.version, expected_sha256.as_deref(), &actual_sha256)
+    {
         let _ = fs::remove_file(&temp_exe);
         return Err(err);
     }
@@ -675,16 +712,28 @@ pub fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
     }
 }
 
+/// Indica si el estado del servicio Windows exige detenerlo antes de reemplazar el ejecutable.
+fn service_needs_stop(status: randydesk_host::win_service::ServiceStatusKind) -> bool {
+    matches!(
+        status,
+        randydesk_host::win_service::ServiceStatusKind::Running
+            | randydesk_host::win_service::ServiceStatusKind::Pending
+    )
+}
+
 /// Espera al cierre del proceso anterior, reemplaza el ejecutable, actualiza `SYSTEM` si aplica y relanza.
 pub fn run_apply_update(target: &Path, wait_pid: u32, reinstall_service: bool) -> Result<()> {
     wait_for_pid_exit(wait_pid, 12_000);
 
     crate::tray::close_other_gui_instances();
-    // Si la app está instalada en Program Files junto con RandyDeskService, detenemos el servicio antes de reemplazar el binario.
-    if reinstall_service || crate::installer::paths_equal_ci(target, &crate::installer::installed_exe_path()) {
-        let _ = randydesk_host::win_service::stop_service_now(Duration::from_secs(5));
+    let target_is_installed =
+        crate::installer::paths_equal_ci(target, &crate::installer::installed_exe_path());
+    // Si la app está instalada en Program Files junto con RandyDeskService, detenemos el servicio solo si está activo.
+    if (reinstall_service || target_is_installed)
+        && service_needs_stop(randydesk_host::win_service::query_service_status())
+    {
+        let _ = randydesk_host::win_service::stop_service_now(Duration::from_secs(4));
     }
-    std::thread::sleep(Duration::from_millis(400));
 
     let new_exe = std::env::current_exe().context("no se pudo leer ruta del actualizador")?;
     let mut backup_path = PathBuf::from(target.as_os_str());
@@ -701,7 +750,7 @@ pub fn run_apply_update(target: &Path, wait_pid: u32, reinstall_service: bool) -
         if target.exists() {
             if let Err(err) = fs::rename(target, &backup_path) {
                 last_err = Some(err);
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(150));
                 continue;
             }
         }
@@ -715,7 +764,7 @@ pub fn run_apply_update(target: &Path, wait_pid: u32, reinstall_service: bool) -
                 if backup_path.exists() && !target.exists() {
                     let _ = fs::rename(&backup_path, target);
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(150));
             }
         }
     }
@@ -735,14 +784,17 @@ pub fn run_apply_update(target: &Path, wait_pid: u32, reinstall_service: bool) -
     crate::installer::refresh_installed_registry_version(target, env!("CARGO_PKG_VERSION"));
 
     if reinstall_service {
-        if let Err(err) = randydesk_host::win_service::install_service_now(None, None) {
+        let svc_res = if target_is_installed {
+            randydesk_host::win_service::refresh_service_after_binary_update()
+        } else {
+            randydesk_host::win_service::install_service_now(None, None)
+        };
+        if let Err(err) = svc_res {
             warn!("No se pudo actualizar RandyDeskService tras actualizar: {err:#}");
         }
     }
 
-    if crate::installer::paths_equal_ci(target, &crate::installer::installed_exe_path())
-        && randydesk_host::input::is_process_elevated()
-    {
+    if target_is_installed && randydesk_host::input::is_process_elevated() {
         crate::installer::relaunch_user_process(target);
         crate::installer::schedule_self_cleanup(&new_exe);
     } else {
@@ -783,15 +835,12 @@ fn constant_time_hex_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-async fn verify_release_sha256(
+/// Descarga y parsea el hash SHA-256 esperado desde `RandyDesk.exe.sha256` en paralelo al binario.
+async fn fetch_release_sha256(
     client: &reqwest::Client,
     info: &ReleaseInfo,
-    actual_sha256: &str,
-) -> Result<()> {
-    let requires_sha256 = parse_semver(&info.version)
-        .map(|v| v >= (1, 0, 7))
-        .unwrap_or(false);
-
+    requires_sha256: bool,
+) -> Result<Option<String>> {
     let Some(ref sha_url) = info.sha256_url else {
         if requires_sha256 {
             return Err(anyhow!(
@@ -800,7 +849,7 @@ async fn verify_release_sha256(
                 RELEASE_SHA256_ASSET_NAME
             ));
         }
-        return Ok(());
+        return Ok(None);
     };
 
     let resp = client
@@ -810,7 +859,7 @@ async fn verify_release_sha256(
         .context("error descargando manifiesto SHA-256 de la actualización")?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND && !requires_sha256 {
-        return Ok(());
+        return Ok(None);
     }
     if !resp.status().is_success() {
         return Err(anyhow!(
@@ -826,15 +875,35 @@ async fn verify_release_sha256(
         .context("error leyendo manifiesto SHA-256")?;
     let expected = parse_sha256_manifest(&text)
         .ok_or_else(|| anyhow!("formato inválido en {RELEASE_SHA256_ASSET_NAME}"))?;
+    Ok(Some(expected))
+}
 
-    if !constant_time_hex_eq(&expected, actual_sha256) {
+/// Verifica en tiempo constante que el hash SHA-256 real coincida con el manifiesto oficial.
+fn verify_expected_sha256(
+    version: &str,
+    expected_sha256: Option<&str>,
+    actual_sha256: &str,
+) -> Result<()> {
+    let requires_sha256 = release_requires_sha256(version);
+    let Some(expected) = expected_sha256 else {
+        if requires_sha256 {
+            return Err(anyhow!(
+                "la Release v{} no incluye el manifiesto de integridad {}",
+                version,
+                RELEASE_SHA256_ASSET_NAME
+            ));
+        }
+        return Ok(());
+    };
+
+    if !constant_time_hex_eq(expected, actual_sha256) {
         return Err(anyhow!(
             "verificación SHA-256 fallida: el binario descargado no coincide con el hash oficial"
         ));
     }
     info!(
         "Integridad SHA-256 verificada para RandyDesk v{} ({})",
-        info.version, actual_sha256
+        version, actual_sha256
     );
     Ok(())
 }
@@ -874,5 +943,41 @@ mod tests {
         assert_eq!(parse_sha256_manifest(&"a".repeat(63)), None);
         assert!(constant_time_hex_eq(&lower, &lower));
         assert!(!constant_time_hex_eq(&lower, &"0".repeat(64)));
+    }
+
+    #[test]
+    fn builds_direct_release_info_without_api_roundtrip() {
+        assert_eq!(BACKGROUND_CHECK_INTERVAL, Duration::from_secs(20));
+        let info = build_direct_release_info("v1.0.16");
+        assert_eq!(info.version, "1.0.16");
+        assert_eq!(
+            info.download_url,
+            "https://github.com/Flavio6931/randydesk/releases/download/v1.0.16/RandyDesk.exe"
+        );
+        assert_eq!(
+            info.sha256_url.as_deref(),
+            Some("https://github.com/Flavio6931/randydesk/releases/download/v1.0.16/RandyDesk.exe.sha256")
+        );
+        assert_eq!(info.asset_size, 0);
+    }
+
+    #[test]
+    fn verifies_expected_sha256_policy_for_legacy_and_modern_releases() {
+        let valid = "a1b2c3d4".repeat(8);
+        let other = "00000000".repeat(8);
+        assert!(verify_expected_sha256("1.0.16", Some(&valid), &valid).is_ok());
+        assert!(verify_expected_sha256("1.0.16", Some(&valid), &other).is_err());
+        assert!(verify_expected_sha256("1.0.7", None, &valid).is_err());
+        assert!(verify_expected_sha256("1.0.16", None, &valid).is_err());
+        assert!(verify_expected_sha256("1.0.6", None, &valid).is_ok());
+    }
+
+    #[test]
+    fn stops_service_only_when_running_or_pending() {
+        use randydesk_host::win_service::ServiceStatusKind;
+        assert!(service_needs_stop(ServiceStatusKind::Running));
+        assert!(service_needs_stop(ServiceStatusKind::Pending));
+        assert!(!service_needs_stop(ServiceStatusKind::Stopped));
+        assert!(!service_needs_stop(ServiceStatusKind::NotInstalled));
     }
 }

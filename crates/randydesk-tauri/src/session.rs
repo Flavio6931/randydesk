@@ -1361,7 +1361,8 @@ async fn run_single_session(
                             write_msg(&mut ctrl_send, &msg).await?;
                         }
                     }
-                    Some(SessionCmd::UploadFile { local_path, remote_dir, reply }) => {
+                    Some(SessionCmd::UploadFile { local_path, mut remote_dir, reply }) => {
+                        sanitize_upload_remote_dir(&mut remote_dir, host_version);
                         files.begin_upload_with_chunk_size(
                             local_path,
                             remote_dir,
@@ -1480,6 +1481,13 @@ async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
     }
 }
 
+/// Limpia el marcador `DROP_AT_PREFIX` si el host remoto usa protocolo `< 8` (retrocompatibilidad `<= v1.0.15`).
+pub(crate) fn sanitize_upload_remote_dir(remote_dir: &mut String, host_version: u16) {
+    if host_version < 8 && remote_dir.starts_with(randydesk_proto::DROP_AT_PREFIX) {
+        remote_dir.clear();
+    }
+}
+
 /// Mapea una forma de cursor del protocolo (`CursorKind`) al nombre CSS estándar.
 pub fn cursor_kind_to_css(kind: CursorKind) -> &'static str {
     match kind {
@@ -1580,5 +1588,25 @@ mod tests {
         assert_eq!(updated.remote_is_system, Some(false));
         assert_eq!(updated.remote_is_elevated, Some(true));
         assert!(updated.remote_uipi_blocked);
+    }
+
+    #[test]
+    fn strips_drop_at_marker_only_for_hosts_older_than_v8() {
+        let marker = randydesk_proto::encode_drop_at_dir(0.4, 0.6);
+
+        let mut legacy = marker.clone();
+        sanitize_upload_remote_dir(&mut legacy, 7);
+        assert!(legacy.is_empty(), "hosts v7 deben recibir carpeta por defecto");
+
+        let mut modern = marker.clone();
+        sanitize_upload_remote_dir(&mut modern, 8);
+        assert_eq!(modern, marker, "hosts v8 conservan el marcador de coordenadas");
+
+        let mut explicit = r"C:\Users\Demo\Downloads".to_string();
+        sanitize_upload_remote_dir(&mut explicit, 7);
+        assert_eq!(
+            explicit, r"C:\Users\Demo\Downloads",
+            "rutas reales explícitas no deben limpiarse en hosts legados"
+        );
     }
 }

@@ -44,6 +44,27 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
+    // Flags CLI internos silenciosos (antes de Tauri, logging y mutex single-instance).
+    if let Some(pos) = args.iter().position(|a| a == "--probe-drop-target") {
+        let x = args
+            .get(pos + 1)
+            .ok_or_else(|| anyhow::anyhow!("falta coordenada x en --probe-drop-target"))?
+            .parse::<i32>()
+            .map_err(|e| anyhow::anyhow!("coordenada x inválida en --probe-drop-target: {e}"))?;
+        let y = args
+            .get(pos + 2)
+            .ok_or_else(|| anyhow::anyhow!("falta coordenada y en --probe-drop-target"))?
+            .parse::<i32>()
+            .map_err(|e| anyhow::anyhow!("coordenada y inválida en --probe-drop-target: {e}"))?;
+        return randydesk_host::drop_target::run_probe_drop_target_cli(x, y);
+    }
+
+    if args.iter().any(|a| a == "--recycle-file") {
+        let recycle_path = arg_value(&args, "--recycle-file")
+            .ok_or_else(|| anyhow::anyhow!("falta ruta en --recycle-file"))?;
+        return randydesk_host::drop_target::run_recycle_file_cli(&PathBuf::from(recycle_path));
+    }
+
     if args.iter().any(|a| a == "--service") {
         init_logging();
         return randydesk_host::win_service::run_windows_service();

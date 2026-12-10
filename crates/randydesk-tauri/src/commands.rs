@@ -977,13 +977,32 @@ pub async fn upload_remote_file(
     Ok(UploadFileResp { uploaded })
 }
 
-/// Sube uno o varios archivos locales arrastrados sobre la pantalla remota hacia `remote_dir` (vacío = Escritorio).
+/// Resuelve el directorio destino para archivos arrastrados: carpeta explícita > coordenadas normalizadas > Escritorio.
+fn resolve_drop_target_dir(
+    remote_dir: Option<&str>,
+    drop_x_norm: Option<f32>,
+    drop_y_norm: Option<f32>,
+) -> String {
+    if let Some(dir) = remote_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return dir.to_string();
+    }
+    if let (Some(x), Some(y)) = (drop_x_norm, drop_y_norm) {
+        if x.is_finite() && y.is_finite() {
+            return randydesk_proto::encode_drop_at_dir(x, y);
+        }
+    }
+    String::new()
+}
+
+/// Sube uno o varios archivos locales arrastrados sobre la pantalla remota hacia `remote_dir` o el destino bajo el cursor.
 #[tauri::command]
 pub async fn upload_dropped_files(
     state: State<'_, AppState>,
     session_id: String,
     local_paths: Vec<String>,
     remote_dir: Option<String>,
+    drop_x_norm: Option<f32>,
+    drop_y_norm: Option<f32>,
 ) -> Result<Vec<String>, String> {
     let files: Vec<std::path::PathBuf> = local_paths
         .into_iter()
@@ -994,7 +1013,7 @@ pub async fn upload_dropped_files(
         return Err("Arrastra uno o más archivos válidos (las carpetas no están soportadas aún).".to_string());
     }
 
-    let target_dir = remote_dir.unwrap_or_default();
+    let target_dir = resolve_drop_target_dir(remote_dir.as_deref(), drop_x_norm, drop_y_norm);
     let tx = state.sessions.cmd_sender(&session_id)?;
     let mut uploaded_paths = Vec::with_capacity(files.len());
 
@@ -1029,7 +1048,7 @@ pub fn cancel_file_transfer(
 
 #[cfg(test)]
 mod tests {
-    use super::dom_wheel_to_win32;
+    use super::{dom_wheel_to_win32, resolve_drop_target_dir};
 
     #[test]
     fn converts_dom_wheel_signs_to_win32_without_overflow() {
@@ -1043,5 +1062,25 @@ mod tests {
         assert_eq!(dom_wheel_to_win32(f32::NAN, f32::INFINITY), (0, 0));
         assert_eq!(dom_wheel_to_win32(99_999.0, -99_999.0), (i16::MAX, i16::MAX));
         assert_eq!(dom_wheel_to_win32(-99_999.0, 99_999.0), (i16::MIN, i16::MIN));
+    }
+
+    #[test]
+    fn resolves_drop_target_dir_priority_and_sanitizes_coords() {
+        // Carpeta explícita siempre tiene prioridad sobre las coordenadas de arrastre.
+        assert_eq!(
+            resolve_drop_target_dir(Some("  C:\\Users\\Demo\\Docs  "), Some(0.25), Some(0.75)),
+            "C:\\Users\\Demo\\Docs"
+        );
+        // Sin carpeta explícita (None o solo espacios) y coordenadas finitas -> marcador __DROP_AT__:.
+        let encoded = resolve_drop_target_dir(Some("   "), Some(0.25), Some(0.75));
+        assert_eq!(encoded, randydesk_proto::encode_drop_at_dir(0.25, 0.75));
+        assert!(encoded.starts_with(randydesk_proto::DROP_AT_PREFIX));
+        // Coordenadas ausentes o no finitas -> carpeta por defecto vacía.
+        assert_eq!(resolve_drop_target_dir(None, None, None), "");
+        assert_eq!(resolve_drop_target_dir(Some(""), Some(f32::NAN), Some(0.5)), "");
+        assert_eq!(
+            resolve_drop_target_dir(None, Some(0.5), Some(f32::INFINITY)),
+            ""
+        );
     }
 }

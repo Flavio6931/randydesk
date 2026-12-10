@@ -33,7 +33,10 @@ pub const DEFAULT_RELAY_URL: &str = "wss://randydesk-relay.copiaste2024.workers.
 pub const LEGACY_RELAY_URL: &str = "wss://randydesk-relay.onrender.com";
 
 /// Versión actual del protocolo de comunicación.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
+
+/// Prefijo especial en `FileUploadStart.remote_dir` para resolver destino según punto de soltado `(x_norm, y_norm)`.
+pub const DROP_AT_PREFIX: &str = "__DROP_AT__:";
 
 /// Tamaño de bloque usado en transferencias de archivos cifradas sobre Relay (128 KiB).
 pub const FILE_CHUNK_SIZE: usize = 128 * 1024;
@@ -82,6 +85,34 @@ pub fn migrate_legacy_relay_url(raw: &str) -> String {
     raw.to_string()
 }
 
+/// Codifica coordenadas normalizadas `(0.0..=1.0)` como marcador de destino para soltar archivos en la pantalla remota.
+/// Si alguna coordenada es `NaN`, utiliza el centro (`0.5`); valores finitos fuera de rango se ajustan a `0.0..=1.0`.
+pub fn encode_drop_at_dir(x_norm: f32, y_norm: f32) -> String {
+    let x = if x_norm.is_nan() {
+        0.5
+    } else {
+        x_norm.clamp(0.0, 1.0)
+    };
+    let y = if y_norm.is_nan() {
+        0.5
+    } else {
+        y_norm.clamp(0.0, 1.0)
+    };
+    format!("{DROP_AT_PREFIX}{x:.4},{y:.4}")
+}
+
+/// Decodifica un marcador `__DROP_AT__:x,y` devolviendo coordenadas normalizadas finitas en `0.0..=1.0`.
+pub fn parse_drop_at_dir(raw: &str) -> Option<(f32, f32)> {
+    let rest = raw.trim().strip_prefix(DROP_AT_PREFIX)?;
+    let (xs, ys) = rest.split_once(',')?;
+    let x = xs.trim().parse::<f32>().ok()?;
+    let y = ys.trim().parse::<f32>().ok()?;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+}
+
 #[cfg(test)]
 mod relay_url_tests {
     use super::*;
@@ -100,5 +131,42 @@ mod relay_url_tests {
             migrate_legacy_relay_url("wss://mi-relay-propio.example.com"),
             "wss://mi-relay-propio.example.com"
         );
+    }
+
+    #[test]
+    fn protocol_version_is_v8_and_backwards_compatible() {
+        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(MIN_PROTOCOL_VERSION, 1);
+    }
+
+    #[test]
+    fn drop_at_dir_encodes_parses_clamps_and_rejects_invalid() {
+        let encoded = encode_drop_at_dir(0.25, 0.75321);
+        assert_eq!(encoded, "__DROP_AT__:0.2500,0.7532");
+        let (x, y) = parse_drop_at_dir(&encoded).expect("debe parsear marcador válido");
+        assert!((x - 0.25).abs() < 1e-4);
+        assert!((y - 0.7532).abs() < 1e-4);
+
+        // NaN usa centro (0.5) y valores fuera de rango se ajustan a [0.0, 1.0].
+        assert_eq!(
+            encode_drop_at_dir(f32::NAN, -2.0),
+            "__DROP_AT__:0.5000,0.0000"
+        );
+        assert_eq!(
+            encode_drop_at_dir(1.9, f32::NAN),
+            "__DROP_AT__:1.0000,0.5000"
+        );
+
+        // parse_drop_at_dir ajusta valores finitos fuera de rango y rechaza no finitos o malformados.
+        assert_eq!(parse_drop_at_dir("__DROP_AT__:-0.4,1.8"), Some((0.0, 1.0)));
+        assert_eq!(parse_drop_at_dir("  __DROP_AT__:0.1, 0.9  "), Some((0.1, 0.9)));
+        assert_eq!(parse_drop_at_dir(r"C:\Users\Flavio\Desktop"), None);
+        assert_eq!(parse_drop_at_dir("__DROP_AT__:"), None);
+        assert_eq!(parse_drop_at_dir("__DROP_AT__:0.5"), None);
+        assert_eq!(parse_drop_at_dir("__DROP_AT__:NaN,0.5"), None);
+        assert_eq!(parse_drop_at_dir("__DROP_AT__:inf,0.5"), None);
+        assert_eq!(parse_drop_at_dir("__DROP_AT__:0.5,-inf"), None);
+        assert_eq!(parse_drop_at_dir("__DROP_AT__:0.5,0.5,0.5"), None);
+        assert_eq!(parse_drop_at_dir("__DROP_AT__:abc,0.5"), None);
     }
 }

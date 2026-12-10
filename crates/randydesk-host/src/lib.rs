@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod capture;
 pub mod clipboard;
+pub mod drop_target;
 pub mod encoder;
 pub mod files;
 pub mod h264_codec;

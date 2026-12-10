@@ -5,8 +5,8 @@ use crate::decoder::FrameDecoder;
 use crate::file_transfer::SessionFileBridge;
 use crate::session::{
     cursor_kind_to_css, discover_client_stun, handle_incoming_clipboard, handle_video_frame,
-    probe_direct_quic, punch_and_connect_quic, record_recent_host, ConnectRequest, SessionCmd,
-    SessionExit, SharedSessionState,
+    probe_direct_quic, punch_and_connect_quic, record_recent_host, sanitize_upload_remote_dir,
+    ConnectRequest, SessionCmd, SessionExit, SharedSessionState,
 };
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -124,7 +124,7 @@ pub async fn run_relay_session(
     )
     .await?;
 
-    let (host_name, width, height, nonce) = match tokio::time::timeout(
+    let (host_version, host_name, width, height, nonce) = match tokio::time::timeout(
         RELAY_HANDSHAKE_TIMEOUT,
         recv_e2e(&mut ws, &mut cipher),
     )
@@ -143,7 +143,7 @@ pub async fn run_relay_session(
                     "Versión incompatible del equipo remoto: {version}"
                 )));
             }
-            (host_name, width, height, nonce)
+            (version, host_name, width, height, nonce)
         }
         other => return Err(anyhow!("respuesta inesperada al Hello E2E: {other:?}")),
     };
@@ -330,7 +330,8 @@ pub async fn run_relay_session(
                         let msg = files.begin_download(remote_path, local_dir, reply);
                         let _ = out_tx.send(OutboundClientItem::Client(msg)).await;
                     }
-                    Some(SessionCmd::UploadFile { local_path, remote_dir, reply }) => {
+                    Some(SessionCmd::UploadFile { local_path, mut remote_dir, reply }) => {
+                        sanitize_upload_remote_dir(&mut remote_dir, host_version);
                         files.begin_upload(local_path, remote_dir, xfer_tx.clone(), reply);
                     }
                     Some(SessionCmd::CancelFileTransfer(transfer_id)) => {

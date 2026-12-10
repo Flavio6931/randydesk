@@ -501,6 +501,8 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         .context("no se pudo abrir stream unidireccional de video")?;
     let _ = video_send.set_priority(5);
 
+    let active_monitor = Arc::new(Mutex::new(monitor));
+
     // 5. En protocolo >= v7 abrir bi-stream dedicado de archivos con prioridad mínima (-10)
     //    para maximizar velocidad LAN/SSD sin interferir nunca con mouse/teclado (10) ni video (5).
     let file_tasks_guard = if client_version >= 7 {
@@ -522,12 +524,17 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
                 }
             }
         });
+        let file_active_monitor = Arc::clone(&active_monitor);
         let file_reader_task = tokio::spawn(async move {
             let mut file_mgr =
                 crate::files::HostFileManager::with_chunk_size(FILE_CHUNK_SIZE_DIRECT);
             let mut file_reader = FramedReader::new(file_recv);
             while let Ok(msg) = file_reader.read_msg::<ClientMsg>().await {
-                if let Some(unhandled) = file_mgr.handle_client_msg_async(msg, &ded_file_tx).await {
+                let geom = file_active_monitor.lock().map(|g| *g).unwrap_or(monitor);
+                if let Some(unhandled) = file_mgr
+                    .handle_client_msg_async_with_monitor(msg, &ded_file_tx, Some(geom))
+                    .await
+                {
                     warn!("Mensaje inesperado en stream dedicado de archivos: {unhandled:?}");
                 }
             }
@@ -543,7 +550,6 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
     let stop_flag = Arc::new(AtomicBool::new(false));
     let frame_slot = Arc::new(LatestFrameSlot::new());
     let video_qos = Arc::new(VideoQoS::new());
-    let active_monitor = Arc::new(Mutex::new(monitor));
     let requested_monitor = Arc::new(AtomicU8::new(cfg.default_monitor as u8));
     let audio_enabled = Arc::new(AtomicBool::new(client_version >= 4));
     let (aux_tx, mut aux_rx) = tokio::sync::mpsc::channel::<HostMsg>(32);
@@ -778,7 +784,13 @@ async fn run_session_loops(
                     }
                     Ok(other) => {
                         if priv_ctx.client_version < 7 {
-                            if let Some(unhandled) = file_mgr.handle_client_msg(other, file_tx) {
+                            let geom = active_monitor
+                                .lock()
+                                .map(|g| *g)
+                                .unwrap_or(fallback_monitor);
+                            if let Some(unhandled) =
+                                file_mgr.handle_client_msg_with_monitor(other, file_tx, Some(geom))
+                            {
                                 warn!("Mensaje inesperado en sesión autenticada: {unhandled:?}");
                             }
                         } else {

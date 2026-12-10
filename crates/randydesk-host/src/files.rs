@@ -1,8 +1,15 @@
 //! Exploración segura de archivos del host y transferencias por bloques cifrados (`128 KiB` Relay / `1 MiB` QUIC directo) con E/S en disco de alto rendimiento (`4 MiB` + pre-asignación).
 
+use crate::capture::MonitorGeometry;
+use crate::drop_target::{
+    map_norm_to_screen_point, primary_monitor_geometry, resolve_active_user_desktop,
+    resolve_active_user_temp_dir, resolve_drop_target_at, send_file_to_active_user_recycle_bin,
+    ResolvedDropTarget,
+};
 use anyhow::{anyhow, Result};
-use directories::UserDirs;
-use randydesk_proto::{ClientMsg, FileEntry, HostMsg, FILE_CHUNK_SIZE, FILE_IO_BUFFER_BYTES};
+use randydesk_proto::{
+    parse_drop_at_dir, ClientMsg, FileEntry, HostMsg, FILE_CHUNK_SIZE, FILE_IO_BUFFER_BYTES,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -17,21 +24,7 @@ pub const DRIVES_SENTINEL: &str = "__DRIVES__";
 
 /// Devuelve el directorio inicial seguro para abrir el navegador remoto de archivos.
 pub fn default_browse_dir() -> PathBuf {
-    if let Some(dirs) = UserDirs::new() {
-        if let Some(desk) = dirs.desktop_dir() {
-            if desk.exists() {
-                return desk.to_path_buf();
-            }
-        }
-        if dirs.home_dir().exists() {
-            return dirs.home_dir().to_path_buf();
-        }
-    }
-    let public_desk = PathBuf::from(r"C:\Users\Public\Desktop");
-    if public_desk.exists() {
-        return public_desk;
-    }
-    PathBuf::from(r"C:\")
+    resolve_active_user_desktop()
 }
 
 /// Valida que un nombre de archivo o carpeta sea un componente simple sin path traversal.
@@ -286,11 +279,73 @@ fn read_full_chunk(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<us
     Ok(total)
 }
 
+enum UploadDestination {
+    /// Guardar el archivo final directamente en una carpeta del sistema de archivos.
+    Directory(PathBuf),
+    /// Escribir en `<user_temp>/randydesk_recycle_<id>` y mover a la Papelera real al concluir.
+    RecycleBin { staging_dir: PathBuf },
+}
+
+fn cleanup_failed_destination(temp_path: &Path, destination: &UploadDestination) {
+    let _ = fs::remove_file(temp_path);
+    if let UploadDestination::RecycleBin { staging_dir } = destination {
+        let _ = fs::remove_dir_all(staging_dir);
+    }
+}
+
+fn resolve_upload_destination(
+    transfer_id: u64,
+    remote_dir: &str,
+    monitor: Option<MonitorGeometry>,
+) -> std::result::Result<(UploadDestination, PathBuf), String> {
+    if let Some((x_norm, y_norm)) = parse_drop_at_dir(remote_dir) {
+        let geom = monitor.unwrap_or_else(primary_monitor_geometry);
+        let (sx, sy) = map_norm_to_screen_point(x_norm, y_norm, geom);
+        match resolve_drop_target_at(sx, sy) {
+            ResolvedDropTarget::Directory(dir) => {
+                if !dir.is_dir() {
+                    return Err("La carpeta de destino remota no existe".to_string());
+                }
+                let temp_path = dir.join(format!(".randydesk-{transfer_id}.rdpart"));
+                return Ok((UploadDestination::Directory(dir), temp_path));
+            }
+            ResolvedDropTarget::RecycleBin => {
+                let base_temp = resolve_active_user_temp_dir();
+                let candidate = base_temp.join(format!("randydesk_recycle_{transfer_id}"));
+                let staging_dir = if candidate.exists() {
+                    base_temp.join(format!(
+                        "randydesk_recycle_{}_{transfer_id}",
+                        std::process::id()
+                    ))
+                } else {
+                    candidate
+                };
+                fs::create_dir_all(&staging_dir).map_err(|err| {
+                    format!("No se pudo crear carpeta temporal para la Papelera: {err}")
+                })?;
+                let temp_path = staging_dir.join(format!(".randydesk-{transfer_id}.rdpart"));
+                return Ok((UploadDestination::RecycleBin { staging_dir }, temp_path));
+            }
+        }
+    }
+
+    let dir = if remote_dir.trim().is_empty() || remote_dir.trim() == DRIVES_SENTINEL {
+        default_browse_dir()
+    } else {
+        PathBuf::from(remote_dir.trim())
+    };
+    if !dir.is_dir() {
+        return Err("La carpeta de destino remota no existe".to_string());
+    }
+    let temp_path = dir.join(format!(".randydesk-{transfer_id}.rdpart"));
+    Ok((UploadDestination::Directory(dir), temp_path))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_upload_worker(
     transfer_id: u64,
     temp_path: PathBuf,
-    final_dir: PathBuf,
+    destination: UploadDestination,
     file_name: String,
     total_size: u64,
     mut cmd_rx: mpsc::Receiver<UploadCmd>,
@@ -307,6 +362,7 @@ fn run_upload_worker(
     {
         Ok(f) => f,
         Err(err) => {
+            cleanup_failed_destination(&temp_path, &destination);
             let message = format!(
                 "No se pudo crear archivo temporal {}: {err}",
                 temp_path.display()
@@ -331,7 +387,7 @@ fn run_upload_worker(
     if total_size > 0 {
         if let Err(err) = file.set_len(total_size) {
             drop(file);
-            let _ = fs::remove_file(&temp_path);
+            cleanup_failed_destination(&temp_path, &destination);
             let message = format!(
                 "No se pudo reservar espacio en disco ({total_size} bytes; espacio insuficiente o permiso denegado): {err}"
             );
@@ -405,12 +461,33 @@ fn run_upload_worker(
                     // Cerrar handle de Windows antes de `fs::rename` para evitar error de archivo en uso.
                     drop(w);
                 }
-                let dest = unique_dest_path(&final_dir, &file_name);
-                if let Err(err) = fs::rename(&temp_path, &dest) {
-                    break Err(format!("Error al guardar archivo final: {err}"));
+                match &destination {
+                    UploadDestination::Directory(final_dir) => {
+                        let dest = unique_dest_path(final_dir, &file_name);
+                        if let Err(err) = fs::rename(&temp_path, &dest) {
+                            break Err(format!("Error al guardar archivo final: {err}"));
+                        }
+                        completed = true;
+                        break Ok(Some(dest.to_string_lossy().to_string()));
+                    }
+                    UploadDestination::RecycleBin { staging_dir } => {
+                        let staged_final = staging_dir.join(&file_name);
+                        if let Err(err) = fs::rename(&temp_path, &staged_final) {
+                            break Err(format!(
+                                "Error al preparar archivo para la Papelera: {err}"
+                            ));
+                        }
+                        if let Err(err) = send_file_to_active_user_recycle_bin(&staged_final) {
+                            let _ = fs::remove_dir_all(staging_dir);
+                            break Err(format!(
+                                "No se pudo enviar '{file_name}' a la Papelera de reciclaje: {err}"
+                            ));
+                        }
+                        let _ = fs::remove_dir(staging_dir);
+                        completed = true;
+                        break Ok(Some(format!("Papelera de reciclaje ({file_name})")));
+                    }
                 }
-                completed = true;
-                break Ok(Some(dest.to_string_lossy().to_string()));
             }
             None => break Ok(None),
         }
@@ -418,7 +495,7 @@ fn run_upload_worker(
 
     drop(writer);
     if !completed {
-        let _ = fs::remove_file(&temp_path);
+        cleanup_failed_destination(&temp_path, &destination);
     }
 
     match outcome {
@@ -496,11 +573,13 @@ impl HostFileManager {
         self.recently_failed_uploads.insert(transfer_id);
     }
 
-    fn start_upload_internal(
+    #[allow(clippy::too_many_arguments)]
+    fn start_upload_with_destination(
         &mut self,
         transfer_id: u64,
-        remote_dir: &str,
-        file_name: &str,
+        destination: UploadDestination,
+        temp_path: PathBuf,
+        clean_name: String,
         total_size: u64,
         out_tx: Option<mpsc::Sender<HostMsg>>,
         wait_init: bool,
@@ -508,17 +587,6 @@ impl HostFileManager {
         self.recently_failed_uploads.remove(&transfer_id);
         self.active_uploads.remove(&transfer_id);
 
-        let clean_name = sanitize_file_name(file_name).map_err(|e| e.to_string())?;
-        let dir = if remote_dir.trim().is_empty() || remote_dir.trim() == DRIVES_SENTINEL {
-            default_browse_dir()
-        } else {
-            PathBuf::from(remote_dir.trim())
-        };
-        if !dir.is_dir() {
-            return Err("La carpeta de destino remota no existe".to_string());
-        }
-
-        let temp_path = dir.join(format!(".randydesk-{transfer_id}.rdpart"));
         let (cmd_tx, cmd_rx) = mpsc::channel::<UploadCmd>(16);
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let error_reported = Arc::new(AtomicBool::new(false));
@@ -529,15 +597,19 @@ impl HostFileManager {
             (None, None)
         };
 
+        let cleanup_staging = match &destination {
+            UploadDestination::RecycleBin { staging_dir } => Some(staging_dir.clone()),
+            UploadDestination::Directory(_) => None,
+        };
         let worker_cancel = Arc::clone(&cancel_flag);
         let worker_reported = Arc::clone(&error_reported);
-        let join_handle = std::thread::Builder::new()
+        let join_handle = match std::thread::Builder::new()
             .name("randydesk-host-upload".to_string())
             .spawn(move || {
                 run_upload_worker(
                     transfer_id,
                     temp_path,
-                    dir,
+                    destination,
                     clean_name,
                     total_size,
                     cmd_rx,
@@ -546,8 +618,15 @@ impl HostFileManager {
                     worker_reported,
                     init_tx,
                 );
-            })
-            .map_err(|e| format!("No se pudo iniciar hilo de escritura en disco: {e}"))?;
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(dir) = cleanup_staging {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                return Err(format!("No se pudo iniciar hilo de escritura en disco: {e}"));
+            }
+        };
 
         if let Some(rx) = init_rx {
             match rx.recv() {
@@ -586,7 +665,30 @@ impl HostFileManager {
         file_name: &str,
         total_size: u64,
     ) -> std::result::Result<(), String> {
-        self.start_upload_internal(transfer_id, remote_dir, file_name, total_size, None, true)
+        self.start_upload_with_monitor(transfer_id, remote_dir, file_name, total_size, None)
+    }
+
+    /// Inicia una recepción de archivo conociendo el `MonitorGeometry` activo para resolver marcadores `__DROP_AT__:x,y`.
+    pub fn start_upload_with_monitor(
+        &mut self,
+        transfer_id: u64,
+        remote_dir: &str,
+        file_name: &str,
+        total_size: u64,
+        monitor: Option<MonitorGeometry>,
+    ) -> std::result::Result<(), String> {
+        let clean_name = sanitize_file_name(file_name).map_err(|e| e.to_string())?;
+        let (destination, temp_path) =
+            resolve_upload_destination(transfer_id, remote_dir, monitor)?;
+        self.start_upload_with_destination(
+            transfer_id,
+            destination,
+            temp_path,
+            clean_name,
+            total_size,
+            None,
+            true,
+        )
     }
 
     /// Encola un bloque secuencial del archivo en subida hacia el hilo escritor verificando su desplazamiento.
@@ -673,6 +775,18 @@ impl HostFileManager {
         msg: ClientMsg,
         out_tx: &mpsc::Sender<HostMsg>,
     ) -> Option<ClientMsg> {
+        self.handle_client_msg_async_with_monitor(msg, out_tx, None)
+            .await
+    }
+
+    /// Procesa de forma asíncrona un mensaje de archivos pasando la geometría del monitor capturado
+    /// para resolver coordenadas `__DROP_AT__:x,y` sin bloquear hilos del runtime Tokio.
+    pub async fn handle_client_msg_async_with_monitor(
+        &mut self,
+        msg: ClientMsg,
+        out_tx: &mpsc::Sender<HostMsg>,
+        monitor: Option<MonitorGeometry>,
+    ) -> Option<ClientMsg> {
         match msg {
             ClientMsg::FileListReq { path } => {
                 let resp = tokio::task::spawn_blocking(move || list_directory(&path))
@@ -704,14 +818,36 @@ impl HostFileManager {
                 file_name,
                 total_size,
             } => {
-                if let Err(message) = self.start_upload_internal(
-                    transfer_id,
-                    &remote_dir,
-                    &file_name,
-                    total_size,
-                    Some(out_tx.clone()),
-                    false,
-                ) {
+                let start_res = match sanitize_file_name(&file_name) {
+                    Err(err) => Err(err.to_string()),
+                    Ok(clean_name) => {
+                        let resolved = if parse_drop_at_dir(&remote_dir).is_some() {
+                            let remote_dir_owned = remote_dir.clone();
+                            tokio::task::spawn_blocking(move || {
+                                resolve_upload_destination(transfer_id, &remote_dir_owned, monitor)
+                            })
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err("Error interno resolviendo destino de soltado".to_string())
+                            })
+                        } else {
+                            resolve_upload_destination(transfer_id, &remote_dir, monitor)
+                        };
+                        match resolved {
+                            Ok((destination, temp_path)) => self.start_upload_with_destination(
+                                transfer_id,
+                                destination,
+                                temp_path,
+                                clean_name,
+                                total_size,
+                                Some(out_tx.clone()),
+                                false,
+                            ),
+                            Err(err) => Err(err),
+                        }
+                    }
+                };
+                if let Err(message) = start_res {
                     self.mark_failed_upload(transfer_id);
                     let _ = out_tx
                         .send(HostMsg::FileTransferError {
@@ -857,6 +993,16 @@ impl HostFileManager {
         msg: ClientMsg,
         out_tx: &mpsc::Sender<HostMsg>,
     ) -> Option<ClientMsg> {
+        self.handle_client_msg_with_monitor(msg, out_tx, None)
+    }
+
+    /// Procesa síncronamente un mensaje de control de archivos conociendo el monitor activo.
+    pub fn handle_client_msg_with_monitor(
+        &mut self,
+        msg: ClientMsg,
+        out_tx: &mpsc::Sender<HostMsg>,
+        monitor: Option<MonitorGeometry>,
+    ) -> Option<ClientMsg> {
         match msg {
             ClientMsg::FileListReq { path } => {
                 let _ = out_tx.try_send(list_directory(&path));
@@ -872,9 +1018,13 @@ impl HostFileManager {
                 file_name,
                 total_size,
             } => {
-                if let Err(message) =
-                    self.start_upload(transfer_id, &remote_dir, &file_name, total_size)
-                {
+                if let Err(message) = self.start_upload_with_monitor(
+                    transfer_id,
+                    &remote_dir,
+                    &file_name,
+                    total_size,
+                    monitor,
+                ) {
                     let _ = out_tx.try_send(HostMsg::FileTransferError {
                         transfer_id,
                         message,
@@ -1270,5 +1420,72 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recycle_staging_upload_cleans_rdpart_and_folder_on_cancel() {
+        let staging_dir = std::env::temp_dir().join(format!(
+            "randydesk_recycle_cancel_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&staging_dir);
+        fs::create_dir_all(&staging_dir).unwrap();
+        let temp_path = staging_dir.join(".randydesk-77.rdpart");
+
+        let mut mgr = HostFileManager::new();
+        mgr.start_upload_with_destination(
+            77,
+            UploadDestination::RecycleBin {
+                staging_dir: staging_dir.clone(),
+            },
+            temp_path.clone(),
+            "borrador.txt".to_string(),
+            64,
+            None,
+            true,
+        )
+        .unwrap();
+        mgr.write_upload_chunk(77, 0, b"contenido parcial").unwrap();
+        assert!(temp_path.exists());
+
+        mgr.cancel_transfer(77);
+        assert!(
+            !temp_path.exists(),
+            "cancelar debe eliminar .rdpart dentro del staging de Papelera"
+        );
+        assert!(
+            !staging_dir.exists(),
+            "cancelar debe eliminar también la carpeta randydesk_recycle_<id>"
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_at_upload_rejects_invalid_filename_before_probing() {
+        let (out_tx, mut out_rx) = mpsc::channel::<HostMsg>(4);
+        let mut mgr = HostFileManager::new();
+        let geom = MonitorGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert!(mgr
+            .handle_client_msg_async_with_monitor(
+                ClientMsg::FileUploadStart {
+                    transfer_id: 99,
+                    remote_dir: randydesk_proto::encode_drop_at_dir(0.5, 0.5),
+                    file_name: "../escape.txt".to_string(),
+                    total_size: 4,
+                },
+                &out_tx,
+                Some(geom),
+            )
+            .await
+            .is_none());
+
+        match out_rx.recv().await.expect("debe reportar error") {
+            HostMsg::FileTransferError { transfer_id: 99, .. } => {}
+            other => panic!("se esperaba FileTransferError(99), llegó {other:?}"),
+        }
     }
 }

@@ -88,6 +88,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const lastMoveSentRef = useRef<number>(0);
+  const lastDropPosRef = useRef<{ x: number; y: number } | null>(null);
   const h264PlayerRef = useRef<H264WebCodecsPlayer | null>(null);
   const gpuActiveRef = useRef<boolean>(false);
   const gpuFailedRef = useRef<boolean>(false);
@@ -314,37 +315,66 @@ export const SessionView: React.FC<SessionViewProps> = ({
     return () => window.removeEventListener('resize', measure);
   }, [visible]);
 
+  /** Convierte la posición física del evento drop de Tauri v2 a coordenadas normalizadas [0, 1] del lienzo remoto. */
+  const computeDropNorm = useCallback(
+    (pos?: { x: number; y: number } | null): { x: number; y: number } | null => {
+      if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y)) return null;
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const dpr = window.devicePixelRatio || 1;
+      const logicalX = pos.x / dpr;
+      const logicalY = pos.y / dpr;
+      const x = Math.max(0, Math.min(1, (logicalX - rect.left) / rect.width));
+      const y = Math.max(0, Math.min(1, (logicalY - rect.top) / rect.height));
+      return { x, y };
+    },
+    []
+  );
+
   // Arrastrar y soltar archivos locales directamente sobre la pantalla remota
   useEffect(() => {
     if (!visible || state.status !== 'connected' || viewOnly) {
+      lastDropPosRef.current = null;
       setDragOverCount(null);
       return;
     }
 
     let disposed = false;
     let unlisten: (() => void) | null = null;
-    const targetDir = fileDrawerOpen ? remoteBrowseDir : '';
+    const targetDir = fileDrawerOpen && remoteBrowseDir ? remoteBrowseDir : '';
 
     subscribeWindowFileDrop((ev) => {
       if (disposed) return;
       if (ev.type === 'enter') {
+        lastDropPosRef.current = ev.position ?? null;
         setDragOverCount(ev.paths.length || 1);
       } else if (ev.type === 'over') {
+        if (ev.position) {
+          lastDropPosRef.current = ev.position;
+        }
         setDragOverCount((prev) => prev ?? 1);
       } else if (ev.type === 'leave') {
+        lastDropPosRef.current = null;
         setDragOverCount(null);
       } else if (ev.type === 'drop') {
+        const dropPos = ev.position ?? lastDropPosRef.current;
+        lastDropPosRef.current = null;
         setDragOverCount(null);
         if (ev.paths.length === 0) return;
+        const dropNorm = !fileDrawerOpen ? computeDropNorm(dropPos) : null;
         const label =
           ev.paths.length === 1
             ? ev.paths[0].split(/[\\/]/).pop() || 'archivo'
             : `${ev.paths.length} archivos`;
         onToastRef.current(
           'info',
-          `Enviando ${label} a ${targetDir ? targetDir : 'Escritorio remoto'}...`
+          targetDir
+            ? `Enviando ${label} a ${targetDir}...`
+            : `Enviando ${label} a la ubicación abierta en remoto...`
         );
-        uploadDroppedFiles(session.sessionId, ev.paths, targetDir)
+        uploadDroppedFiles(session.sessionId, ev.paths, targetDir, dropNorm)
           .then((saved) => {
             if (saved.length === 1) {
               onToastRef.current('success', `Archivo enviado: ${saved[0]}`);
@@ -377,10 +407,19 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
     return () => {
       disposed = true;
+      lastDropPosRef.current = null;
       setDragOverCount(null);
       unlisten?.();
     };
-  }, [visible, state.status, viewOnly, fileDrawerOpen, remoteBrowseDir, session.sessionId]);
+  }, [
+    visible,
+    state.status,
+    viewOnly,
+    fileDrawerOpen,
+    remoteBrowseDir,
+    session.sessionId,
+    computeDropNorm,
+  ]);
 
   // Auto-enfocar el canvas al activar la pestaña
   useEffect(() => {
@@ -1401,7 +1440,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 : `${dragOverCount} archivos`}{' '}
               →{' '}
               <span className="font-mono text-[#C9D1D9]">
-                {fileDrawerOpen && remoteBrowseDir ? remoteBrowseDir : 'Escritorio remoto'}
+                {fileDrawerOpen && remoteBrowseDir
+                  ? remoteBrowseDir
+                  : 'Carpeta abierta debajo o Escritorio remoto'}
               </span>
             </p>
           </div>

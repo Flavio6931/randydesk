@@ -646,6 +646,63 @@ pub fn install_service_now(host_id: Option<&str>, source_dir: Option<&Path>) -> 
     Ok(())
 }
 
+/// Refresca configuración, DACL bajo demanda e inicia `RandyDeskService` tras reemplazar
+/// `C:\Program Files\RandyDesk\RandyDesk.exe` en caliente, evitando detener de nuevo el servicio,
+/// recopiar el binario o relanzar procesos `icacls.exe`. Si el servicio no existe, delega a `install_service_now`.
+pub fn refresh_service_after_binary_update() -> Result<()> {
+    let scm = unsafe {
+        OpenSCManagerW(
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE,
+        )
+    }
+    .context("no se pudo abrir Service Control Manager (se requiere Administrador)")?;
+    let scm_guard = ScHandleGuard(scm);
+
+    let svc_name_w: Vec<u16> = SERVICE_NAME.encode_utf16().chain([0]).collect();
+    let Ok(svc) =
+        (unsafe { OpenServiceW(scm, PCWSTR::from_raw(svc_name_w.as_ptr()), SERVICE_ALL_ACCESS) })
+    else {
+        drop(scm_guard);
+        return install_service_now(None, None);
+    };
+    let _svc_guard = ScHandleGuard(svc);
+
+    let target_exe = installed_exe_path();
+    let cmd_str = format!("{} --service", quote_arg(&target_exe.to_string_lossy()));
+    let cmd_wide: Vec<u16> = cmd_str.encode_utf16().chain([0]).collect();
+    let display_w: Vec<u16> = SERVICE_DISPLAY_NAME.encode_utf16().chain([0]).collect();
+
+    unsafe {
+        ChangeServiceConfigW(
+            svc,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_DEMAND_START,
+            SERVICE_ERROR_NORMAL,
+            PCWSTR::from_raw(cmd_wide.as_ptr()),
+            PCWSTR::null(),
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::from_raw(display_w.as_ptr()),
+        )
+    }
+    .context("no se pudo actualizar configuración de RandyDeskService tras actualización")?;
+
+    apply_on_demand_service_dacl(svc)?;
+    let _ = fs::remove_file(stop_signal_path());
+
+    if let Err(err) = unsafe { StartServiceW(svc, None) } {
+        if err.code() != ERROR_SERVICE_ALREADY_RUNNING.to_hresult() {
+            return Err(err).context("no se pudo iniciar RandyDeskService tras actualización");
+        }
+    }
+    info!("RandyDeskService refrescado e iniciado en modo rápido tras actualización");
+    Ok(())
+}
+
 /// Aplica la DACL SDDL que permite al usuario interactivo local iniciar y detener el servicio sin UAC.
 fn apply_on_demand_service_dacl(svc: SC_HANDLE) -> Result<()> {
     let sddl_w: Vec<u16> = ON_DEMAND_SERVICE_SDDL.encode_utf16().chain([0]).collect();
@@ -1125,6 +1182,7 @@ fn spawn_worker_in_session(exe_path: &Path, session_id: u32) -> Result<HANDLE> {
 
 /// Ejecuta el agente host con privilegios `SYSTEM` dentro de la sesión de escritorio activa.
 pub fn run_host_worker(rt_handle: &tokio::runtime::Handle, app_version: &str) -> Result<()> {
+    crate::drop_target::enable_per_monitor_dpi_awareness();
     let cfg = load_service_config();
     let mut svc = crate::service::HostService::start(
         rt_handle,

@@ -931,7 +931,8 @@ export async function uploadRemoteFile(
 export async function uploadDroppedFiles(
   sessionId: string,
   localPaths: string[],
-  remoteDir?: string
+  remoteDir?: string,
+  dropNorm?: { x: number; y: number } | null
 ): Promise<string[]> {
   if (!isTauriRuntime()) {
     return localPaths.map((p) => `${remoteDir || 'Escritorio'}\\${p.split(/[\\/]/).pop() ?? 'archivo'}`);
@@ -939,7 +940,9 @@ export async function uploadDroppedFiles(
   return invoke<string[]>('upload_dropped_files', {
     sessionId,
     localPaths,
-    remoteDir: remoteDir || null,
+    remoteDir: remoteDir ?? '',
+    dropXNorm: dropNorm?.x ?? null,
+    dropYNorm: dropNorm?.y ?? null,
   });
 }
 
@@ -953,9 +956,9 @@ export async function cancelFileTransfer(
 }
 
 export type FileDropEventKind =
-  | { type: 'enter'; paths: string[] }
-  | { type: 'over' }
-  | { type: 'drop'; paths: string[] }
+  | { type: 'enter'; paths: string[]; position?: { x: number; y: number } }
+  | { type: 'over'; position?: { x: number; y: number } }
+  | { type: 'drop'; paths: string[]; position?: { x: number; y: number } }
   | { type: 'leave' };
 
 /** Suscribe eventos nativos de arrastrar y soltar archivos sobre la ventana Tauri v2. */
@@ -965,14 +968,31 @@ export async function subscribeWindowFileDrop(
   if (!isTauriRuntime()) {
     return () => {};
   }
+  const extractPosition = (
+    pos?: { x: number; y: number } | null
+  ): { x: number; y: number } | undefined => {
+    if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y)) return undefined;
+    return { x: pos.x, y: pos.y };
+  };
   const unlisten = await getCurrentWindow().onDragDropEvent((ev) => {
     const payload = ev.payload;
     if (payload.type === 'enter') {
-      handler({ type: 'enter', paths: payload.paths });
+      handler({
+        type: 'enter',
+        paths: payload.paths,
+        position: extractPosition(payload.position),
+      });
     } else if (payload.type === 'over') {
-      handler({ type: 'over' });
+      handler({
+        type: 'over',
+        position: extractPosition(payload.position),
+      });
     } else if (payload.type === 'drop') {
-      handler({ type: 'drop', paths: payload.paths });
+      handler({
+        type: 'drop',
+        paths: payload.paths,
+        position: extractPosition(payload.position),
+      });
     } else {
       handler({ type: 'leave' });
     }
