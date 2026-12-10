@@ -252,6 +252,21 @@ pub fn show_and_focus_main_window(app: &AppHandle) {
     }
 }
 
+/// Muestra y des-minimiza la ventana principal al recibir un mensaje de chat del técnico.
+pub fn restore_window_for_chat(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let is_visible = win.is_visible().unwrap_or(true);
+        let is_minimized = win.is_minimized().unwrap_or(false);
+        if !is_visible || is_minimized {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        } else {
+            let _ = win.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        }
+    }
+}
+
 /// Oculta la ventana principal de Tauri hacia la bandeja del sistema.
 pub fn hide_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {

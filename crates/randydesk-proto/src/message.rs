@@ -137,6 +137,24 @@ pub struct FileEntry {
     pub modified_unix: u64,
 }
 
+/// Formato de compresión aplicado a una imagen sincronizada mediante portapapeles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardImageFormat {
+    /// RGBA sin pérdida comprimido con LZ4 (tamaño descomprimido antepuesto).
+    Lz4Rgba,
+    /// Imagen RGB comprimida en formato JPEG.
+    Jpeg,
+}
+
+/// Carga útil de imagen para sincronización bidireccional del portapapeles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardImagePayload {
+    pub width: u32,
+    pub height: u32,
+    pub format: ClipboardImageFormat,
+    pub data: Vec<u8>,
+}
+
 /// Eventos de entrada remota enviados del cliente hacia el host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {
@@ -155,6 +173,12 @@ pub enum InputEvent {
     },
     /// Carácter Unicode directo (tildes, ñ, símbolos) mediante `KEYEVENTF_UNICODE`.
     UnicodeChar { ch: char, down: bool },
+    /// Estado real de teclas de bloqueo (`Bloq Mayús`, `Bloq Num`, `Bloq Despl`) para sincronización exacta.
+    LockStates {
+        caps_lock: bool,
+        num_lock: bool,
+        scroll_lock: bool,
+    },
 }
 
 /// Mensajes enviados por el cliente visor hacia el host remoto.
@@ -217,6 +241,14 @@ pub enum ClientMsg {
     SetBlockRemoteInput(bool),
     /// Solicita al equipo remoto iniciar la instalación o elevación del servicio Windows SYSTEM (dispara UAC local).
     RequestRemoteInstall,
+    /// Envía una imagen comprimida al portapapeles del equipo remoto.
+    ClipboardImage(ClipboardImagePayload),
+    /// Envía un mensaje de chat en vivo desde el técnico hacia el equipo remoto.
+    ChatMessage {
+        sender: String,
+        text: String,
+        timestamp_unix: u64,
+    },
 }
 
 /// Mensajes enviados por el host remoto hacia el cliente visor.
@@ -286,6 +318,14 @@ pub enum HostMsg {
         is_system: bool,
         is_elevated: bool,
         uipi_blocked: bool,
+    },
+    /// Imagen comprimida leída del portapapeles del equipo remoto.
+    ClipboardImage(ClipboardImagePayload),
+    /// Mensaje de chat en vivo enviado desde el equipo remoto hacia el técnico.
+    ChatMessage {
+        sender: String,
+        text: String,
+        timestamp_unix: u64,
     },
 }
 
@@ -461,6 +501,60 @@ mod tests {
             let dec_p: HostMsg =
                 bincode::deserialize(&enc_p).expect("deserialización privilege_state");
             assert_eq!(priv_msg, dec_p);
+        }
+    }
+
+    #[test]
+    fn roundtrip_v9_lock_states_clipboard_image_and_chat_messages() {
+        let lock_msg = ClientMsg::Input(InputEvent::LockStates {
+            caps_lock: true,
+            num_lock: false,
+            scroll_lock: true,
+        });
+        let enc_lock = bincode::serialize(&lock_msg).expect("serialización LockStates");
+        let dec_lock: ClientMsg =
+            bincode::deserialize(&enc_lock).expect("deserialización LockStates");
+        assert_eq!(lock_msg, dec_lock);
+
+        let img_lz4 = ClipboardImagePayload {
+            width: 32,
+            height: 16,
+            format: ClipboardImageFormat::Lz4Rgba,
+            data: vec![1, 2, 3, 4, 5],
+        };
+        let img_jpeg = ClipboardImagePayload {
+            width: 640,
+            height: 480,
+            format: ClipboardImageFormat::Jpeg,
+            data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+
+        for cmsg in [
+            ClientMsg::ClipboardImage(img_lz4.clone()),
+            ClientMsg::ClipboardImage(img_jpeg.clone()),
+            ClientMsg::ChatMessage {
+                sender: "Técnico".to_string(),
+                text: "Acepta el aviso UAC por favor".to_string(),
+                timestamp_unix: 1_760_000_001,
+            },
+        ] {
+            let enc = bincode::serialize(&cmsg).expect("serialización ClientMsg v9");
+            let dec: ClientMsg = bincode::deserialize(&enc).expect("deserialización ClientMsg v9");
+            assert_eq!(cmsg, dec);
+        }
+
+        for hmsg in [
+            HostMsg::ClipboardImage(img_lz4),
+            HostMsg::ClipboardImage(img_jpeg),
+            HostMsg::ChatMessage {
+                sender: "Usuario local".to_string(),
+                text: "Listo, ya acepté".to_string(),
+                timestamp_unix: 1_760_000_042,
+            },
+        ] {
+            let enc = bincode::serialize(&hmsg).expect("serialización HostMsg v9");
+            let dec: HostMsg = bincode::deserialize(&enc).expect("deserialización HostMsg v9");
+            assert_eq!(hmsg, dec);
         }
     }
 }

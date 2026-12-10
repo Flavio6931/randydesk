@@ -10,21 +10,27 @@ use crate::file_transfer::{
     FileTransferProgressDto, RemoteFileEntryDto, SessionFileBridge, TransferTracker,
 };
 use anyhow::{anyhow, Context, Result};
-use arboard::Clipboard;
 use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
+use randydesk_host::chat::{now_unix_secs, sanitize_chat_text, MAX_CHAT_HISTORY};
+use randydesk_host::clipboard::{
+    decode_clipboard_image, encode_clipboard_image, get_image_rgba, get_text, hash_image,
+    set_image_rgba, set_text, ClipboardChange, ClipboardWatcher, MAX_CLIPBOARD_IMAGE_LAN_BYTES,
+    MAX_CLIPBOARD_IMAGE_RELAY_BYTES, MAX_CLIPBOARD_TEXT_BYTES, MAX_CLIPBOARD_TEXT_RELAY_BYTES,
+};
+use randydesk_host::input::read_local_lock_states;
 use randydesk_host::service::tune_udp_socket_buffers;
 use randydesk_proto::{
     compute_proof, discover_public_addr_sync, is_private_or_cgnat, parse_numeric_id, read_msg,
-    write_msg, ClientMsg, CodecKind, CursorKind, FramedReader, HostMsg, InputEvent, MonitorInfo,
-    StreamSettings, FILE_CHUNK_SIZE, FILE_CHUNK_SIZE_DIRECT, MIN_PROTOCOL_VERSION,
-    P2P_PUNCH_MAGIC, PROTOCOL_VERSION,
+    write_msg, ClientMsg, ClipboardImagePayload, CodecKind, CursorKind, FramedReader, HostMsg,
+    InputEvent, MonitorInfo, StreamSettings, FILE_CHUNK_SIZE, FILE_CHUNK_SIZE_DIRECT,
+    MIN_PROTOCOL_VERSION, P2P_PUNCH_MAGIC, PROTOCOL_VERSION,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,9 +59,191 @@ pub struct ConnectRequest {
     pub block_remote_input: bool,
 }
 
+/// Mensaje del chat en vivo dentro de una sesión remota (expuesto en `SessionStateDto`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChatMessageDto {
+    pub id: u64,
+    pub from_self: bool,
+    pub sender: String,
+    pub text: String,
+    pub timestamp_unix: u64,
+}
+
+/// Límites negociados de portapapeles y protocolo para la sesión activa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionClipboardCaps {
+    pub host_version: u16,
+    pub max_text_bytes: usize,
+    pub max_image_bytes: usize,
+}
+
+/// Verifica que el tamaño UTF-8 de texto de portapapeles respete el techo del transporte activo (LAN `2 MiB` / Relay `700 KiB`).
+pub(crate) fn is_clipboard_text_within_limit(text: &str, max_text_bytes: usize) -> bool {
+    !text.is_empty() && text.len() <= max_text_bytes
+}
+
+/// Estado compartido del portapapeles universal de una sesión (vigilante 250 ms + flush pre-`Ctrl+V`).
+pub struct ClientClipboardState {
+    pub watcher: ClipboardWatcher,
+    pub local_clipboard_is_newest: bool,
+    pub pending_local_files: Vec<PathBuf>,
+    pub suppressed_paste_at: Option<Instant>,
+}
+
+impl Default for ClientClipboardState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClientClipboardState {
+    /// Inicializa el vigilante sincronizado con el portapapeles actual sin emitir contenido viejo.
+    pub fn new() -> Self {
+        Self {
+            watcher: ClipboardWatcher::with_max_text_bytes(MAX_CLIPBOARD_TEXT_RELAY_BYTES),
+            local_clipboard_is_newest: false,
+            pending_local_files: Vec::new(),
+            suppressed_paste_at: None,
+        }
+    }
+
+    /// Registra un intento de copia/corte dentro del equipo remoto para descartar archivos locales viejos.
+    pub fn mark_remote_copy_intent(&mut self) {
+        self.local_clipboard_is_newest = false;
+        self.pending_local_files.clear();
+        self.suppressed_paste_at = None;
+    }
+
+    /// Marca texto recibido desde el equipo remoto para neutralizar bucles eco y limpiar archivos pendientes.
+    pub fn mark_remote_text_applied(&mut self, text: &str) {
+        self.watcher.mark_applied(text);
+        self.local_clipboard_is_newest = false;
+        self.pending_local_files.clear();
+    }
+
+    /// Marca una imagen recibida desde el equipo remoto para neutralizar ecos del historial de Windows.
+    pub fn mark_remote_image_applied(&mut self, image_hash: u64) {
+        self.watcher.mark_applied_image_hash(image_hash);
+        self.local_clipboard_is_newest = false;
+        self.pending_local_files.clear();
+    }
+}
+
+/// Coordina sondeo serializado (vigilante 250 ms vs `Ctrl+V`) y aplicación atómica anti-eco por sesión.
+/// Orden estricto de bloqueos: adquirir siempre `poll_lock` antes que `state` (nunca a la inversa).
+pub struct SessionClipboardSync {
+    poll_lock: Mutex<()>,
+    state: Mutex<ClientClipboardState>,
+}
+
+impl Default for SessionClipboardSync {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionClipboardSync {
+    /// Crea el coordinador de portapapeles para una sesión remota.
+    pub fn new() -> Self {
+        Self {
+            poll_lock: Mutex::new(()),
+            state: Mutex::new(ClientClipboardState::new()),
+        }
+    }
+
+    /// Obtiene el lock del estado de portapapeles (sin tocar `poll_lock`).
+    pub fn lock_state(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, ClientClipboardState>> {
+        self.state.lock()
+    }
+
+    /// Actualiza el techo máximo de texto del vigilante según el transporte negociado (LAN vs Relay).
+    pub fn set_transport_text_limit(&self, max_text_bytes: usize) {
+        if let Ok(mut cb) = self.state.lock() {
+            cb.watcher.set_max_text_bytes(max_text_bytes);
+        }
+    }
+
+    /// Sondea cambios locales, comprime si corresponde y los encola en `cmd_tx` bajo `poll_lock`,
+    /// garantizando orden estrictamente FIFO respecto a cualquier `KeyV` posterior.
+    pub fn poll_and_enqueue(&self, cmd_tx: &mpsc::Sender<SessionCmd>, caps: SessionClipboardCaps) {
+        let Ok(_poll_guard) = self.poll_lock.lock() else {
+            return;
+        };
+
+        enum PendingOutbound {
+            Text(String),
+            Image(randydesk_host::clipboard::RawClipboardImage),
+        }
+
+        let outbound = {
+            let Ok(mut cb) = self.state.lock() else {
+                return;
+            };
+            cb.watcher.set_max_text_bytes(caps.max_text_bytes);
+            match cb.watcher.poll_change_rich(true) {
+                Some(ClipboardChange::Files(paths)) => {
+                    cb.pending_local_files = paths;
+                    cb.local_clipboard_is_newest = true;
+                    None
+                }
+                Some(ClipboardChange::Text(text)) => {
+                    cb.pending_local_files.clear();
+                    cb.local_clipboard_is_newest = true;
+                    Some(PendingOutbound::Text(text))
+                }
+                Some(ClipboardChange::Image(raw)) => {
+                    cb.pending_local_files.clear();
+                    cb.local_clipboard_is_newest = true;
+                    Some(PendingOutbound::Image(raw))
+                }
+                None => None,
+            }
+        };
+
+        match outbound {
+            Some(PendingOutbound::Text(text)) => {
+                if is_clipboard_text_within_limit(&text, caps.max_text_bytes) {
+                    let _ = cmd_tx.try_send(SessionCmd::ClipboardSet(text));
+                } else {
+                    warn!(
+                        "Texto de portapapeles excede techo de transporte ({} > {} bytes); omitido",
+                        text.len(),
+                        caps.max_text_bytes
+                    );
+                }
+            }
+            Some(PendingOutbound::Image(raw)) if caps.host_version >= 9 => {
+                if let Some(payload) = encode_clipboard_image(&raw, caps.max_image_bytes) {
+                    let _ = cmd_tx.try_send(SessionCmd::ClipboardImage(payload));
+                }
+            }
+            Some(PendingOutbound::Image(_)) | None => {}
+        }
+    }
+}
+
+pub(crate) enum IncomingClipboard {
+    Text(String),
+    Image(ClipboardImagePayload),
+}
+
 /// Comandos internos enviados desde los handlers IPC hacia el supervisor de sesión.
 pub enum SessionCmd {
     Input(InputEvent),
+    SyncLockStates {
+        caps_lock: bool,
+        num_lock: bool,
+        scroll_lock: bool,
+    },
+    SyncLockKey {
+        caps_lock: bool,
+        num_lock: bool,
+        scroll_lock: bool,
+        fallback_key: Option<InputEvent>,
+    },
+    ReleaseLegacyLockKey(InputEvent),
     UpdateSettings(StreamSettings),
     SetStreamScale(u8),
     SelectMonitor(u8),
@@ -67,7 +255,13 @@ pub enum SessionCmd {
     RequestKeyframe,
     RequestRemoteInstall,
     ClipboardSet(String),
+    ClipboardImage(ClipboardImagePayload),
     ClipboardGet,
+    SendChat {
+        sender: String,
+        text: String,
+        timestamp_unix: u64,
+    },
     ListFiles {
         path: String,
         reply: oneshot::Sender<Result<Vec<RemoteFileEntryDto>, String>>,
@@ -104,6 +298,8 @@ pub struct SessionStateDto {
     pub remote_is_system: Option<bool>,
     pub remote_is_elevated: Option<bool>,
     pub remote_uipi_blocked: bool,
+    pub chat_messages: Vec<ChatMessageDto>,
+    pub peer_supports_chat: bool,
 }
 
 /// Estado compartido entre el supervisor de red y las lecturas de `get_session_state`.
@@ -128,6 +324,12 @@ pub struct SharedSessionState {
     pub remote_is_system: Option<bool>,
     pub remote_is_elevated: Option<bool>,
     pub remote_uipi_blocked: bool,
+    pub host_version: u16,
+    pub max_clipboard_text_bytes: usize,
+    pub max_clipboard_image_bytes: usize,
+    pub peer_supports_chat: bool,
+    pub chat_messages: VecDeque<ChatMessageDto>,
+    pub next_chat_id: u64,
 }
 
 impl SharedSessionState {
@@ -153,7 +355,45 @@ impl SharedSessionState {
             remote_is_system: None,
             remote_is_elevated: None,
             remote_uipi_blocked: false,
+            host_version: 0,
+            max_clipboard_text_bytes: MAX_CLIPBOARD_TEXT_RELAY_BYTES,
+            max_clipboard_image_bytes: MAX_CLIPBOARD_IMAGE_RELAY_BYTES,
+            peer_supports_chat: false,
+            chat_messages: VecDeque::with_capacity(32),
+            next_chat_id: 1,
         }
+    }
+
+    /// Agrega un mensaje sanitizado al anillo acotado de chat de la sesión (máximo 200 mensajes).
+    pub(crate) fn push_chat_message(
+        &mut self,
+        from_self: bool,
+        sender: String,
+        text: String,
+        timestamp_unix: u64,
+    ) -> Option<ChatMessageDto> {
+        let clean_text = sanitize_chat_text(&text)?;
+        let fallback = if from_self { "Técnico" } else { "Cliente" };
+        let clean_sender = crate::host_chat::sanitize_sender_label(&sender, fallback);
+        let ts = if timestamp_unix == 0 {
+            now_unix_secs()
+        } else {
+            timestamp_unix
+        };
+        let id = self.next_chat_id;
+        self.next_chat_id = self.next_chat_id.saturating_add(1);
+        let dto = ChatMessageDto {
+            id,
+            from_self,
+            sender: clean_sender,
+            text: clean_text,
+            timestamp_unix: ts,
+        };
+        self.chat_messages.push_back(dto.clone());
+        while self.chat_messages.len() > MAX_CHAT_HISTORY {
+            self.chat_messages.pop_front();
+        }
+        Some(dto)
     }
 
     fn to_dto(&self) -> SessionStateDto {
@@ -177,9 +417,14 @@ impl SharedSessionState {
             remote_is_system: self.remote_is_system,
             remote_is_elevated: self.remote_is_elevated,
             remote_uipi_blocked: self.remote_uipi_blocked,
+            chat_messages: self.chat_messages.iter().cloned().collect(),
+            peer_supports_chat: self.peer_supports_chat,
         }
     }
 }
+
+/// Estado compartido de las últimas teclas de bloqueo sincronizadas (`CapsLock`, `NumLock`, `ScrollLock`).
+pub(crate) type SharedLockStates = Arc<Mutex<Option<(bool, bool, bool)>>>;
 
 struct ActiveSession {
     address: String,
@@ -189,6 +434,9 @@ struct ActiveSession {
     audio_player: Arc<AudioPlayer>,
     h264_passthrough: Arc<AtomicBool>,
     last_mouse_move: Mutex<Instant>,
+    last_mouse_norm: Mutex<(f32, f32)>,
+    last_synced_locks: SharedLockStates,
+    clipboard: Arc<SessionClipboardSync>,
 }
 
 /// Administrador central de todas las pestañas de sesión remota activas.
@@ -222,19 +470,27 @@ impl SessionManager {
         let audio_player = Arc::new(AudioPlayer::new());
         audio_player.set_muted(!req.audio_enabled);
         let h264_passthrough = Arc::new(AtomicBool::new(req.h264_passthrough));
+        let last_synced_locks = Arc::new(Mutex::new(None));
+        let clipboard = Arc::new(SessionClipboardSync::new());
 
         let address = req.original_address.clone();
+        let cmd_tx_weak = cmd_tx.downgrade();
         let shared_task = Arc::clone(&shared);
         let audio_task = Arc::clone(&audio_player);
         let passthrough_task = Arc::clone(&h264_passthrough);
+        let locks_task = Arc::clone(&last_synced_locks);
+        let clipboard_task = Arc::clone(&clipboard);
         let task = self.rt_handle.spawn(async move {
             session_supervisor(
                 req,
+                cmd_tx_weak,
                 cmd_rx,
                 &shared_task,
                 &on_frame,
                 audio_task,
                 passthrough_task,
+                locks_task,
+                clipboard_task,
             )
             .await;
         });
@@ -247,6 +503,9 @@ impl SessionManager {
             audio_player,
             h264_passthrough,
             last_mouse_move: Mutex::new(Instant::now() - Duration::from_secs(1)),
+            last_mouse_norm: Mutex::new((0.5, 0.5)),
+            last_synced_locks,
+            clipboard,
         };
 
         let mut map = self
@@ -304,6 +563,8 @@ impl SessionManager {
                 remote_is_system: None,
                 remote_is_elevated: None,
                 remote_uipi_blocked: false,
+                chat_messages: Vec::new(),
+                peer_supports_chat: false,
             });
         };
         let guard = sess
@@ -322,7 +583,10 @@ impl SessionManager {
         let Some(sess) = map.get(session_id) else {
             return Ok(());
         };
-        if matches!(ev, InputEvent::MouseMove { .. }) {
+        if let InputEvent::MouseMove { x_norm, y_norm } = ev {
+            if let Ok(mut pos) = sess.last_mouse_norm.lock() {
+                *pos = (x_norm.clamp(0.0, 1.0), y_norm.clamp(0.0, 1.0));
+            }
             if let Ok(mut last) = sess.last_mouse_move.lock() {
                 let now = Instant::now();
                 if now.duration_since(*last) < Duration::from_millis(11) {
@@ -333,6 +597,167 @@ impl SessionManager {
         }
         let _ = sess.cmd_tx.try_send(SessionCmd::Input(ev));
         Ok(())
+    }
+
+    /// Devuelve el handle del runtime Tokio compartido para lanzar tareas asíncronas de sesión.
+    pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.rt_handle.clone()
+    }
+
+    /// Devuelve las últimas coordenadas normalizadas del ratón en la sesión (fallback al centro `0.5, 0.5`).
+    pub fn last_mouse_norm(&self, session_id: &str) -> (f32, f32) {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(session_id)
+                    .and_then(|s| s.last_mouse_norm.lock().ok().map(|p| *p))
+            })
+            .unwrap_or((0.5, 0.5))
+    }
+
+    /// Devuelve el coordinador de portapapeles compartido de una sesión activa.
+    pub fn clipboard_sync(&self, session_id: &str) -> Option<Arc<SessionClipboardSync>> {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).map(|s| Arc::clone(&s.clipboard)))
+    }
+
+    /// Devuelve la versión de protocolo y techos de portapapeles negociados en la sesión activa.
+    pub fn session_protocol_caps(&self, session_id: &str) -> SessionClipboardCaps {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(session_id).and_then(|s| {
+                    s.shared.lock().ok().map(|g| SessionClipboardCaps {
+                        host_version: g.host_version,
+                        max_text_bytes: g.max_clipboard_text_bytes,
+                        max_image_bytes: g.max_clipboard_image_bytes,
+                    })
+                })
+            })
+            .unwrap_or(SessionClipboardCaps {
+                host_version: 0,
+                max_text_bytes: MAX_CLIPBOARD_TEXT_RELAY_BYTES,
+                max_image_bytes: MAX_CLIPBOARD_IMAGE_RELAY_BYTES,
+            })
+    }
+
+    /// Sincroniza el estado real de `Bloq Mayús` / `Bloq Num` / `Bloq Despl` hacia la sesión remota.
+    pub fn sync_lock_states(&self, session_id: &str, force: bool) {
+        let locks = read_local_lock_states();
+        let tx_to_send = {
+            let Ok(map) = self.sessions.lock() else {
+                return;
+            };
+            let Some(sess) = map.get(session_id) else {
+                return;
+            };
+            let should_send = match sess.last_synced_locks.lock() {
+                Ok(mut last) => {
+                    if force || *last != Some(locks) {
+                        *last = Some(locks);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => force,
+            };
+            if should_send {
+                Some(sess.cmd_tx.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = tx_to_send {
+            let _ = tx.try_send(SessionCmd::SyncLockStates {
+                caps_lock: locks.0,
+                num_lock: locks.1,
+                scroll_lock: locks.2,
+            });
+        }
+    }
+
+    /// Procesa una tecla de bloqueo (`CapsLock`/`NumLock`/`ScrollLock`): `LockStates` en `>= v9`, tecla física en `< v9`.
+    pub fn send_lock_key_event(
+        &self,
+        session_id: &str,
+        down: bool,
+        fallback_key: Option<InputEvent>,
+    ) -> Result<(), String> {
+        let locks = read_local_lock_states();
+        let tx = {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| "gestor de sesiones bloqueado".to_string())?;
+            let Some(sess) = map.get(session_id) else {
+                return Ok(());
+            };
+            if down {
+                if let Ok(mut last) = sess.last_synced_locks.lock() {
+                    *last = Some(locks);
+                }
+            }
+            sess.cmd_tx.clone()
+        };
+        if down {
+            let _ = tx.try_send(SessionCmd::SyncLockKey {
+                caps_lock: locks.0,
+                num_lock: locks.1,
+                scroll_lock: locks.2,
+                fallback_key,
+            });
+        } else if let Some(ev) = fallback_key {
+            let _ = tx.try_send(SessionCmd::ReleaseLegacyLockKey(ev));
+        }
+        Ok(())
+    }
+
+    /// Sube un archivo local hacia `remote_dir` reutilizando la infraestructura rápida de transferencia v7/v8.
+    pub async fn upload_file(
+        &self,
+        session_id: &str,
+        local_path: PathBuf,
+        remote_dir: String,
+    ) -> Result<String, String> {
+        let tx = self.cmd_sender(session_id)?;
+        upload_file_via_cmd_tx(&tx, local_path, remote_dir).await
+    }
+
+    /// Envía un mensaje de chat al equipo remoto si soporta protocolo `>= v9` (v1.0.17+).
+    pub fn send_chat(&self, session_id: &str, sender: String, text: String) -> Result<(), String> {
+        let Some(clean) = sanitize_chat_text(&text) else {
+            return Err("Escribe un mensaje antes de enviar.".to_string());
+        };
+        let tx = {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| "gestor de sesiones bloqueado".to_string())?;
+            let Some(sess) = map.get(session_id) else {
+                return Err("Sesión no encontrada o cerrada".to_string());
+            };
+            let supports_chat = sess
+                .shared
+                .lock()
+                .map(|g| g.peer_supports_chat)
+                .unwrap_or(false);
+            if !supports_chat {
+                return Err("El equipo remoto debe actualizar a v1.0.17 para usar el chat.".to_string());
+            }
+            sess.cmd_tx.clone()
+        };
+        let clean_sender = crate::host_chat::sanitize_sender_label(&sender, "Técnico");
+        tx.try_send(SessionCmd::SendChat {
+            sender: clean_sender,
+            text: clean,
+            timestamp_unix: now_unix_secs(),
+        })
+        .map_err(|_| "No se pudo enviar el mensaje de chat a la sesión activa".to_string())
     }
 
     /// Obtiene un clon del canal de comandos de la sesión.
@@ -409,9 +834,39 @@ impl SessionManager {
                 let _ = tx.try_send(SessionCmd::RequestKeyframe);
             }
             "clipboard_send" => {
-                if let Ok(text) = Clipboard::new().and_then(|mut c| c.get_text()) {
-                    let _ = tx.try_send(SessionCmd::ClipboardSet(text));
-                }
+                let caps = self.session_protocol_caps(session_id);
+                self.rt_handle.spawn(async move {
+                    let cmd_opt = tokio::task::spawn_blocking(move || {
+                        let text = get_text();
+                        if !text.is_empty() {
+                            if is_clipboard_text_within_limit(&text, caps.max_text_bytes) {
+                                return Some(SessionCmd::ClipboardSet(text));
+                            }
+                            warn!(
+                                "Texto de portapapeles excede techo de transporte ({} > {} bytes); envío manual omitido",
+                                text.len(),
+                                caps.max_text_bytes
+                            );
+                            return None;
+                        }
+                        if caps.host_version >= 9 {
+                            if let Some(raw) = get_image_rgba() {
+                                if let Some(payload) =
+                                    encode_clipboard_image(&raw, caps.max_image_bytes)
+                                {
+                                    return Some(SessionCmd::ClipboardImage(payload));
+                                }
+                            }
+                        }
+                        None
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(cmd) = cmd_opt {
+                        let _ = tx.send(cmd).await;
+                    }
+                });
             }
             "clipboard_fetch" => {
                 let _ = tx.try_send(SessionCmd::ClipboardGet);
@@ -494,10 +949,131 @@ fn save_session_thumbnail(address: &str, shared: &Arc<Mutex<SharedSessionState>>
     }
 }
 
-pub(crate) fn handle_incoming_clipboard(text: &str) {
-    if let Ok(mut cb) = Clipboard::new() {
-        let _ = cb.set_text(text.to_string());
+/// Sube un archivo local enviando `SessionCmd::UploadFile` sobre un canal de sesión existente.
+pub(crate) async fn upload_file_via_cmd_tx(
+    tx: &mpsc::Sender<SessionCmd>,
+    local_path: PathBuf,
+    remote_dir: String,
+) -> Result<String, String> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    tx.send(SessionCmd::UploadFile {
+        local_path,
+        remote_dir,
+        reply: reply_tx,
+    })
+    .await
+    .map_err(|_| "Sesión remota cerrada".to_string())?;
+
+    reply_rx
+        .await
+        .map_err(|_| "Transferencia interrumpida".to_string())?
+}
+
+/// Genera `InputEvent::LockStates` solo si el host remoto soporta protocolo `>= 9` (`bincode` seguro).
+pub(crate) fn lock_states_input_if_supported(
+    host_version: u16,
+    caps_lock: bool,
+    num_lock: bool,
+    scroll_lock: bool,
+) -> Option<InputEvent> {
+    if host_version >= 9 {
+        Some(InputEvent::LockStates {
+            caps_lock,
+            num_lock,
+            scroll_lock,
+        })
+    } else {
+        None
     }
+}
+
+/// Traduce una pulsación de `CapsLock`/`NumLock`/`ScrollLock` a `LockStates` (`>= v9`) o tecla física (`< v9`).
+pub(crate) fn lock_key_input_for_version(
+    host_version: u16,
+    caps_lock: bool,
+    num_lock: bool,
+    scroll_lock: bool,
+    fallback_key: Option<InputEvent>,
+) -> Option<InputEvent> {
+    if host_version >= 9 {
+        Some(InputEvent::LockStates {
+            caps_lock,
+            num_lock,
+            scroll_lock,
+        })
+    } else {
+        fallback_key
+    }
+}
+
+/// Permite reenviar `KeyUp` de tecla de bloqueo únicamente hacia hosts legados `< v9`.
+pub(crate) fn legacy_lock_release_for_version(
+    host_version: u16,
+    ev: InputEvent,
+) -> Option<InputEvent> {
+    if host_version < 9 {
+        Some(ev)
+    } else {
+        None
+    }
+}
+
+/// Lanza las tareas en segundo plano de vigilancia de portapapeles (`250 ms` hacia `cmd_tx` FIFO)
+/// y aplicación atómica anti-eco de texto/imágenes recibidos desde el host remoto.
+pub(crate) fn spawn_clipboard_tasks(
+    clipboard: Arc<SessionClipboardSync>,
+    cmd_tx_weak: mpsc::WeakSender<SessionCmd>,
+    caps: SessionClipboardCaps,
+) -> (mpsc::Sender<IncomingClipboard>, AbortOnDrop) {
+    clipboard.set_transport_text_limit(caps.max_text_bytes);
+
+    let clip_watch = Arc::clone(&clipboard);
+    let watcher_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(250));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let Some(tx) = cmd_tx_weak.upgrade() else {
+                break;
+            };
+            let c = Arc::clone(&clip_watch);
+            let _ = tokio::task::spawn_blocking(move || {
+                c.poll_and_enqueue(&tx, caps);
+            })
+            .await;
+        }
+    });
+
+    let (in_tx, mut in_rx) = mpsc::channel::<IncomingClipboard>(8);
+    let clip_apply = Arc::clone(&clipboard);
+    let applier_task = tokio::spawn(async move {
+        while let Some(item) = in_rx.recv().await {
+            let c = Arc::clone(&clip_apply);
+            let _ = tokio::task::spawn_blocking(move || match item {
+                IncomingClipboard::Text(text) => {
+                    if let Ok(mut cb) = c.lock_state() {
+                        set_text(&text);
+                        cb.mark_remote_text_applied(&text);
+                    }
+                }
+                IncomingClipboard::Image(payload) => {
+                    // Decodificar LZ4/JPEG fuera del lock y aplicar SetClipboardData + marca anti-eco atómicamente.
+                    if let Some(raw) = decode_clipboard_image(&payload) {
+                        let hash = hash_image(raw.width, raw.height, &raw.rgba);
+                        if let Ok(mut cb) = c.lock_state() {
+                            if set_image_rgba(raw.width, raw.height, &raw.rgba) {
+                                cb.mark_remote_image_applied(hash);
+                            }
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+    });
+
+    (in_tx, AbortOnDrop(vec![watcher_task, applier_task]))
 }
 
 pub(crate) fn record_recent_host(
@@ -710,13 +1286,17 @@ fn direct_probe_cooldown(fail_count: u32) -> Option<Duration> {
 /// Duración mínima en QUIC directo para considerar la ruta sana y reiniciar fallos previos.
 const DIRECT_HEALTHY_RESET_SECS: u64 = 120;
 
+#[allow(clippy::too_many_arguments)]
 async fn session_supervisor(
     mut req: ConnectRequest,
+    cmd_tx_weak: mpsc::WeakSender<SessionCmd>,
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
     shared: &Arc<Mutex<SharedSessionState>>,
     on_frame: &Channel<InvokeResponseBody>,
     audio_player: Arc<AudioPlayer>,
     h264_passthrough: Arc<AtomicBool>,
+    last_synced_locks: SharedLockStates,
+    clipboard: Arc<SessionClipboardSync>,
 ) {
     let mut attempt: u32 = 0;
     let session_start = Instant::now();
@@ -741,12 +1321,15 @@ async fn session_supervisor(
 
         let res = run_single_session(
             &mut req,
+            cmd_tx_weak.clone(),
             &mut cmd_rx,
             shared,
             on_frame,
             session_start,
             Arc::clone(&audio_player),
             Arc::clone(&h264_passthrough),
+            Arc::clone(&last_synced_locks),
+            Arc::clone(&clipboard),
             prebound_ep,
             allow_direct_probe,
         )
@@ -819,6 +1402,8 @@ async fn session_supervisor(
                     guard.status = "reconnecting".to_string();
                     guard.error = Some(format!("{err}"));
                     guard.remote_uipi_blocked = false;
+                    guard.peer_supports_chat = false;
+                    guard.host_version = 0;
                 }
 
                 tokio::select! {
@@ -1061,12 +1646,15 @@ pub(crate) async fn punch_and_connect_quic(
 #[allow(clippy::too_many_arguments)]
 async fn run_single_session(
     req: &mut ConnectRequest,
+    cmd_tx_weak: mpsc::WeakSender<SessionCmd>,
     cmd_rx: &mut mpsc::Receiver<SessionCmd>,
     shared: &Arc<Mutex<SharedSessionState>>,
     on_frame: &Channel<InvokeResponseBody>,
     session_start: Instant,
     audio_player: Arc<AudioPlayer>,
     h264_passthrough: Arc<AtomicBool>,
+    last_synced_locks: SharedLockStates,
+    clipboard: Arc<SessionClipboardSync>,
     prebound_endpoint: Option<Endpoint>,
     allow_direct_probe: bool,
 ) -> Result<SessionExit> {
@@ -1081,12 +1669,15 @@ async fn run_single_session(
             &relay_url,
             &target_id,
             req,
+            cmd_tx_weak,
             cmd_rx,
             shared,
             on_frame,
             session_start,
             &audio_player,
             &h264_passthrough,
+            &last_synced_locks,
+            &clipboard,
             allow_direct_probe,
         )
         .await;
@@ -1197,6 +1788,21 @@ async fn run_single_session(
     if req.block_remote_input {
         write_msg(&mut ctrl_send, &ClientMsg::SetBlockRemoteInput(true)).await?;
     }
+    if host_version >= 9 {
+        let (caps_lock, num_lock, scroll_lock) = read_local_lock_states();
+        if let Ok(mut last) = last_synced_locks.lock() {
+            *last = Some((caps_lock, num_lock, scroll_lock));
+        }
+        write_msg(
+            &mut ctrl_send,
+            &ClientMsg::Input(InputEvent::LockStates {
+                caps_lock,
+                num_lock,
+                scroll_lock,
+            }),
+        )
+        .await?;
+    }
 
     let video_recv = conn
         .accept_uni()
@@ -1270,6 +1876,10 @@ async fn run_single_session(
         guard.error = None;
         guard.width = width;
         guard.height = height;
+        guard.host_version = host_version;
+        guard.max_clipboard_text_bytes = MAX_CLIPBOARD_TEXT_BYTES;
+        guard.max_clipboard_image_bytes = MAX_CLIPBOARD_IMAGE_LAN_BYTES;
+        guard.peer_supports_chat = host_version >= 9;
         guard.transport = if is_wan_p2p {
             "P2P directo".to_string()
         } else {
@@ -1277,6 +1887,16 @@ async fn run_single_session(
         };
     }
     info!("Sesión QUIC autenticada con {}", req.address);
+
+    let (clip_in_tx, _clip_tasks) = spawn_clipboard_tasks(
+        clipboard,
+        cmd_tx_weak,
+        SessionClipboardCaps {
+            host_version,
+            max_text_bytes: MAX_CLIPBOARD_TEXT_BYTES,
+            max_image_bytes: MAX_CLIPBOARD_IMAGE_LAN_BYTES,
+        },
+    );
 
     let mut ctrl_reader = FramedReader::new(ctrl_recv);
     let mut video_reader = FramedReader::new(video_recv);
@@ -1299,6 +1919,41 @@ async fn run_single_session(
                 match cmd {
                     Some(SessionCmd::Input(ev)) => {
                         write_msg(&mut ctrl_send, &ClientMsg::Input(ev)).await?;
+                    }
+                    Some(SessionCmd::SyncLockStates {
+                        caps_lock,
+                        num_lock,
+                        scroll_lock,
+                    }) => {
+                        if let Some(ev) = lock_states_input_if_supported(
+                            host_version,
+                            caps_lock,
+                            num_lock,
+                            scroll_lock,
+                        ) {
+                            write_msg(&mut ctrl_send, &ClientMsg::Input(ev)).await?;
+                        }
+                    }
+                    Some(SessionCmd::SyncLockKey {
+                        caps_lock,
+                        num_lock,
+                        scroll_lock,
+                        fallback_key,
+                    }) => {
+                        if let Some(ev) = lock_key_input_for_version(
+                            host_version,
+                            caps_lock,
+                            num_lock,
+                            scroll_lock,
+                            fallback_key,
+                        ) {
+                            write_msg(&mut ctrl_send, &ClientMsg::Input(ev)).await?;
+                        }
+                    }
+                    Some(SessionCmd::ReleaseLegacyLockKey(ev)) => {
+                        if let Some(ev) = legacy_lock_release_for_version(host_version, ev) {
+                            write_msg(&mut ctrl_send, &ClientMsg::Input(ev)).await?;
+                        }
                     }
                     Some(SessionCmd::UpdateSettings(settings)) => {
                         req.settings = settings;
@@ -1340,10 +1995,42 @@ async fn run_single_session(
                         write_msg(&mut ctrl_send, &ClientMsg::RequestRemoteInstall).await?;
                     }
                     Some(SessionCmd::ClipboardSet(text)) => {
-                        write_msg(&mut ctrl_send, &ClientMsg::ClipboardSet(text)).await?;
+                        if is_clipboard_text_within_limit(&text, MAX_CLIPBOARD_TEXT_BYTES) {
+                            write_msg(&mut ctrl_send, &ClientMsg::ClipboardSet(text)).await?;
+                        } else {
+                            warn!(
+                                "Texto de portapapeles excede techo LAN ({} bytes); omitido",
+                                text.len()
+                            );
+                        }
+                    }
+                    Some(SessionCmd::ClipboardImage(payload)) => {
+                        if host_version >= 9 {
+                            write_msg(&mut ctrl_send, &ClientMsg::ClipboardImage(payload)).await?;
+                        }
                     }
                     Some(SessionCmd::ClipboardGet) => {
                         write_msg(&mut ctrl_send, &ClientMsg::ClipboardGet).await?;
+                    }
+                    Some(SessionCmd::SendChat {
+                        sender,
+                        text,
+                        timestamp_unix,
+                    }) => {
+                        if host_version >= 9 {
+                            write_msg(
+                                &mut ctrl_send,
+                                &ClientMsg::ChatMessage {
+                                    sender: sender.clone(),
+                                    text: text.clone(),
+                                    timestamp_unix,
+                                },
+                            )
+                            .await?;
+                            if let Ok(mut guard) = shared.lock() {
+                                guard.push_chat_message(true, sender, text, timestamp_unix);
+                            }
+                        }
                     }
                     Some(SessionCmd::ListFiles { path, reply }) => {
                         let msg = files.begin_list(path, reply);
@@ -1397,7 +2084,19 @@ async fn run_single_session(
                         }
                     }
                     HostMsg::ClipboardData(text) => {
-                        handle_incoming_clipboard(&text);
+                        let _ = clip_in_tx.try_send(IncomingClipboard::Text(text));
+                    }
+                    HostMsg::ClipboardImage(payload) => {
+                        let _ = clip_in_tx.try_send(IncomingClipboard::Image(payload));
+                    }
+                    HostMsg::ChatMessage {
+                        sender,
+                        text,
+                        timestamp_unix,
+                    } => {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.push_chat_message(false, sender, text, timestamp_unix);
+                        }
                     }
                     HostMsg::MonitorList { monitors, active_index } => {
                         if let Ok(mut guard) = shared.lock() {
@@ -1464,7 +2163,7 @@ async fn run_single_session(
     }
 }
 
-struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+pub(crate) struct AbortOnDrop(pub(crate) Vec<tokio::task::JoinHandle<()>>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -1608,5 +2307,159 @@ mod tests {
             explicit, r"C:\Users\Demo\Downloads",
             "rutas reales explícitas no deben limpiarse en hosts legados"
         );
+    }
+
+    #[test]
+    fn lock_state_helpers_gate_protocol_v9_and_preserve_legacy_fallback() {
+        let legacy_key = InputEvent::Key {
+            vk: 0x14,
+            scan: 0x3A,
+            extended: false,
+            down: true,
+        };
+        let legacy_release = InputEvent::Key {
+            vk: 0x14,
+            scan: 0x3A,
+            extended: false,
+            down: false,
+        };
+
+        // Hosts < v9 ignoran LockStates y conservan tecla física + KeyUp
+        assert_eq!(lock_states_input_if_supported(8, true, false, false), None);
+        assert_eq!(
+            lock_key_input_for_version(8, true, false, false, Some(legacy_key.clone())),
+            Some(legacy_key.clone())
+        );
+        assert_eq!(
+            legacy_lock_release_for_version(8, legacy_release.clone()),
+            Some(legacy_release.clone())
+        );
+
+        // Hosts >= v9 reciben LockStates absoluto e ignoran KeyUp legado
+        let expected = InputEvent::LockStates {
+            caps_lock: true,
+            num_lock: true,
+            scroll_lock: false,
+        };
+        assert_eq!(
+            lock_states_input_if_supported(9, true, true, false),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            lock_key_input_for_version(9, true, true, false, Some(legacy_key)),
+            Some(expected)
+        );
+        assert_eq!(legacy_lock_release_for_version(9, legacy_release), None);
+    }
+
+    #[test]
+    fn session_chat_ring_sanitizes_and_caps_at_200_messages() {
+        let mut st = SharedSessionState::connecting("Equipo-Demo".to_string());
+        assert!(!st.to_dto().peer_supports_chat);
+        assert!(st.push_chat_message(true, "Técnico".into(), "   ".into(), 100).is_none());
+
+        for i in 0..205u64 {
+            let msg = st
+                .push_chat_message(i % 2 == 0, "".into(), format!("Mensaje #{i}"), 1_700_000_000 + i)
+                .expect("debe registrar mensaje");
+            assert_eq!(msg.id, i + 1);
+            assert_eq!(msg.sender, if i % 2 == 0 { "Técnico" } else { "Cliente" });
+        }
+
+        let dto = st.to_dto();
+        assert_eq!(dto.chat_messages.len(), MAX_CHAT_HISTORY);
+        assert_eq!(dto.chat_messages.first().map(|m| m.id), Some(6));
+        assert_eq!(dto.chat_messages.last().map(|m| m.id), Some(205));
+    }
+
+    #[test]
+    fn client_clipboard_state_clears_pending_files_on_remote_copy_or_data() {
+        let mut cb = ClientClipboardState {
+            watcher: ClipboardWatcher::new(),
+            local_clipboard_is_newest: true,
+            pending_local_files: vec![PathBuf::from(r"C:\demo.txt")],
+            suppressed_paste_at: None,
+        };
+        cb.mark_remote_copy_intent();
+        assert!(!cb.local_clipboard_is_newest);
+        assert!(cb.pending_local_files.is_empty());
+
+        cb.local_clipboard_is_newest = true;
+        cb.pending_local_files.push(PathBuf::from(r"C:\a.png"));
+        cb.mark_remote_text_applied("texto remoto");
+        assert!(!cb.local_clipboard_is_newest);
+        assert!(cb.pending_local_files.is_empty());
+
+        cb.local_clipboard_is_newest = true;
+        cb.pending_local_files.push(PathBuf::from(r"C:\b.png"));
+        cb.mark_remote_image_applied(0x1234_5678);
+        assert!(!cb.local_clipboard_is_newest);
+        assert!(cb.pending_local_files.is_empty());
+    }
+
+    #[test]
+    fn enforces_clipboard_text_limits_for_relay_and_lan() {
+        assert!(!is_clipboard_text_within_limit("", MAX_CLIPBOARD_TEXT_RELAY_BYTES));
+        assert!(is_clipboard_text_within_limit(
+            &"a".repeat(MAX_CLIPBOARD_TEXT_RELAY_BYTES),
+            MAX_CLIPBOARD_TEXT_RELAY_BYTES
+        ));
+        assert!(!is_clipboard_text_within_limit(
+            &"a".repeat(MAX_CLIPBOARD_TEXT_RELAY_BYTES + 1),
+            MAX_CLIPBOARD_TEXT_RELAY_BYTES
+        ));
+        assert!(is_clipboard_text_within_limit(
+            &"a".repeat(MAX_CLIPBOARD_TEXT_BYTES),
+            MAX_CLIPBOARD_TEXT_BYTES
+        ));
+        assert!(!is_clipboard_text_within_limit(
+            &"a".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1),
+            MAX_CLIPBOARD_TEXT_BYTES
+        ));
+    }
+
+    #[test]
+    fn clipboard_poll_lock_serializes_inflight_sync_fifo_before_ctrl_v() {
+        let sync = Arc::new(SessionClipboardSync::new());
+        let (tx, mut rx) = mpsc::channel::<SessionCmd>(16);
+
+        // Simula al vigilante 250 ms manteniendo `poll_lock` mientras codifica y encola ClipboardSet.
+        let poll_guard = sync.poll_lock.lock().expect("poll_lock");
+
+        let sync_for_paste = Arc::clone(&sync);
+        let tx_for_paste = tx.clone();
+        let paste_thread = std::thread::spawn(move || {
+            sync_for_paste.poll_and_enqueue(
+                &tx_for_paste,
+                SessionClipboardCaps {
+                    host_version: 9,
+                    max_text_bytes: MAX_CLIPBOARD_TEXT_RELAY_BYTES,
+                    max_image_bytes: MAX_CLIPBOARD_IMAGE_RELAY_BYTES,
+                },
+            );
+            let _ = tx_for_paste.try_send(SessionCmd::Input(InputEvent::Key {
+                vk: 0x56,
+                scan: 0x2F,
+                extended: false,
+                down: true,
+            }));
+        });
+
+        // Permite que el hilo de Ctrl+V quede esperando en `poll_lock`, luego encola ClipboardSet y libera.
+        std::thread::sleep(Duration::from_millis(25));
+        tx.try_send(SessionCmd::ClipboardSet("texto en vuelo".to_string()))
+            .expect("encolar ClipboardSet");
+        drop(poll_guard);
+
+        paste_thread.join().expect("join paste_thread");
+
+        match rx.try_recv().expect("primer comando FIFO") {
+            SessionCmd::ClipboardSet(t) => assert_eq!(t, "texto en vuelo"),
+            _ => panic!("ClipboardSet debe salir estrictamente antes que KeyV"),
+        }
+        match rx.try_recv().expect("segundo comando FIFO") {
+            SessionCmd::Input(InputEvent::Key { vk: 0x56, down: true, .. }) => {}
+            _ => panic!("KeyV debe salir estrictamente después de ClipboardSet"),
+        }
     }
 }

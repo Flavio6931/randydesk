@@ -1,7 +1,8 @@
 //! Gestión de sesiones QUIC entrantes: autenticación, stream de control y streaming de video.
 
 use crate::capture::{MonitorGeometry, ScreenCapturer};
-use crate::clipboard;
+use crate::chat::HostChatHub;
+use crate::clipboard::{self, ClipboardChange};
 use crate::encoder::TileEncoder;
 use crate::h264_codec::H264FrameEncoder;
 use crate::input;
@@ -274,6 +275,8 @@ pub struct HostServerConfig {
     pub direct_endpoints: Vec<String>,
     /// Socket UDP compartido con `quinn::Endpoint` para emitir paquetes `P2P_PUNCH_MAGIC`.
     pub punch_socket: Option<Arc<std::net::UdpSocket>>,
+    /// Concentrador de chat en vivo compartido entre sesiones activas y GUI/Named Pipe.
+    pub chat_hub: Arc<HostChatHub>,
 }
 
 /// Guardia RAII para llevar el conteo exacto y acotado de sesiones activas en curso.
@@ -620,6 +623,7 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         &scale_percent,
         &force_keyframe,
         priv_ctx,
+        Arc::clone(&cfg.chat_hub),
     )
     .await;
 
@@ -640,6 +644,15 @@ struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// Guardia RAII para liberar una bandera booleana atómica aunque la tarea bloqueante retorne temprano.
+pub(crate) struct ResetBoolGuard(pub(crate) Arc<AtomicBool>);
+
+impl Drop for ResetBoolGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -684,10 +697,15 @@ async fn run_session_loops(
     scale_percent: &Arc<AtomicU8>,
     force_keyframe: &Arc<AtomicBool>,
     mut priv_ctx: SessionPrivilegeCtx,
+    chat_hub: Arc<HostChatHub>,
 ) -> Result<()> {
-    let mut clip_watcher = clipboard::ClipboardWatcher::new();
-    let mut clip_ticker = tokio::time::interval(Duration::from_millis(350));
+    let clip_watcher = Arc::new(Mutex::new(clipboard::ClipboardWatcher::new()));
+    let clip_poll_busy = Arc::new(AtomicBool::new(false));
+    let (clip_out_tx, mut clip_out_rx) = tokio::sync::mpsc::channel::<HostMsg>(8);
+    let mut clip_ticker = tokio::time::interval(Duration::from_millis(300));
     clip_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut chat_out_rx = chat_hub.subscribe_outbound();
+    let mut chat_out_open = priv_ctx.client_version >= 9;
     let mut privilege_ticker =
         if priv_ctx.client_version >= 6 && !priv_ctx.is_system && !priv_ctx.is_elevated {
             let mut t = tokio::time::interval(Duration::from_millis(500));
@@ -742,13 +760,58 @@ async fn run_session_loops(
                         force_keyframe.store(true, Ordering::Relaxed);
                     }
                     Ok(ClientMsg::ClipboardSet(text)) => {
-                        clipboard::set_text(&text);
-                        clip_watcher.mark_applied(&text);
+                        let watcher = Arc::clone(&clip_watcher);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                            clipboard::set_text(&text);
+                            guard.mark_applied(&text);
+                        })
+                        .await;
                     }
                     Ok(ClientMsg::ClipboardGet) => {
-                        let text = clipboard::get_text();
-                        clip_watcher.mark_applied(&text);
-                        write_msg(ctrl_send, &HostMsg::ClipboardData(text)).await?;
+                        let watcher = Arc::clone(&clip_watcher);
+                        let text = tokio::task::spawn_blocking(move || {
+                            let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                            let text = clipboard::get_text();
+                            if text.len() <= clipboard::MAX_CLIPBOARD_TEXT_BYTES {
+                                guard.mark_applied(&text);
+                                Some(text)
+                            } else {
+                                warn!(
+                                    "Texto del portapapeles ({} B) excede el límite LAN ({} B); omitido en ClipboardGet",
+                                    text.len(),
+                                    clipboard::MAX_CLIPBOARD_TEXT_BYTES
+                                );
+                                None
+                            }
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(text) = text {
+                            write_msg(ctrl_send, &HostMsg::ClipboardData(text)).await?;
+                        }
+                    }
+                    Ok(ClientMsg::ClipboardImage(payload)) => {
+                        let watcher = Arc::clone(&clip_watcher);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let Some(raw) = clipboard::decode_clipboard_image(&payload) else {
+                                return;
+                            };
+                            let hash = clipboard::hash_image(raw.width, raw.height, &raw.rgba);
+                            let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                            if clipboard::set_image_rgba(raw.width, raw.height, &raw.rgba) {
+                                guard.mark_applied_image_hash(hash);
+                            }
+                        })
+                        .await;
+                    }
+                    Ok(ClientMsg::ChatMessage {
+                        sender,
+                        text,
+                        timestamp_unix,
+                    }) => {
+                        let _ = chat_hub.push_from_technician(sender, text, timestamp_unix);
                     }
                     Ok(ClientMsg::Ping(ts)) => {
                         write_msg(ctrl_send, &HostMsg::Pong(ts)).await?;
@@ -811,9 +874,65 @@ async fn run_session_loops(
             Some(audio_msg) = audio_rx.recv() => {
                 write_msg(ctrl_send, &audio_msg).await?;
             }
+            Some(clip_msg) = clip_out_rx.recv() => {
+                write_msg(ctrl_send, &clip_msg).await?;
+            }
+            chat_res = chat_out_rx.recv(), if chat_out_open => {
+                match chat_res {
+                    Ok(entry) => {
+                        write_msg(
+                            ctrl_send,
+                            &HostMsg::ChatMessage {
+                                sender: entry.sender,
+                                text: entry.text,
+                                timestamp_unix: entry.timestamp_unix,
+                            },
+                        )
+                        .await?;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!("Chat saliente QUIC saturado ({skipped} mensajes omitidos)");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        chat_out_open = false;
+                    }
+                }
+            }
             _ = clip_ticker.tick() => {
-                if let Some(text) = clip_watcher.poll_changed() {
-                    write_msg(ctrl_send, &HostMsg::ClipboardData(text)).await?;
+                if !clip_poll_busy.swap(true, Ordering::AcqRel) {
+                    let needs_poll = clip_watcher
+                        .try_lock()
+                        .map(|w| w.has_pending_seq_change())
+                        .unwrap_or(false);
+                    if !needs_poll {
+                        clip_poll_busy.store(false, Ordering::Release);
+                    } else {
+                        let watcher = Arc::clone(&clip_watcher);
+                        let busy = Arc::clone(&clip_poll_busy);
+                        let tx = clip_out_tx.clone();
+                        let allow_images = priv_ctx.client_version >= 9;
+                        tokio::task::spawn_blocking(move || {
+                            let _reset_busy = ResetBoolGuard(busy);
+                            let change = {
+                                let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.poll_change_rich(false)
+                            };
+                            match change {
+                                Some(ClipboardChange::Text(text)) => {
+                                    let _ = tx.try_send(HostMsg::ClipboardData(text));
+                                }
+                                Some(ClipboardChange::Image(raw)) if allow_images => {
+                                    if let Some(payload) = clipboard::encode_clipboard_image(
+                                        &raw,
+                                        clipboard::MAX_CLIPBOARD_IMAGE_LAN_BYTES,
+                                    ) {
+                                        let _ = tx.try_send(HostMsg::ClipboardImage(payload));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        });
+                    }
                 }
             }
             _ = async {

@@ -1,4 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
   AccessIdentity,
@@ -8,6 +9,7 @@ import type {
   AdminListUsersResult,
   AppSettings,
   CodecKind,
+  HostChatMessage,
   HostInfo,
   InstallStatus,
   ManagedUser,
@@ -15,6 +17,7 @@ import type {
   SavedHost,
   SaveRelayResult,
   ServerUsage,
+  SessionPasteNotice,
   SessionState,
   SpecialAction,
   UpdateState,
@@ -37,6 +40,10 @@ interface MockStore {
   users: ManagedUser[];
   policy: AccessPolicy;
   updateState: UpdateState;
+  hostChatMessages: HostChatMessage[];
+  hostChatSeq: number;
+  sessionChatSeq: number;
+  hostChatListeners: Set<(msg: HostChatMessage) => void>;
   sessions: Map<
     string,
     {
@@ -153,6 +160,10 @@ const mockStore: MockStore = {
     version: '1.0.0',
     mandatory: false,
   },
+  hostChatMessages: [],
+  hostChatSeq: 1,
+  sessionChatSeq: 1,
+  hostChatListeners: new Set(),
   sessions: new Map(),
 };
 
@@ -716,6 +727,8 @@ export async function openSession(params: {
       remote_is_system: true,
       remote_is_elevated: true,
       remote_uipi_blocked: false,
+      chat_messages: [],
+      peer_supports_chat: true,
     };
     const entry = { state, timer: null as number | null, frameTick: 0 };
     entry.timer = window.setInterval(() => {
@@ -771,7 +784,12 @@ export async function getSessionState(sessionId: string): Promise<SessionState> 
         cursor: 'default',
       };
     }
-    return { ...entry.state };
+    return {
+      ...entry.state,
+      chat_messages: entry.state.chat_messages
+        ? entry.state.chat_messages.map((m) => ({ ...m }))
+        : [],
+    };
   }
   return invoke<SessionState>('get_session_state', { sessionId });
 }
@@ -996,6 +1014,95 @@ export async function subscribeWindowFileDrop(
     } else {
       handler({ type: 'leave' });
     }
+  });
+  return unlisten;
+}
+
+// ============================================================================
+// Chat en vivo Técnico <-> Cliente y avisos de pegado de archivos
+// ============================================================================
+
+/** Envía un mensaje de chat al equipo remoto dentro de una sesión activa. */
+export async function sendSessionChat(sessionId: string, text: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    const clean = text.trim();
+    if (!clean) return;
+    const entry = mockStore.sessions.get(sessionId);
+    if (!entry) return;
+    const nextMsg = {
+      id: mockStore.sessionChatSeq++,
+      from_self: true,
+      sender: 'Tú',
+      text: clean,
+      timestamp_unix: Math.floor(Date.now() / 1000),
+    };
+    entry.state.chat_messages = [...(entry.state.chat_messages ?? []), nextMsg];
+    return;
+  }
+  return invoke<void>('send_session_chat', { sessionId, text });
+}
+
+/** Obtiene el historial de mensajes del chat de soporte recibido en este equipo. */
+export async function getHostChatMessages(): Promise<HostChatMessage[]> {
+  if (!isTauriRuntime()) {
+    return mockStore.hostChatMessages.map((m) => ({ ...m }));
+  }
+  return invoke<HostChatMessage[]>('get_host_chat_messages');
+}
+
+/** Envía una respuesta desde este equipo hacia el técnico conectado. */
+export async function sendHostChatReply(text: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    const clean = text.trim();
+    if (!clean) return;
+    const msg: HostChatMessage = {
+      id: mockStore.hostChatSeq++,
+      from_remote: false,
+      sender: 'Este equipo',
+      text: clean,
+      timestamp_unix: Math.floor(Date.now() / 1000),
+    };
+    mockStore.hostChatMessages.push(msg);
+    mockStore.hostChatListeners.forEach((listener) => listener({ ...msg }));
+    return;
+  }
+  return invoke<void>('send_host_chat_reply', { text });
+}
+
+/** Limpia el historial local del chat de soporte recibido en este equipo. */
+export async function clearHostChat(): Promise<void> {
+  if (!isTauriRuntime()) {
+    mockStore.hostChatMessages = [];
+    return;
+  }
+  return invoke<void>('clear_host_chat');
+}
+
+/** Suscribe eventos en tiempo real cuando un técnico escribe al equipo local. */
+export async function subscribeHostChatMessage(
+  handler: (msg: HostChatMessage) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    mockStore.hostChatListeners.add(handler);
+    return () => {
+      mockStore.hostChatListeners.delete(handler);
+    };
+  }
+  const unlisten = await listen<HostChatMessage>('host-chat-message', (ev) => {
+    handler(ev.payload);
+  });
+  return unlisten;
+}
+
+/** Suscribe avisos cuando el usuario pega archivos locales (CF_HDROP) con Ctrl+V. */
+export async function subscribeSessionPasteNotice(
+  handler: (ev: SessionPasteNotice) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten = await listen<SessionPasteNotice>('session-paste-notice', (ev) => {
+    handler(ev.payload);
   });
   return unlisten;
 }

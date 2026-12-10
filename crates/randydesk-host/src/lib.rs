@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod capture;
+pub mod chat;
 pub mod clipboard;
 pub mod drop_target;
 pub mod encoder;

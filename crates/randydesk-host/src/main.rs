@@ -144,6 +144,7 @@ async fn main() -> Result<()> {
         active_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         direct_endpoints,
         punch_socket,
+        chat_hub: randydesk_host::chat::HostChatHub::new(),
     };
 
     let relay_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));

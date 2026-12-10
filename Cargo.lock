@@ -4768,7 +4768,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-client"
-version = "1.0.16"
+version = "1.0.17"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4798,7 +4798,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-host"
-version = "1.0.16"
+version = "1.0.17"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4821,11 +4821,12 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "windows 0.58.0",
+ "zune-jpeg 0.4.21",
 ]
 
 [[package]]
 name = "randydesk-proto"
-version = "1.0.16"
+version = "1.0.17"
 dependencies = [
  "bincode",
  "chacha20poly1305",
@@ -4840,7 +4841,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-relay"
-version = "1.0.16"
+version = "1.0.17"
 dependencies = [
  "anyhow",
  "clap",
@@ -4857,7 +4858,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-tauri"
-version = "1.0.16"
+version = "1.0.17"
 dependencies = [
  "anyhow",
  "arboard",

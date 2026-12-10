@@ -29,7 +29,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyboardLayout, MapVirtualKeyExW, SendInput, INPUT, INPUT_0,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, MapVirtualKeyExW, SendInput, INPUT, INPUT_0,
     INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MAPVK_VK_TO_VSC_EX,
     MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
@@ -131,6 +131,21 @@ fn input_worker_sender() -> &'static SyncSender<(InputEvent, MonitorGeometry)> {
     })
 }
 
+/// Lee el estado actual de bloqueo de `Bloq Mayús`, `Bloq Num` y `Bloq Despl` en Windows.
+pub fn read_local_lock_states() -> (bool, bool, bool) {
+    unsafe {
+        let caps = (GetKeyState(0x14) & 0x0001) != 0;
+        let num = (GetKeyState(0x90) & 0x0001) != 0;
+        let scroll = (GetKeyState(0x91) & 0x0001) != 0;
+        (caps, num, scroll)
+    }
+}
+
+/// Indica si debe pulsarse una tecla de bloqueo para llevar su estado actual al deseado.
+pub(crate) fn should_toggle_lock_key(current: bool, desired: bool) -> bool {
+    current != desired
+}
+
 /// Encola un evento remoto para inyectarlo en orden FIFO desde el hilo dedicado ligado al Input Desktop activo.
 pub fn inject_input(event: &InputEvent, monitor: MonitorGeometry) {
     let _ = input_worker_sender().try_send((event.clone(), monitor));
@@ -210,6 +225,25 @@ fn inject_input_on_current_thread(event: &InputEvent, monitor: MonitorGeometry) 
                     code_unit,
                     down,
                 );
+            }
+        }
+        InputEvent::LockStates {
+            caps_lock,
+            num_lock,
+            scroll_lock,
+        } => {
+            for (vk, scan, extended, desired) in [
+                (0x14u16, 0x3Au16, false, caps_lock),
+                (0x90u16, 0x45u16, true, num_lock),
+                (0x91u16, 0x46u16, false, scroll_lock),
+            ] {
+                let current = (unsafe { GetKeyState(vk as i32) } & 0x0001) != 0;
+                if should_toggle_lock_key(current, desired) {
+                    let down_ki = build_keybd_input(vk, scan, extended, true, 0);
+                    dispatch_keyboard_with_log(down_ki, vk, scan, extended, true);
+                    let up_ki = build_keybd_input(vk, scan, extended, false, 0);
+                    dispatch_keyboard_with_log(up_ki, vk, scan, extended, false);
+                }
             }
         }
     }
@@ -684,5 +718,13 @@ mod tests {
         assert!(!desktop_names_match(Some(vec![68]), None));
         assert!(!desktop_names_match(Some(vec![68]), Some(vec![87])));
         assert!(desktop_names_match(Some(vec![68, 101]), Some(vec![68, 101])));
+    }
+
+    #[test]
+    fn should_toggle_lock_key_only_when_state_differs() {
+        assert!(!should_toggle_lock_key(false, false));
+        assert!(!should_toggle_lock_key(true, true));
+        assert!(should_toggle_lock_key(false, true));
+        assert!(should_toggle_lock_key(true, false));
     }
 }

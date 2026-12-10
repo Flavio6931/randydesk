@@ -1193,6 +1193,15 @@ pub fn run_host_worker(rt_handle: &tokio::runtime::Handle, app_version: &str) ->
         cfg.relay_url,
     )?;
 
+    struct PipeTaskAbortGuard(tokio::task::JoinHandle<()>);
+    impl Drop for PipeTaskAbortGuard {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let chat_pipe_guard =
+        PipeTaskAbortGuard(crate::chat::spawn_host_chat_pipe_server(svc.chat_hub(), rt_handle));
+
     info!(
         "Host worker activo (ID={}, is_system={})",
         svc.info().host_id,
@@ -1210,6 +1219,7 @@ pub fn run_host_worker(rt_handle: &tokio::runtime::Handle, app_version: &str) ->
         std::thread::sleep(Duration::from_millis(150));
     }
 
+    drop(chat_pipe_guard);
     svc.stop();
     let _ = fs::remove_file(program_data_dir().join("service_state.json"));
     let _ = FILETIME::default();

@@ -126,6 +126,7 @@ async fn quic_loopback_rejects_bad_password_and_streams_frame_on_valid_auth() ->
         active_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         direct_endpoints: Vec::new(),
         punch_socket: None,
+        chat_hub: randydesk_host::chat::HostChatHub::new(),
     };
 
     let server_task = tokio::spawn(accept_loop(server_ep.clone(), cfg));
@@ -303,6 +304,7 @@ async fn quic_high_throughput_lz4_and_h264_survives_heavy_select_preemption() ->
         active_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         direct_endpoints: Vec::new(),
         punch_socket: None,
+        chat_hub: randydesk_host::chat::HostChatHub::new(),
     };
 
     let server_task = tokio::spawn(accept_loop(server_ep.clone(), cfg));
@@ -425,6 +427,7 @@ async fn quic_dedicated_file_stream_uploads_downloads_without_blocking_control()
         active_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         direct_endpoints: Vec::new(),
         punch_socket: None,
+        chat_hub: randydesk_host::chat::HostChatHub::new(),
     };
 
     let server_task = tokio::spawn(accept_loop(server_ep.clone(), cfg));

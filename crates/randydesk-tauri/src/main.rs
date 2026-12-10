@@ -8,6 +8,7 @@ mod commands;
 mod config;
 mod decoder;
 mod file_transfer;
+mod host_chat;
 mod host_service;
 mod installer;
 mod keymap;
@@ -158,6 +159,9 @@ fn main() -> Result<()> {
         .manage(app_state)
         .setup(move |app| {
             let handle = app.handle();
+            if let Some(st) = handle.try_state::<AppState>() {
+                st.host_chat.attach_app_handle(handle.clone());
+            }
             tray::setup_tray_and_restore_listener(handle, Arc::clone(&tray_stop), |app_handle| {
                 if let Some(st) = app_handle.try_state::<AppState>() {
                     st.prepare_exit();
@@ -182,15 +186,20 @@ fn main() -> Result<()> {
             }
             WindowEvent::Focused(focused) => {
                 if let Some(st) = window.app_handle().try_state::<AppState>() {
+                    let mut resumed_sid: Option<String> = None;
                     if let Ok(mut hook) = st.keyboard_hook.lock() {
                         hook.set_window_focused(*focused);
                         if !*focused {
                             hook.suspend_on_blur();
                         } else if let Some(sid) = hook.take_suspended_session() {
                             if let Ok(tx) = st.sessions.cmd_sender(&sid) {
+                                resumed_sid = Some(sid.clone());
                                 hook.activate_for_session(sid, tx);
                             }
                         }
+                    }
+                    if let Some(sid) = resumed_sid {
+                        st.sessions.sync_lock_states(&sid, true);
                     }
                 }
             }
@@ -248,6 +257,10 @@ fn main() -> Result<()> {
             commands::upload_remote_file,
             commands::upload_dropped_files,
             commands::cancel_file_transfer,
+            commands::send_session_chat,
+            commands::get_host_chat_messages,
+            commands::send_host_chat_reply,
+            commands::clear_host_chat,
         ])
         .build(tauri::generate_context!())
         .map_err(|e| anyhow::anyhow!("error construyendo aplicación Tauri: {e}"))?;

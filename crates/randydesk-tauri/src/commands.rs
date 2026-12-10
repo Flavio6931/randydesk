@@ -17,21 +17,26 @@ use crate::installer::{
 };
 use crate::keymap::{map_dom_key_event, map_js_mouse_button};
 use crate::presence::fetch_presence;
-use crate::session::{parse_codec, ConnectRequest, SessionCmd, SessionStateDto};
+use crate::session::{
+    parse_codec, upload_file_via_cmd_tx, ConnectRequest, SessionCmd, SessionStateDto,
+};
 use crate::state::AppState;
 use crate::updater::UpdateStateDto;
 use arboard::Clipboard;
+use randydesk_host::chat::ChatEntry;
 use randydesk_proto::{
     normalize_relay_ws_url, CodecKind, InputEvent, StreamSettings, DEFAULT_RELAY_URL,
     STABLE_TARGET_FPS,
 };
 use serde::Serialize;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::oneshot;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 /// Equipo guardado expuesto por `list_hosts`.
 #[derive(Debug, Clone, Serialize)]
@@ -423,9 +428,15 @@ pub async fn get_access_me(state: State<'_, AppState>) -> Result<AccessIdentityD
     let (relay_url, access_key) = read_relay_and_key(&state)?;
     let has_saved = access_key.is_some();
     if relay_url.is_none() {
+        state.set_access_user_label(None);
         return Ok(AccessIdentityDto::local_only(has_saved));
     }
     let id = fetch_me(relay_url.as_deref(), access_key.as_deref()).await?;
+    state.set_access_user_label(if id.authenticated {
+        id.label.clone()
+    } else {
+        None
+    });
     Ok(AccessIdentityDto::from_identity(id, has_saved))
 }
 
@@ -466,6 +477,11 @@ pub async fn login_access_credentials(
         s.access_key = token;
         save_settings(&s).map_err(|e| format!("{e}"))?;
     }
+    state.set_access_user_label(if resp.identity.authenticated {
+        resp.identity.label.clone()
+    } else {
+        None
+    });
     Ok(AccessIdentityDto::from_identity(resp.identity, true))
 }
 
@@ -487,6 +503,7 @@ pub async fn save_access_key(
     };
     let has_saved = !cleaned.is_empty();
     if relay_url.is_none() {
+        state.set_access_user_label(None);
         return Ok(AccessIdentityDto::local_only(has_saved));
     }
     let key_ref = if has_saved {
@@ -495,12 +512,18 @@ pub async fn save_access_key(
         None
     };
     let id = fetch_me(relay_url.as_deref(), key_ref).await?;
+    state.set_access_user_label(if id.authenticated {
+        id.label.clone()
+    } else {
+        None
+    });
     Ok(AccessIdentityDto::from_identity(id, has_saved))
 }
 
 /// Cierra la sesión en el servidor (best-effort), limpia la clave guardada en `settings.json` y refresca la identidad anónima.
 #[tauri::command]
 pub async fn clear_access_key(state: State<'_, AppState>) -> Result<AccessIdentityDto, String> {
+    state.set_access_user_label(None);
     let (relay_url, old_key) = {
         let mut s = state
             .settings
@@ -709,6 +732,7 @@ pub fn set_keyboard_capture(
         .map_err(|_| "Controlador de teclado bloqueado".to_string())?;
     if enabled {
         let tx = state.sessions.cmd_sender(&session_id)?;
+        state.sessions.sync_lock_states(&session_id, true);
         hook.activate_for_session(session_id, tx);
     } else {
         hook.deactivate_for_session(&session_id);
@@ -812,15 +836,192 @@ pub fn send_wheel_event(
         .send_input(&session_id, InputEvent::MouseWheel { delta_x: dx, delta_y: dy })
 }
 
-/// Inyecta una tecla física o carácter Unicode (`ñ`, tildes) desde un evento DOM.
+/// Payload del evento `"session-paste-notice"` emitido al pegar archivos `CF_HDROP` mediante `Ctrl+V`.
+#[derive(Debug, Clone, Serialize)]
+struct SessionPasteNoticePayload {
+    session_id: String,
+    kind: &'static str,
+    message: String,
+}
+
+fn emit_paste_notice(app: &AppHandle, session_id: &str, kind: &'static str, message: String) {
+    let _ = app.emit(
+        "session-paste-notice",
+        SessionPasteNoticePayload {
+            session_id: session_id.to_string(),
+            kind,
+            message,
+        },
+    );
+}
+
+fn is_lock_key_code(code: &str) -> bool {
+    matches!(code, "CapsLock" | "NumLock" | "ScrollLock")
+}
+
+fn is_ctrl_only_modifiers(ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
+    ctrl && !alt && !shift && !win
+}
+
+fn is_ctrl_only_pressed() -> bool {
+    let is_down = |vk: i32| unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
+    is_ctrl_only_modifiers(
+        is_down(0x11),
+        is_down(0x12),
+        is_down(0x10),
+        is_down(0x5B) || is_down(0x5C),
+    )
+}
+
+fn format_paste_start_notice(files: &[PathBuf]) -> String {
+    if files.len() == 1 {
+        let name = files[0]
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archivo");
+        format!("Pegando archivo «{name}» en el equipo remoto...")
+    } else {
+        format!("Pegando {} archivos en el equipo remoto...", files.len())
+    }
+}
+
+fn spawn_paste_files_upload(
+    app: AppHandle,
+    state: &State<'_, AppState>,
+    session_id: &str,
+    files: Vec<PathBuf>,
+) {
+    let Ok(tx) = state.sessions.cmd_sender(session_id) else {
+        return;
+    };
+    let (x, y) = state.sessions.last_mouse_norm(session_id);
+    let target_dir = randydesk_proto::encode_drop_at_dir(x, y);
+    let sid = session_id.to_string();
+    emit_paste_notice(&app, &sid, "info", format_paste_start_notice(&files));
+
+    state.sessions.runtime_handle().spawn(async move {
+        let total = files.len();
+        let mut uploaded = 0usize;
+        let mut first_err: Option<String> = None;
+
+        for local_path in files {
+            match upload_file_via_cmd_tx(&tx, local_path, target_dir.clone()).await {
+                Ok(_) => uploaded += 1,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            let msg = if uploaded > 0 {
+                format!("Se pegaron {uploaded} de {total} archivos ({err}).")
+            } else {
+                format!("No se pudo pegar el archivo en el equipo remoto: {err}")
+            };
+            emit_paste_notice(&app, &sid, "error", msg);
+        } else {
+            let msg = if uploaded == 1 {
+                "Archivo pegado en el equipo remoto.".to_string()
+            } else {
+                format!("{uploaded} archivos pegados en el equipo remoto.")
+            };
+            emit_paste_notice(&app, &sid, "success", msg);
+        }
+    });
+}
+
+/// Inyecta una tecla física o carácter Unicode (`ñ`, tildes) con sincronización real de `Bloq Mayús` y portapapeles `Ctrl+C`/`Ctrl+V`.
 #[tauri::command]
 pub fn send_key_event(
+    app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     code: String,
     key: String,
     down: bool,
 ) -> Result<(), String> {
+    if is_lock_key_code(&code) {
+        let fallback_key = map_dom_key_event(&code, &key, down);
+        return state
+            .sessions
+            .send_lock_key_event(&session_id, down, fallback_key);
+    }
+
+    if !down && code == "KeyV" {
+        if let Some(clip) = state.sessions.clipboard_sync(&session_id) {
+            if let Ok(mut cb) = clip.lock_state() {
+                if let Some(at) = cb.suppressed_paste_at.take() {
+                    if at.elapsed() < Duration::from_secs(2) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    if down {
+        // Sincroniza Bloq Mayús/Num/Despl FIFO antes de la tecla si cambió fuera de RandyDesk.
+        state.sessions.sync_lock_states(&session_id, false);
+
+        let ctrl_only = is_ctrl_only_pressed();
+        if ctrl_only && matches!(code.as_str(), "KeyC" | "KeyX") {
+            if let Some(clip) = state.sessions.clipboard_sync(&session_id) {
+                if let Ok(mut cb) = clip.lock_state() {
+                    cb.mark_remote_copy_intent();
+                }
+            }
+        } else if ctrl_only && code == "KeyV" {
+            if let Some(clip) = state.sessions.clipboard_sync(&session_id) {
+                let caps = state.sessions.session_protocol_caps(&session_id);
+                if let Ok(tx) = state.sessions.cmd_sender(&session_id) {
+                    // Serializado bajo `poll_lock`: espera cualquier captura/codificación del
+                    // vigilante de 250 ms y encola texto/imagen en `cmd_tx` estrictamente FIFO antes de `KeyV`.
+                    clip.poll_and_enqueue(&tx, caps);
+                }
+
+                let files_to_upload: Option<Vec<PathBuf>> = {
+                    let mut guard = clip.lock_state().ok();
+                    match guard.as_mut() {
+                        Some(cb)
+                            if cb.local_clipboard_is_newest
+                                && !cb.pending_local_files.is_empty() =>
+                        {
+                            if cb
+                                .suppressed_paste_at
+                                .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+                            {
+                                return Ok(());
+                            }
+                            let valid: Vec<PathBuf> = cb
+                                .pending_local_files
+                                .iter()
+                                .filter(|p| p.is_file())
+                                .cloned()
+                                .collect();
+                            if valid.is_empty() {
+                                cb.pending_local_files.clear();
+                                cb.local_clipboard_is_newest = false;
+                                None
+                            } else {
+                                cb.suppressed_paste_at = Some(Instant::now());
+                                Some(valid)
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+
+                if let Some(files) = files_to_upload {
+                    spawn_paste_files_upload(app, &state, &session_id, files);
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     if let Some(ev) = map_dom_key_event(&code, &key, down) {
         state.sessions.send_input(&session_id, ev)?;
     }
@@ -1014,22 +1215,13 @@ pub async fn upload_dropped_files(
     }
 
     let target_dir = resolve_drop_target_dir(remote_dir.as_deref(), drop_x_norm, drop_y_norm);
-    let tx = state.sessions.cmd_sender(&session_id)?;
     let mut uploaded_paths = Vec::with_capacity(files.len());
 
     for local_path in files {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(SessionCmd::UploadFile {
-            local_path,
-            remote_dir: target_dir.clone(),
-            reply: reply_tx,
-        })
-        .await
-        .map_err(|_| "Sesión remota cerrada".to_string())?;
-
-        let saved = reply_rx
-            .await
-            .map_err(|_| "Transferencia interrumpida".to_string())??;
+        let saved = state
+            .sessions
+            .upload_file(&session_id, local_path, target_dir.clone())
+            .await?;
         uploaded_paths.push(saved);
     }
 
@@ -1046,9 +1238,49 @@ pub fn cancel_file_transfer(
     state.sessions.cancel_file_transfer(&session_id, transfer_id)
 }
 
+// ========================= Chat en vivo (Técnico <-> Host) =========================
+
+/// Envía un mensaje de chat al equipo remoto conectado (requiere host v1.0.17 / protocolo v9).
+#[tauri::command]
+pub fn send_session_chat(
+    state: State<'_, AppState>,
+    session_id: String,
+    text: String,
+) -> Result<(), String> {
+    let sender = state
+        .access_user_label()
+        .unwrap_or_else(|| "Técnico".to_string());
+    state.sessions.send_chat(&session_id, sender, text)
+}
+
+/// Devuelve el historial de mensajes del chat local en este equipo (modo embebido o servicio SYSTEM).
+#[tauri::command]
+pub fn get_host_chat_messages(state: State<'_, AppState>) -> Vec<ChatEntry> {
+    state.host_chat.messages()
+}
+
+/// Envía una respuesta del usuario local hacia el técnico conectado.
+#[tauri::command]
+pub async fn send_host_chat_reply(
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<(), String> {
+    state.host_chat.send_reply(text).await
+}
+
+/// Limpia el historial de chat del equipo local (modo embebido o servicio SYSTEM).
+#[tauri::command]
+pub fn clear_host_chat(state: State<'_, AppState>) -> Result<(), String> {
+    state.host_chat.clear()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{dom_wheel_to_win32, resolve_drop_target_dir};
+    use super::{
+        dom_wheel_to_win32, format_paste_start_notice, is_ctrl_only_modifiers, is_lock_key_code,
+        resolve_drop_target_dir,
+    };
+    use std::path::PathBuf;
 
     #[test]
     fn converts_dom_wheel_signs_to_win32_without_overflow() {
@@ -1082,5 +1314,34 @@ mod tests {
             resolve_drop_target_dir(None, Some(0.5), Some(f32::INFINITY)),
             ""
         );
+    }
+
+    #[test]
+    fn recognizes_lock_keys_and_ctrl_only_modifiers() {
+        assert!(is_lock_key_code("CapsLock"));
+        assert!(is_lock_key_code("NumLock"));
+        assert!(is_lock_key_code("ScrollLock"));
+        assert!(!is_lock_key_code("KeyA"));
+        assert!(!is_lock_key_code("ShiftLeft"));
+
+        assert!(is_ctrl_only_modifiers(true, false, false, false));
+        assert!(!is_ctrl_only_modifiers(false, false, false, false));
+        // AltGr en teclado español activa Ctrl + Alt simultáneamente: no debe tratarse como Ctrl+V
+        assert!(!is_ctrl_only_modifiers(true, true, false, false));
+        assert!(!is_ctrl_only_modifiers(true, false, true, false));
+        assert!(!is_ctrl_only_modifiers(true, false, false, true));
+    }
+
+    #[test]
+    fn formats_paste_notice_in_spanish_for_single_and_multiple_files() {
+        let single = format_paste_start_notice(&[PathBuf::from(r"C:\Temp\reporte.pdf")]);
+        assert!(single.contains("reporte.pdf"));
+        assert!(single.contains("Pegando archivo"));
+
+        let multi = format_paste_start_notice(&[
+            PathBuf::from(r"C:\Temp\a.txt"),
+            PathBuf::from(r"C:\Temp\b.txt"),
+        ]);
+        assert_eq!(multi, "Pegando 2 archivos en el equipo remoto...");
     }
 }

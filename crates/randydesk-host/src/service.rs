@@ -1,6 +1,7 @@
 //! Servicio embebible del agente host (QUIC directo LAN + agente Relay E2E por Internet).
 
 use crate::capture;
+use crate::chat::HostChatHub;
 use crate::relay_agent;
 use crate::session::{accept_loop, HostServerConfig};
 use crate::tls;
@@ -41,6 +42,7 @@ pub struct HostService {
     relay_stop: Arc<AtomicBool>,
     relay_connected: Arc<AtomicBool>,
     active_clients: Arc<AtomicUsize>,
+    chat_hub: Arc<HostChatHub>,
     host_id: String,
     port: u16,
     lan_ip: Option<String>,
@@ -82,6 +84,7 @@ impl HostService {
         .with_context(|| format!("no se pudo iniciar endpoint QUIC en puerto {port}"))?;
 
         let active_clients = Arc::new(AtomicUsize::new(0));
+        let chat_hub = HostChatHub::new();
         let host_name =
             std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-Host".to_string());
         let lan_ip = detect_lan_ip();
@@ -109,6 +112,7 @@ impl HostService {
             active_clients: Arc::clone(&active_clients),
             direct_endpoints,
             punch_socket,
+            chat_hub: Arc::clone(&chat_hub),
         };
 
         let host_id = relay_agent::load_or_create_host_id();
@@ -133,6 +137,7 @@ impl HostService {
             relay_stop,
             relay_connected,
             active_clients,
+            chat_hub,
             host_id,
             port: actual_port,
             lan_ip,
@@ -159,6 +164,11 @@ impl HostService {
             is_system: crate::win_service::is_running_as_system(),
             uipi_warning: crate::input::uipi_block_detected(),
         }
+    }
+
+    /// Devuelve el concentrador de chat en vivo compartido con las sesiones del host.
+    pub fn chat_hub(&self) -> Arc<HostChatHub> {
+        Arc::clone(&self.chat_hub)
     }
 
     /// Detiene tanto el endpoint QUIC como la conexión saliente al servidor Relay.

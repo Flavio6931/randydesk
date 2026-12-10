@@ -83,6 +83,7 @@ async fn relay_healthcheck_and_e2e_session_work_end_to_end() -> Result<()> {
         active_clients: Arc::new(AtomicUsize::new(0)),
         direct_endpoints: Vec::new(),
         punch_socket: None,
+        chat_hub: randydesk_host::chat::HostChatHub::new(),
     };
 
     let host_task = tokio::spawn(run_relay_loop(
@@ -236,6 +237,7 @@ async fn relay_healthcheck_and_e2e_session_work_end_to_end() -> Result<()> {
         active_clients: Arc::new(AtomicUsize::new(0)),
         direct_endpoints: Vec::new(),
         punch_socket: None,
+        chat_hub: randydesk_host::chat::HostChatHub::new(),
     };
     let open_task = tokio::spawn(run_relay_loop(
         relay_ws.clone(),
@@ -386,6 +388,7 @@ async fn relay_e2e_chunks_large_lz4_frames_and_keeps_pongs_responsive() -> Resul
         active_clients: Arc::new(AtomicUsize::new(0)),
         direct_endpoints: Vec::new(),
         punch_socket: None,
+        chat_hub: randydesk_host::chat::HostChatHub::new(),
     };
 
     let host_task = tokio::spawn(run_relay_loop(

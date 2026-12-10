@@ -1,5 +1,6 @@
 //! Controlador del host embebido y del servicio Windows `SYSTEM` bajo demanda (`RandyDeskService`).
 
+use randydesk_host::chat::HostChatHub;
 use randydesk_host::service::{HostRuntimeInfo, HostService};
 use randydesk_host::win_service::{
     is_service_on_demand, query_service_status, read_service_runtime_state,
@@ -8,7 +9,9 @@ use randydesk_host::win_service::{
 };
 use randydesk_proto::{format_host_id, StreamSettings, DEFAULT_PORT};
 use serde::Serialize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// DTO de estado del host local y servicio Windows expuesto por `get_host_info`.
 #[derive(Debug, Clone, Serialize)]
@@ -36,6 +39,7 @@ pub struct HostInfoDto {
 pub struct HostController {
     rt_handle: tokio::runtime::Handle,
     service: Option<HostService>,
+    chat_hub_tx: watch::Sender<Option<Arc<HostChatHub>>>,
     port: u16,
     password: String,
     relay_url: Option<String>,
@@ -83,9 +87,11 @@ impl HostController {
             None
         };
 
+        let (chat_hub_tx, _) = watch::channel(None);
         let mut ctrl = Self {
             rt_handle,
             service: None,
+            chat_hub_tx,
             port: DEFAULT_PORT,
             password: initial_pwd,
             relay_url,
@@ -183,10 +189,13 @@ impl HostController {
             self.relay_url.clone(),
         ) {
             Ok(svc) => {
+                let hub = svc.chat_hub();
                 self.service = Some(svc);
+                let _ = self.chat_hub_tx.send(Some(hub));
                 self.status_msg = None;
             }
             Err(err) => {
+                let _ = self.chat_hub_tx.send(None);
                 self.status_msg = Some(format!("Puerto {} ocupado: {err}", self.port));
             }
         }
@@ -197,6 +206,17 @@ impl HostController {
         if let Some(mut svc) = self.service.take() {
             svc.stop();
         }
+        let _ = self.chat_hub_tx.send(None);
+    }
+
+    /// Devuelve el hub de chat en proceso cuando el host embebido está activo.
+    pub fn embedded_chat_hub(&self) -> Option<Arc<HostChatHub>> {
+        self.service.as_ref().map(|s| s.chat_hub())
+    }
+
+    /// Suscribe observadores al ciclo de vida del `HostChatHub` embebido (para alternar entre modo embebido y pipe SYSTEM).
+    pub fn subscribe_embedded_chat_hub(&self) -> watch::Receiver<Option<Arc<HostChatHub>>> {
+        self.chat_hub_tx.subscribe()
     }
 
     /// Devuelve los parámetros actuales del host para propagarlos al instalar la app en Windows.

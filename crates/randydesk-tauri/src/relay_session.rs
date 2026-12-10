@@ -4,14 +4,18 @@ use crate::audio::AudioPlayer;
 use crate::decoder::FrameDecoder;
 use crate::file_transfer::SessionFileBridge;
 use crate::session::{
-    cursor_kind_to_css, discover_client_stun, handle_incoming_clipboard, handle_video_frame,
+    cursor_kind_to_css, discover_client_stun, handle_video_frame, is_clipboard_text_within_limit,
+    legacy_lock_release_for_version, lock_key_input_for_version, lock_states_input_if_supported,
     probe_direct_quic, punch_and_connect_quic, record_recent_host, sanitize_upload_remote_dir,
-    ConnectRequest, SessionCmd, SessionExit, SharedSessionState,
+    spawn_clipboard_tasks, ConnectRequest, IncomingClipboard, SessionClipboardCaps,
+    SessionClipboardSync, SessionCmd, SessionExit, SharedLockStates, SharedSessionState,
 };
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use randydesk_host::clipboard::{MAX_CLIPBOARD_IMAGE_RELAY_BYTES, MAX_CLIPBOARD_TEXT_RELAY_BYTES};
+use randydesk_host::input::read_local_lock_states;
 use randydesk_proto::{
-    compute_proof, is_private_or_cgnat, ClientMsg, E2eCipher, E2eKeypair, HostMsg,
+    compute_proof, is_private_or_cgnat, ClientMsg, E2eCipher, E2eKeypair, HostMsg, InputEvent,
     MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +26,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
 const ACCESS_KEY_HEADER: &str = "X-RandyDesk-Access-Key";
@@ -44,12 +48,15 @@ pub async fn run_relay_session(
     relay_url: &str,
     target_id: &str,
     req: &mut ConnectRequest,
+    cmd_tx_weak: mpsc::WeakSender<SessionCmd>,
     cmd_rx: &mut mpsc::Receiver<SessionCmd>,
     shared: &Arc<Mutex<SharedSessionState>>,
     on_frame: &Channel<InvokeResponseBody>,
     session_start: Instant,
     audio_player: &AudioPlayer,
     h264_passthrough: &Arc<AtomicBool>,
+    last_synced_locks: &SharedLockStates,
+    clipboard: &Arc<SessionClipboardSync>,
     allow_direct_probe: bool,
 ) -> Result<SessionExit> {
     let base = relay_url.trim_end_matches('/');
@@ -190,6 +197,22 @@ pub async fn run_relay_session(
     if req.block_remote_input {
         send_e2e(&mut ws, &mut cipher, &ClientMsg::SetBlockRemoteInput(true)).await?;
     }
+    if host_version >= 9 {
+        let (caps_lock, num_lock, scroll_lock) = read_local_lock_states();
+        if let Ok(mut last) = last_synced_locks.lock() {
+            *last = Some((caps_lock, num_lock, scroll_lock));
+        }
+        send_e2e(
+            &mut ws,
+            &mut cipher,
+            &ClientMsg::Input(InputEvent::LockStates {
+                caps_lock,
+                num_lock,
+                scroll_lock,
+            }),
+        )
+        .await?;
+    }
 
     record_recent_host(
         &req.original_address,
@@ -204,9 +227,23 @@ pub async fn run_relay_session(
         guard.error = None;
         guard.width = width;
         guard.height = height;
+        guard.host_version = host_version;
+        guard.max_clipboard_text_bytes = MAX_CLIPBOARD_TEXT_RELAY_BYTES;
+        guard.max_clipboard_image_bytes = MAX_CLIPBOARD_IMAGE_RELAY_BYTES;
+        guard.peer_supports_chat = host_version >= 9;
         guard.transport = "Relay E2E".to_string();
     }
     info!("Sesión Relay E2E autenticada con ID {target_id}");
+
+    let (clip_in_tx, _clip_tasks) = spawn_clipboard_tasks(
+        Arc::clone(clipboard),
+        cmd_tx_weak,
+        SessionClipboardCaps {
+            host_version,
+            max_text_bytes: MAX_CLIPBOARD_TEXT_RELAY_BYTES,
+            max_image_bytes: MAX_CLIPBOARD_IMAGE_RELAY_BYTES,
+        },
+    );
 
     let mut frame_decoder = FrameDecoder::new();
     let tracker = shared
@@ -271,6 +308,59 @@ pub async fn run_relay_session(
                             break Err(anyhow!("canal de envío Relay cerrado"));
                         }
                     }
+                    Some(SessionCmd::SyncLockStates {
+                        caps_lock,
+                        num_lock,
+                        scroll_lock,
+                    }) => {
+                        if let Some(ev) = lock_states_input_if_supported(
+                            host_version,
+                            caps_lock,
+                            num_lock,
+                            scroll_lock,
+                        ) {
+                            if out_tx
+                                .send(OutboundClientItem::Client(ClientMsg::Input(ev)))
+                                .await
+                                .is_err()
+                            {
+                                break Err(anyhow!("canal de envío Relay cerrado"));
+                            }
+                        }
+                    }
+                    Some(SessionCmd::SyncLockKey {
+                        caps_lock,
+                        num_lock,
+                        scroll_lock,
+                        fallback_key,
+                    }) => {
+                        if let Some(ev) = lock_key_input_for_version(
+                            host_version,
+                            caps_lock,
+                            num_lock,
+                            scroll_lock,
+                            fallback_key,
+                        ) {
+                            if out_tx
+                                .send(OutboundClientItem::Client(ClientMsg::Input(ev)))
+                                .await
+                                .is_err()
+                            {
+                                break Err(anyhow!("canal de envío Relay cerrado"));
+                            }
+                        }
+                    }
+                    Some(SessionCmd::ReleaseLegacyLockKey(ev)) => {
+                        if let Some(ev) = legacy_lock_release_for_version(host_version, ev) {
+                            if out_tx
+                                .send(OutboundClientItem::Client(ClientMsg::Input(ev)))
+                                .await
+                                .is_err()
+                            {
+                                break Err(anyhow!("canal de envío Relay cerrado"));
+                            }
+                        }
+                    }
                     Some(SessionCmd::UpdateSettings(settings)) => {
                         req.settings = settings;
                         let _ = out_tx.send(OutboundClientItem::Client(ClientMsg::UpdateSettings(settings))).await;
@@ -317,10 +407,53 @@ pub async fn run_relay_session(
                             .await;
                     }
                     Some(SessionCmd::ClipboardSet(text)) => {
-                        let _ = out_tx.send(OutboundClientItem::Client(ClientMsg::ClipboardSet(text))).await;
+                        if is_clipboard_text_within_limit(&text, MAX_CLIPBOARD_TEXT_RELAY_BYTES) {
+                            let _ = out_tx
+                                .send(OutboundClientItem::Client(ClientMsg::ClipboardSet(text)))
+                                .await;
+                        } else {
+                            warn!(
+                                "Texto de portapapeles excede techo Relay ({} bytes); omitido",
+                                text.len()
+                            );
+                        }
+                    }
+                    Some(SessionCmd::ClipboardImage(payload)) => {
+                        if host_version >= 9 {
+                            if payload.data.len() <= MAX_CLIPBOARD_IMAGE_RELAY_BYTES {
+                                let _ = out_tx
+                                    .send(OutboundClientItem::Client(ClientMsg::ClipboardImage(
+                                        payload,
+                                    )))
+                                    .await;
+                            } else {
+                                warn!(
+                                    "Imagen de portapapeles excede techo Relay ({} bytes); omitida",
+                                    payload.data.len()
+                                );
+                            }
+                        }
                     }
                     Some(SessionCmd::ClipboardGet) => {
                         let _ = out_tx.send(OutboundClientItem::Client(ClientMsg::ClipboardGet)).await;
+                    }
+                    Some(SessionCmd::SendChat {
+                        sender,
+                        text,
+                        timestamp_unix,
+                    }) => {
+                        if host_version >= 9 {
+                            let _ = out_tx
+                                .send(OutboundClientItem::Client(ClientMsg::ChatMessage {
+                                    sender: sender.clone(),
+                                    text: text.clone(),
+                                    timestamp_unix,
+                                }))
+                                .await;
+                            if let Ok(mut guard) = shared.lock() {
+                                guard.push_chat_message(true, sender, text, timestamp_unix);
+                            }
+                        }
                     }
                     Some(SessionCmd::ListFiles { path, reply }) => {
                         let msg = files.begin_list(path, reply);
@@ -365,7 +498,19 @@ pub async fn run_relay_session(
                                 }
                             }
                             HostMsg::ClipboardData(text) => {
-                                handle_incoming_clipboard(&text);
+                                let _ = clip_in_tx.try_send(IncomingClipboard::Text(text));
+                            }
+                            HostMsg::ClipboardImage(payload) => {
+                                let _ = clip_in_tx.try_send(IncomingClipboard::Image(payload));
+                            }
+                            HostMsg::ChatMessage {
+                                sender,
+                                text,
+                                timestamp_unix,
+                            } => {
+                                if let Ok(mut guard) = shared.lock() {
+                                    guard.push_chat_message(false, sender, text, timestamp_unix);
+                                }
                             }
                             HostMsg::MonitorList { monitors, active_index } => {
                                 if let Ok(mut guard) = shared.lock() {

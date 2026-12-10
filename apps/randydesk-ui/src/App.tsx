@@ -4,6 +4,7 @@ import type {
   AccessIdentity,
   AppSettings,
   CodecKind,
+  HostChatMessage,
   HostInfo,
   InstallStatus,
   NavSection,
@@ -17,10 +18,12 @@ import type {
 import {
   applyUpdateNow,
   checkUpdateNow,
+  clearHostChat,
   closeSession,
   copyText,
   deleteHost,
   getAccessMe,
+  getHostChatMessages,
   getHostInfo,
   getInstallStatus,
   getPresence,
@@ -32,8 +35,10 @@ import {
   listHosts,
   openSession,
   saveHost,
+  sendHostChatReply,
   setMinimizeToTray,
   startSystemService,
+  subscribeHostChatMessage,
   toggleFavorite,
   type FramePacket,
 } from './lib/tauri';
@@ -42,6 +47,7 @@ import { isWebCodecsH264Supported } from './lib/h264WebCodecs';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
 import { ToastContainer } from './components/ToastContainer';
+import { HostChatWidget } from './components/HostChatWidget';
 import { MandatoryUpdateScreen } from './components/MandatoryUpdateScreen';
 import { HostModal } from './components/modals/HostModal';
 import { PasswordModal } from './components/modals/PasswordModal';
@@ -68,6 +74,15 @@ export const App: React.FC = () => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [systemNoticeDismissed, setSystemNoticeDismissed] = useState(false);
   const [systemNoticeBusy, setSystemNoticeBusy] = useState(false);
+
+  // Chat flotante de soporte para el equipo local (anfitrión)
+  const [hostChatMessages, setHostChatMessages] = useState<HostChatMessage[]>([]);
+  const [hostChatOpen, setHostChatOpen] = useState(false);
+  const lastSeenHostChatIdRef = useRef<number>(0);
+  const lastProcessedRemoteIdRef = useRef<number>(0);
+  const lastProcessedRemoteSigRef = useRef<string>('');
+  const hostChatInitializedRef = useRef<boolean>(false);
+  const hostChatEpochRef = useRef<number>(0);
 
   // Modales
   const [hostModalOpen, setHostModalOpen] = useState(false);
@@ -168,6 +183,228 @@ export const App: React.FC = () => {
       window.clearInterval(timer);
     };
   }, [hosts]);
+
+  /** Aplica una instantánea del historial local de chat; solo auto-abre ante mensajes remotos nuevos en vivo. */
+  const applyHostChatSnapshot = useCallback(
+    (list: HostChatMessage[], autoOpenOnNewRemote: boolean) => {
+      const sorted = [...list].sort((a, b) => a.id - b.id);
+      const isInitialBaseline = !hostChatInitializedRef.current;
+      hostChatInitializedRef.current = true;
+
+      if (!autoOpenOnNewRemote && !isInitialBaseline) {
+        setHostChatMessages((prev) => {
+          const byId = new Map<number, HostChatMessage>();
+          for (const m of sorted) byId.set(m.id, m);
+          for (const m of prev) byId.set(m.id, m);
+          return Array.from(byId.values()).sort((a, b) => a.id - b.id);
+        });
+      } else {
+        setHostChatMessages(sorted);
+      }
+
+      if (sorted.length === 0) {
+        lastProcessedRemoteIdRef.current = 0;
+        lastProcessedRemoteSigRef.current = '';
+        lastSeenHostChatIdRef.current = 0;
+        return;
+      }
+
+      const maxAnyId = sorted[sorted.length - 1].id;
+      let latestRemote: HostChatMessage | null = null;
+      for (const m of sorted) {
+        if (m.from_remote && (!latestRemote || m.id >= latestRemote.id)) {
+          latestRemote = m;
+        }
+      }
+      const maxRemoteId = latestRemote?.id ?? 0;
+      const latestRemoteSig = latestRemote
+        ? `${latestRemote.id}:${latestRemote.timestamp_unix}:${latestRemote.text}`
+        : '';
+
+      // Si el servicio/hub se reinició y los IDs volvieron a empezar desde 1, reiniciar marcas locales
+      const idsReset =
+        maxAnyId < lastProcessedRemoteIdRef.current ||
+        maxAnyId < lastSeenHostChatIdRef.current ||
+        (latestRemote !== null &&
+          maxRemoteId === lastProcessedRemoteIdRef.current &&
+          lastProcessedRemoteSigRef.current !== '' &&
+          latestRemoteSig !== lastProcessedRemoteSigRef.current);
+      if (idsReset) {
+        lastProcessedRemoteIdRef.current = 0;
+        lastProcessedRemoteSigRef.current = '';
+        lastSeenHostChatIdRef.current = 0;
+      }
+
+      if (isInitialBaseline || !autoOpenOnNewRemote) {
+        if (maxRemoteId >= lastProcessedRemoteIdRef.current) {
+          lastProcessedRemoteIdRef.current = maxRemoteId;
+          if (latestRemoteSig) lastProcessedRemoteSigRef.current = latestRemoteSig;
+        }
+        lastSeenHostChatIdRef.current = Math.max(
+          lastSeenHostChatIdRef.current,
+          maxAnyId
+        );
+        return;
+      }
+
+      if (latestRemote && maxRemoteId > lastProcessedRemoteIdRef.current) {
+        lastProcessedRemoteIdRef.current = maxRemoteId;
+        lastProcessedRemoteSigRef.current = latestRemoteSig;
+        setHostChatOpen(true);
+      }
+    },
+    []
+  );
+
+  // Carga inicial y suscripción en tiempo real al chat entrante de soporte (equipo local)
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const epoch = hostChatEpochRef.current;
+
+    getHostChatMessages()
+      .then((list) => {
+        if (!disposed && hostChatEpochRef.current === epoch) {
+          applyHostChatSnapshot(list, false);
+        }
+      })
+      .catch(() => {});
+
+    subscribeHostChatMessage((msg) => {
+      if (disposed) return;
+      hostChatInitializedRef.current = true;
+      const msgSig = `${msg.id}:${msg.timestamp_unix}:${msg.text}`;
+      const isSameAsLastRemote =
+        msg.from_remote &&
+        msg.id === lastProcessedRemoteIdRef.current &&
+        msgSig === lastProcessedRemoteSigRef.current;
+      const idsReset =
+        msg.id < lastProcessedRemoteIdRef.current ||
+        (msg.from_remote &&
+          msg.id === lastProcessedRemoteIdRef.current &&
+          lastProcessedRemoteSigRef.current !== '' &&
+          !isSameAsLastRemote);
+      if (idsReset) {
+        lastProcessedRemoteIdRef.current = 0;
+        lastProcessedRemoteSigRef.current = '';
+        lastSeenHostChatIdRef.current = 0;
+      }
+      setHostChatMessages((prev) => {
+        if (idsReset) return [msg];
+        const exists = prev.some((m) => m.id === msg.id);
+        const next = exists
+          ? prev.map((m) => (m.id === msg.id ? msg : m))
+          : [...prev, msg];
+        return next.sort((a, b) => a.id - b.id);
+      });
+      if (msg.from_remote && msg.id > lastProcessedRemoteIdRef.current) {
+        lastProcessedRemoteIdRef.current = msg.id;
+        lastProcessedRemoteSigRef.current = msgSig;
+        setHostChatOpen(true);
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [applyHostChatSnapshot]);
+
+  // Refresco de respaldo del chat de soporte mientras haya técnicos conectados al equipo local
+  useEffect(() => {
+    if (!hostInfo || hostInfo.active_clients <= 0) return;
+    let active = true;
+
+    const syncHostChat = async () => {
+      const epoch = hostChatEpochRef.current;
+      try {
+        const list = await getHostChatMessages();
+        if (active && hostChatEpochRef.current === epoch) {
+          applyHostChatSnapshot(list, true);
+        }
+      } catch {
+        // Ignorar errores transitorios
+      }
+    };
+
+    syncHostChat();
+    const timer = window.setInterval(syncHostChat, 2500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [hostInfo?.active_clients, applyHostChatSnapshot]);
+
+  // Marca los mensajes como vistos mientras el widget esté abierto y visible
+  useEffect(() => {
+    if (!hostChatOpen || activeTab !== 'home') return;
+    const maxId = hostChatMessages.reduce(
+      (acc, m) => (m.id > acc ? m.id : acc),
+      lastSeenHostChatIdRef.current
+    );
+    lastSeenHostChatIdRef.current = maxId;
+  }, [hostChatOpen, activeTab, hostChatMessages]);
+
+  const unreadHostChatCount =
+    hostChatOpen && activeTab === 'home'
+      ? 0
+      : hostChatMessages.filter(
+          (m) => m.from_remote && m.id > lastSeenHostChatIdRef.current
+        ).length;
+
+  const handleToggleHostChatOpen = useCallback(
+    (nextOpen: boolean) => {
+      if (nextOpen) {
+        const maxId = hostChatMessages.reduce(
+          (acc, m) => (m.id > acc ? m.id : acc),
+          lastSeenHostChatIdRef.current
+        );
+        lastSeenHostChatIdRef.current = maxId;
+      }
+      setHostChatOpen(nextOpen);
+    },
+    [hostChatMessages]
+  );
+
+  const handleSendHostChatReply = useCallback(
+    async (text: string) => {
+      try {
+        await sendHostChatReply(text);
+        const epoch = hostChatEpochRef.current;
+        const list = await getHostChatMessages().catch(() => null);
+        if (list && hostChatEpochRef.current === epoch) {
+          applyHostChatSnapshot(list, true);
+        }
+      } catch (err) {
+        addToast('error', `No se pudo enviar tu respuesta: ${extractErrorMessage(err)}`);
+        throw err;
+      }
+    },
+    [applyHostChatSnapshot, addToast]
+  );
+
+  const handleClearHostChat = useCallback(async () => {
+    try {
+      hostChatEpochRef.current += 1;
+      await clearHostChat();
+      setHostChatMessages([]);
+      setHostChatOpen(false);
+      lastSeenHostChatIdRef.current = 0;
+      lastProcessedRemoteIdRef.current = 0;
+      lastProcessedRemoteSigRef.current = '';
+      addToast('info', 'Historial de chat con soporte limpiado.');
+    } catch (err) {
+      addToast('error', `No se pudo limpiar el chat: ${extractErrorMessage(err)}`);
+    }
+  }, [addToast]);
 
   const handleCopyLocalId = async () => {
     const idText = hostInfo?.formatted_id || hostInfo?.host_id;
@@ -594,6 +831,19 @@ export const App: React.FC = () => {
           currentVersion={settings?.version || '1.0.0'}
           onApply={handleApplyUpdate}
           onRetryCheck={handleCheckUpdate}
+        />
+      )}
+
+      {/* Widget flotante de chat para el equipo que recibe soporte */}
+      {activeTab === 'home' && (hostChatMessages.length > 0 || hostChatOpen) && (
+        <HostChatWidget
+          messages={hostChatMessages}
+          open={hostChatOpen}
+          unreadCount={unreadHostChatCount}
+          activeClients={hostInfo?.active_clients ?? 0}
+          onToggleOpen={handleToggleHostChatOpen}
+          onSendReply={handleSendHostChatReply}
+          onClearHistory={handleClearHostChat}
         />
       )}
 

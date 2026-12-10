@@ -160,6 +160,28 @@ export interface FileTransferProgress {
   eta_secs?: number | null;
 }
 
+export interface ChatMessage {
+  id: number;
+  from_self: boolean;
+  sender: string;
+  text: string;
+  timestamp_unix: number;
+}
+
+export interface HostChatMessage {
+  id: number;
+  from_remote: boolean;
+  sender: string;
+  text: string;
+  timestamp_unix: number;
+}
+
+export interface SessionPasteNotice {
+  session_id: string;
+  kind: 'info' | 'success' | 'error';
+  message: string;
+}
+
 export interface SessionState {
   status: SessionStatus;
   host_name: string;
@@ -176,6 +198,8 @@ export interface SessionState {
   remote_is_system?: boolean | null;
   remote_is_elevated?: boolean | null;
   remote_uipi_blocked?: boolean;
+  chat_messages?: ChatMessage[];
+  peer_supports_chat?: boolean;
 }
 
 export type SpecialAction =

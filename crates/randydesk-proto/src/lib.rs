@@ -16,8 +16,9 @@ pub use auth::{
 pub use e2e::{E2eCipher, E2eDecryptor, E2eEncryptor, E2eError, E2eKeypair};
 pub use framing::{read_msg, write_msg, FramedReader, FramingError};
 pub use message::{
-    AudioCodec, AudioFrame, ClientMsg, CodecKind, CursorKind, EncodedTile, FileEntry, HostMsg,
-    InputEvent, MonitorInfo, MouseButton, StreamSettings, STABLE_TARGET_FPS,
+    AudioCodec, AudioFrame, ClientMsg, ClipboardImageFormat, ClipboardImagePayload, CodecKind,
+    CursorKind, EncodedTile, FileEntry, HostMsg, InputEvent, MonitorInfo, MouseButton,
+    StreamSettings, STABLE_TARGET_FPS,
 };
 
 /// Puerto UDP/QUIC por defecto para conexiones directas del agente host.
@@ -33,7 +34,7 @@ pub const DEFAULT_RELAY_URL: &str = "wss://randydesk-relay.copiaste2024.workers.
 pub const LEGACY_RELAY_URL: &str = "wss://randydesk-relay.onrender.com";
 
 /// Versión actual del protocolo de comunicación.
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 
 /// Prefijo especial en `FileUploadStart.remote_dir` para resolver destino según punto de soltado `(x_norm, y_norm)`.
 pub const DROP_AT_PREFIX: &str = "__DROP_AT__:";
@@ -134,8 +135,8 @@ mod relay_url_tests {
     }
 
     #[test]
-    fn protocol_version_is_v8_and_backwards_compatible() {
-        assert_eq!(PROTOCOL_VERSION, 8);
+    fn protocol_version_is_v9_and_backwards_compatible() {
+        assert_eq!(PROTOCOL_VERSION, 9);
         assert_eq!(MIN_PROTOCOL_VERSION, 1);
     }
 

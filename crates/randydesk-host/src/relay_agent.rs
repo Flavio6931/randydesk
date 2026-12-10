@@ -1,10 +1,10 @@
 //! Agente saliente hacia el servidor Relay con cifrado E2E (X25519 + ChaCha20) y WebSocket `TCP_NODELAY`.
 
-use crate::clipboard;
+use crate::clipboard::{self, ClipboardChange};
 use crate::input;
 use crate::session::{
     global_auth_limiter, initial_monitor_dimensions, spawn_capture_worker, ActiveClientGuard,
-    HostServerConfig, LatestFrameSlot, MAX_CONCURRENT_SESSIONS,
+    HostServerConfig, LatestFrameSlot, ResetBoolGuard, MAX_CONCURRENT_SESSIONS,
 };
 use crate::video_qos::VideoQoS;
 use anyhow::{anyhow, Context, Result};
@@ -795,9 +795,14 @@ async fn handle_relay_bridge_session(
         }
     });
 
-    let mut clip_watcher = clipboard::ClipboardWatcher::new();
-    let mut clip_ticker = tokio::time::interval(Duration::from_millis(350));
+    let clip_watcher = Arc::new(Mutex::new(
+        clipboard::ClipboardWatcher::with_max_text_bytes(clipboard::MAX_CLIPBOARD_TEXT_RELAY_BYTES),
+    ));
+    let clip_poll_busy = Arc::new(AtomicBool::new(false));
+    let mut clip_ticker = tokio::time::interval(Duration::from_millis(300));
     clip_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut chat_out_rx = cfg.chat_hub.subscribe_outbound();
+    let mut chat_out_open = client_version >= 9;
     let mut privilege_ticker = if client_version >= 6 && !is_system && !is_elevated {
         let mut t = tokio::time::interval(Duration::from_millis(500));
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -855,13 +860,61 @@ async fn handle_relay_bridge_session(
                             force_keyframe.store(true, Ordering::Relaxed);
                         }
                         Ok(ClientMsg::ClipboardSet(text)) => {
-                            clipboard::set_text(&text);
-                            clip_watcher.mark_applied(&text);
+                            let watcher = Arc::clone(&clip_watcher);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                                clipboard::set_text(&text);
+                                guard.mark_applied(&text);
+                            })
+                            .await;
                         }
                         Ok(ClientMsg::ClipboardGet) => {
-                            let text = clipboard::get_text();
-                            clip_watcher.mark_applied(&text);
-                            let _ = ctrl_tx.try_send(OutboundItem::Host(HostMsg::ClipboardData(text)));
+                            let watcher = Arc::clone(&clip_watcher);
+                            let text = tokio::task::spawn_blocking(move || {
+                                let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                                let text = clipboard::get_text();
+                                if text.len() <= clipboard::MAX_CLIPBOARD_TEXT_RELAY_BYTES {
+                                    guard.mark_applied(&text);
+                                    Some(text)
+                                } else {
+                                    warn!(
+                                        "Texto del portapapeles ({} B) excede el límite Relay ({} B); omitido en ClipboardGet",
+                                        text.len(),
+                                        clipboard::MAX_CLIPBOARD_TEXT_RELAY_BYTES
+                                    );
+                                    None
+                                }
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(text) = text {
+                                let _ = ctrl_tx
+                                    .try_send(OutboundItem::Host(HostMsg::ClipboardData(text)));
+                            }
+                        }
+                        Ok(ClientMsg::ClipboardImage(payload)) => {
+                            let watcher = Arc::clone(&clip_watcher);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let Some(raw) = clipboard::decode_clipboard_image(&payload) else {
+                                    return;
+                                };
+                                let hash = clipboard::hash_image(raw.width, raw.height, &raw.rgba);
+                                let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                                if clipboard::set_image_rgba(raw.width, raw.height, &raw.rgba) {
+                                    guard.mark_applied_image_hash(hash);
+                                }
+                            })
+                            .await;
+                        }
+                        Ok(ClientMsg::ChatMessage {
+                            sender,
+                            text,
+                            timestamp_unix,
+                        }) => {
+                            let _ = cfg
+                                .chat_hub
+                                .push_from_technician(sender, text, timestamp_unix);
                         }
                         Ok(ClientMsg::Ping(ts)) => {
                             let _ = ctrl_tx.try_send(OutboundItem::Host(HostMsg::Pong(ts)));
@@ -935,9 +988,60 @@ async fn handle_relay_bridge_session(
             Some(audio_msg) = audio_rx.recv() => {
                 let _ = ctrl_tx.try_send(OutboundItem::Host(audio_msg));
             }
+            chat_res = chat_out_rx.recv(), if chat_out_open => {
+                match chat_res {
+                    Ok(entry) => {
+                        let _ = ctrl_tx.try_send(OutboundItem::Host(HostMsg::ChatMessage {
+                            sender: entry.sender,
+                            text: entry.text,
+                            timestamp_unix: entry.timestamp_unix,
+                        }));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!("Chat saliente Relay saturado ({skipped} mensajes omitidos)");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        chat_out_open = false;
+                    }
+                }
+            }
             _ = clip_ticker.tick() => {
-                if let Some(text) = clip_watcher.poll_changed() {
-                    let _ = ctrl_tx.try_send(OutboundItem::Host(HostMsg::ClipboardData(text)));
+                if !clip_poll_busy.swap(true, Ordering::AcqRel) {
+                    let needs_poll = clip_watcher
+                        .try_lock()
+                        .map(|w| w.has_pending_seq_change())
+                        .unwrap_or(false);
+                    if !needs_poll {
+                        clip_poll_busy.store(false, Ordering::Release);
+                    } else {
+                        let watcher = Arc::clone(&clip_watcher);
+                        let busy = Arc::clone(&clip_poll_busy);
+                        let tx = ctrl_tx.clone();
+                        let allow_images = client_version >= 9;
+                        tokio::task::spawn_blocking(move || {
+                            let _reset_busy = ResetBoolGuard(busy);
+                            let change = {
+                                let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.poll_change_rich(false)
+                            };
+                            match change {
+                                Some(ClipboardChange::Text(text))
+                                    if text.len() <= clipboard::MAX_CLIPBOARD_TEXT_RELAY_BYTES =>
+                                {
+                                    let _ = tx.try_send(OutboundItem::Host(HostMsg::ClipboardData(text)));
+                                }
+                                Some(ClipboardChange::Image(raw)) if allow_images => {
+                                    if let Some(payload) = clipboard::encode_clipboard_image(
+                                        &raw,
+                                        clipboard::MAX_CLIPBOARD_IMAGE_RELAY_BYTES,
+                                    ) {
+                                        let _ = tx.try_send(OutboundItem::Host(HostMsg::ClipboardImage(payload)));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        });
+                    }
                 }
             }
             _ = async {

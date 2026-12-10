@@ -28,6 +28,8 @@ import {
   Upload,
   Ban,
   X,
+  MessageSquare,
+  Send,
 } from 'lucide-react';
 import type {
   CodecKind,
@@ -42,11 +44,13 @@ import {
   requestRemoteInstall,
   sendKeyEvent,
   sendMouseEvent,
+  sendSessionChat,
   sendSpecialAction,
   sendWheelEvent,
   setH264Passthrough,
   setKeyboardCapture,
   setBlockRemoteInput,
+  subscribeSessionPasteNotice,
   subscribeWindowFileDrop,
   updateSessionSettings,
   uploadDroppedFiles,
@@ -60,6 +64,25 @@ import {
   isWebCodecsH264Supported,
 } from '../lib/h264WebCodecs';
 import { FileManagerDrawer } from '../components/FileManagerDrawer';
+
+const QUICK_SUPPORT_CHIPS = [
+  'Acepta la ventana de permisos',
+  'Un momento, estoy revisando',
+  'Listo, ya puedes usar tu PC',
+] as const;
+
+/** Formatea una marca Unix (segundos o ms) a hora local HH:MM. */
+function formatChatTime(timestampUnix: number): string {
+  if (!timestampUnix || !Number.isFinite(timestampUnix)) return '';
+  const ms = timestampUnix > 1e12 ? timestampUnix : timestampUnix * 1000;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString('es-ES', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
 
 interface SessionViewProps {
   session: SessionTabItem;
@@ -113,6 +136,8 @@ export const SessionView: React.FC<SessionViewProps> = ({
     remote_is_system: null,
     remote_is_elevated: null,
     remote_uipi_blocked: false,
+    chat_messages: [],
+    peer_supports_chat: undefined,
   });
 
   // Barra flotante 2.0 y modos de sesión
@@ -121,6 +146,12 @@ export const SessionView: React.FC<SessionViewProps> = ({
     'none'
   );
   const [fileDrawerOpen, setFileDrawerOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatDraft, setChatDraft] = useState('');
+  const [chatSending, setChatSending] = useState(false);
+  const lastSeenChatIdRef = useRef<number>(0);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
   const [remoteBrowseDir, setRemoteBrowseDir] = useState('');
   const [dragOverCount, setDragOverCount] = useState<number | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
@@ -421,12 +452,65 @@ export const SessionView: React.FC<SessionViewProps> = ({
     computeDropNorm,
   ]);
 
+  // Avisos toast al pegar archivos locales (CF_HDROP) mediante Ctrl+V en la sesión
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+
+    subscribeSessionPasteNotice((ev) => {
+      if (disposed) return;
+      if (ev.session_id === session.sessionId) {
+        onToastRef.current(ev.kind, ev.message);
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [session.sessionId]);
+
+  const chatMessages = state.chat_messages ?? [];
+  const unreadChatCount = chatOpen
+    ? 0
+    : chatMessages.filter((m) => !m.from_self && m.id > lastSeenChatIdRef.current).length;
+
+  useEffect(() => {
+    if (!chatOpen) return;
+    const maxId = chatMessages.reduce(
+      (acc, m) => (m.id > acc ? m.id : acc),
+      lastSeenChatIdRef.current
+    );
+    lastSeenChatIdRef.current = maxId;
+  }, [chatOpen, chatMessages]);
+
+  useEffect(() => {
+    if (!chatOpen) return;
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [chatOpen, chatMessages.length]);
+
+  useEffect(() => {
+    if (!chatOpen) return;
+    const timer = window.setTimeout(() => {
+      chatInputRef.current?.focus();
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [chatOpen]);
+
   // Auto-enfocar el canvas al activar la pestaña
   useEffect(() => {
-    if (visible && state.status === 'connected' && !fileDrawerOpen) {
+    if (visible && state.status === 'connected' && !fileDrawerOpen && !chatOpen) {
       stageRef.current?.focus();
     }
-  }, [visible, state.status, fileDrawerOpen]);
+  }, [visible, state.status, fileDrawerOpen, chatOpen]);
 
   // Sincronización de captura nativa de atajos del SO (Win / Alt+Tab)
   const shouldCaptureSystemKeys =
@@ -434,7 +518,8 @@ export const SessionView: React.FC<SessionViewProps> = ({
     state.status === 'connected' &&
     captureSystemKeys &&
     !viewOnly &&
-    !fileDrawerOpen;
+    !fileDrawerOpen &&
+    !chatOpen;
 
   useEffect(() => {
     setKeyboardCapture(session.sessionId, shouldCaptureSystemKeys).catch(() => {});
@@ -532,6 +617,13 @@ export const SessionView: React.FC<SessionViewProps> = ({
     if (state.status !== 'connected' || fileDrawerOpen || viewOnly) return;
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (
+      e.repeat &&
+      (e.code === 'CapsLock' || e.code === 'NumLock' || e.code === 'ScrollLock')
+    ) {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
     sendKeyEvent({
       sessionId: session.sessionId,
@@ -714,6 +806,52 @@ export const SessionView: React.FC<SessionViewProps> = ({
     [session.sessionId, onToast]
   );
 
+  const chatUnsupported = state.status === 'connected' && state.peer_supports_chat === false;
+  const chatDisabled = state.status !== 'connected' || chatUnsupported || chatSending;
+
+  /** Abre o cierra el panel lateral de chat marcando los mensajes actuales como leídos. */
+  const handleToggleChat = () => {
+    setActivePopover('none');
+    setChatOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setFileDrawerOpen(false);
+        const maxId = chatMessages.reduce(
+          (acc, m) => (m.id > acc ? m.id : acc),
+          lastSeenChatIdRef.current
+        );
+        lastSeenChatIdRef.current = maxId;
+      }
+      return next;
+    });
+  };
+
+  /** Envía un mensaje de texto al equipo remoto y refresca inmediatamente el historial local. */
+  const handleSendChatMessage = async (rawText: string, clearDraft = false) => {
+    const clean = rawText.trim();
+    if (!clean || chatSending || state.status !== 'connected' || chatUnsupported) return;
+    setChatSending(true);
+    try {
+      await sendSessionChat(session.sessionId, clean);
+      if (clearDraft) setChatDraft('');
+      const refreshed = await getSessionState(session.sessionId).catch(() => null);
+      if (refreshed) {
+        setState(refreshed);
+        onSessionStateSync(session.sessionId, refreshed);
+        const maxId = (refreshed.chat_messages ?? []).reduce(
+          (acc, m) => (m.id > acc ? m.id : acc),
+          lastSeenChatIdRef.current
+        );
+        lastSeenChatIdRef.current = maxId;
+      }
+    } catch (err) {
+      onToastRef.current('error', `No se pudo enviar el mensaje: ${extractErrorMessage(err)}`);
+    } finally {
+      setChatSending(false);
+      window.setTimeout(() => chatInputRef.current?.focus(), 0);
+    }
+  };
+
   const statusDotClass =
     state.status === 'connected'
       ? 'bg-[#10B981]'
@@ -870,6 +1008,17 @@ export const SessionView: React.FC<SessionViewProps> = ({
               >
                 <Ban className="w-3 h-3 shrink-0" />
                 Bloqueado
+              </button>
+            )}
+            {unreadChatCount > 0 && !barExpanded && !chatOpen && (
+              <button
+                type="button"
+                onClick={handleToggleChat}
+                title="Nuevo mensaje del equipo remoto — clic para abrir el chat"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EF4444]/20 border border-[#EF4444]/40 text-[10.5px] font-semibold text-[#FCA5A5] hover:bg-[#EF4444]/30 transition-colors whitespace-nowrap shrink-0"
+              >
+                <MessageSquare className="w-3 h-3 shrink-0" />
+                <span>{unreadChatCount > 99 ? '99+' : unreadChatCount}</span>
               </button>
             )}
           </div>
@@ -1196,7 +1345,11 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 type="button"
                 onClick={() => {
                   setActivePopover('none');
-                  setFileDrawerOpen((v) => !v);
+                  setFileDrawerOpen((v) => {
+                    const next = !v;
+                    if (next) setChatOpen(false);
+                    return next;
+                  });
                 }}
                 title="Gestor dual de archivos"
                 className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors whitespace-nowrap shrink-0 ${
@@ -1207,6 +1360,26 @@ export const SessionView: React.FC<SessionViewProps> = ({
               >
                 <FolderOpen className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden lg:inline text-[11.5px] font-medium">Archivos</span>
+              </button>
+
+              {/* Chat en vivo con el equipo remoto */}
+              <button
+                type="button"
+                onClick={handleToggleChat}
+                title="Chat en vivo con el equipo remoto"
+                className={`relative inline-flex items-center gap-1 h-7 px-2.5 rounded-full transition-colors whitespace-nowrap shrink-0 ${
+                  chatOpen
+                    ? 'bg-[#2F81F7] text-white'
+                    : 'text-[#C9D1D9] hover:text-white hover:bg-[#1B202C]'
+                }`}
+              >
+                <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden lg:inline text-[11.5px] font-medium">Chat</span>
+                {unreadChatCount > 0 && !chatOpen && (
+                  <span className="min-w-[16px] h-4 px-1 rounded-full bg-[#EF4444] text-white font-mono text-[10px] font-bold inline-flex items-center justify-center leading-none">
+                    {unreadChatCount > 99 ? '99+' : unreadChatCount}
+                  </span>
+                )}
               </button>
 
               {/* Pantalla completa */}
@@ -1451,7 +1624,11 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
       {/* Píldora flotante de progreso de archivos cuando el gestor está cerrado */}
       {!fileDrawerOpen && (state.transfers?.length ?? 0) > 0 && (
-        <div className="absolute bottom-4 right-4 z-20 w-[320px] space-y-1.5">
+        <div
+          className={`absolute bottom-4 ${
+            chatOpen ? 'right-[364px]' : 'right-4'
+          } z-20 w-[320px] space-y-1.5`}
+        >
           {(state.transfers ?? []).map((tr) => {
             const etaText = tr.status === 'active' ? formatEta(tr.eta_secs) : '';
             const statusLabel =
@@ -1522,6 +1699,156 @@ export const SessionView: React.FC<SessionViewProps> = ({
             );
           })}
         </div>
+      )}
+
+      {/* Panel flotante de Chat en vivo con el equipo remoto */}
+      {chatOpen && (
+        <aside
+          aria-label="Chat con remoto"
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => e.stopPropagation()}
+          onKeyUp={(e) => e.stopPropagation()}
+          className="absolute top-14 right-3 bottom-4 z-[25] w-[340px] max-w-[90vw] flex flex-col bg-[#0F131C]/95 backdrop-blur-xl border border-[#2A3347] rounded-2xl shadow-glass overflow-hidden"
+        >
+          {/* Cabecera */}
+          <div className="px-3.5 py-3 border-b border-[#1F2533] flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-[#2F81F7]/15 border border-[#2F81F7]/30 flex items-center justify-center text-[#79B8FF] shrink-0">
+                <MessageSquare className="w-3.5 h-3.5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-[13px] font-semibold text-white leading-tight truncate">
+                  Chat con remoto
+                </h3>
+                <div className="mt-0.5 flex items-center gap-1.5">
+                  {chatUnsupported ? (
+                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-[#F59E0B]/15 border border-[#F59E0B]/35 text-[10px] font-medium text-[#FCD34D]">
+                      Requiere v1.0.17 en remoto
+                    </span>
+                  ) : state.status === 'connected' ? (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#10B981]/15 border border-[#10B981]/30 text-[10px] font-medium text-[#6EE7B7]">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#10B981]" />
+                      En vivo
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#1B202C] border border-[#2A3347] text-[10px] font-medium text-[#9BA6B8]">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          state.status === 'disconnected'
+                            ? 'bg-[#EF4444]'
+                            : 'bg-[#F59E0B] animate-pulse'
+                        }`}
+                      />
+                      {state.status === 'disconnected' ? 'Desconectado' : 'Conectando...'}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setChatOpen(false)}
+              title="Cerrar chat"
+              aria-label="Cerrar chat"
+              className="h-7 w-7 rounded-lg flex items-center justify-center text-[#8B949E] hover:text-white hover:bg-[#1B202C] transition-colors shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Lista de mensajes */}
+          <div className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-2.5">
+            {chatMessages.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center px-4 py-8 text-[#8B949E] space-y-2">
+                <div className="w-10 h-10 rounded-xl bg-[#1A202E] border border-[#252D3D] flex items-center justify-center text-[#79B8FF]">
+                  <MessageSquare className="w-4 h-4" />
+                </div>
+                <p className="text-[12.5px] font-medium text-[#C9D1D9]">
+                  Sin mensajes todavía
+                </p>
+                <p className="text-[11.5px] leading-relaxed">
+                  {chatUnsupported
+                    ? 'Actualiza RandyDesk a v1.0.17 en el equipo remoto para activar el chat en vivo.'
+                    : 'Escribe abajo o elige un mensaje rápido para comunicarte con el cliente.'}
+                </p>
+              </div>
+            ) : (
+              chatMessages.map((msg) => {
+                const timeStr = formatChatTime(msg.timestamp_unix);
+                return (
+                  <div
+                    key={msg.id}
+                    className={`flex flex-col ${msg.from_self ? 'items-end' : 'items-start'}`}
+                  >
+                    <div className="flex items-center gap-1.5 px-1 mb-0.5 text-[10px] text-[#8B949E]">
+                      <span className="font-medium text-[#9BA6B8]">
+                        {msg.from_self ? 'Tú' : msg.sender?.trim() || 'Cliente'}
+                      </span>
+                      {timeStr && <span className="font-mono">{timeStr}</span>}
+                    </div>
+                    <div
+                      className={`max-w-[85%] px-3 py-2 rounded-2xl text-[12.5px] leading-snug whitespace-pre-wrap break-words ${
+                        msg.from_self
+                          ? 'bg-[#2563EB] text-white rounded-br-sm'
+                          : 'bg-[#1A202E] text-[#E6EDF3] border border-[#263044] rounded-bl-sm'
+                      }`}
+                    >
+                      {msg.text}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+            <div ref={chatEndRef} />
+          </div>
+
+          {/* Chips rápidos de soporte */}
+          <div className="px-3 pt-2 pb-1.5 border-t border-[#1F2533] flex flex-wrap gap-1.5 shrink-0">
+            {QUICK_SUPPORT_CHIPS.map((chip) => (
+              <button
+                key={chip}
+                type="button"
+                disabled={chatDisabled}
+                onClick={() => handleSendChatMessage(chip, false)}
+                className="px-2 py-1 rounded-lg bg-[#161B26] hover:bg-[#1E2636] border border-[#263044] hover:border-[#2F81F7]/50 text-[10.5px] text-[#C9D1D9] hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed text-left"
+              >
+                {chip}
+              </button>
+            ))}
+          </div>
+
+          {/* Entrada de texto */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleSendChatMessage(chatDraft, true);
+            }}
+            className="p-2.5 pt-1.5 flex items-center gap-2 shrink-0"
+          >
+            <input
+              ref={chatInputRef}
+              type="text"
+              value={chatDraft}
+              onChange={(e) => setChatDraft(e.target.value)}
+              disabled={chatDisabled}
+              placeholder={
+                chatUnsupported
+                  ? 'Requiere v1.0.17 en remoto...'
+                  : 'Escribe un mensaje...'
+              }
+              className="flex-1 min-w-0 h-9 px-3 rounded-xl bg-[#0B0D11] border border-[#1F2533] focus:border-[#2F81F7] text-[12.5px] text-white placeholder-[#6E7681] outline-none disabled:opacity-50"
+            />
+            <button
+              type="submit"
+              disabled={chatDisabled || !chatDraft.trim()}
+              title="Enviar mensaje"
+              aria-label="Enviar mensaje"
+              className="h-9 w-9 rounded-xl bg-[#2563EB] hover:bg-[#3B82F6] text-white flex items-center justify-center transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </form>
+        </aside>
       )}
 
       {/* Gestor dual de archivos superpuesto */}
