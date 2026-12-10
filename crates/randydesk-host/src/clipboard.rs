@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tracing::warn;
 use windows::Win32::Foundation::{HGLOBAL, HWND};
@@ -58,6 +59,10 @@ pub enum ClipboardChange {
     Files(Vec<PathBuf>),
 }
 
+/// Serializa todos los accesos Win32 (`OpenClipboard`/`CloseClipboard`) dentro del mismo proceso.
+/// Evita corrupción de heap (`0xc0000374`) cuando varios hilos/sesiones leen el portapapeles simultáneamente.
+static CLIPBOARD_OS_LOCK: Mutex<()> = Mutex::new(());
+
 struct ClipboardOpenGuard;
 
 impl Drop for ClipboardOpenGuard {
@@ -90,6 +95,7 @@ fn open_arboard_clipboard() -> Result<Clipboard, arboard::Error> {
 
 /// Lee el texto actual del portapapeles del sistema, o devuelve cadena vacía si no hay texto.
 pub fn get_text() -> String {
+    let _os_guard = CLIPBOARD_OS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match open_arboard_clipboard().and_then(|mut cb| cb.get_text()) {
         Ok(text) => text,
         Err(arboard::Error::ContentNotAvailable) => String::new(),
@@ -100,21 +106,33 @@ pub fn get_text() -> String {
     }
 }
 
+/// Escribe texto UTF-8 en el portapapeles del sistema devolviendo el error si falla.
+pub fn set_text_checked(text: &str) -> Result<(), String> {
+    let _os_guard = CLIPBOARD_OS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cb = open_arboard_clipboard()
+        .map_err(|e| format!("No se pudo abrir el portapapeles: {e}"))?;
+    cb.set_text(text.to_owned())
+        .map_err(|e| format!("No se pudo copiar al portapapeles: {e}"))
+}
+
 /// Escribe texto UTF-8 en el portapapeles del sistema.
 pub fn set_text(text: &str) {
-    if let Err(err) = open_arboard_clipboard().and_then(|mut cb| cb.set_text(text.to_owned())) {
+    if let Err(err) = set_text_checked(text) {
         warn!("No se pudo escribir texto en portapapeles del host: {err}");
     }
 }
 
 /// Lee una imagen RGBA del portapapeles del sistema si existe y respeta los límites de dimensión.
 pub fn get_image_rgba() -> Option<RawClipboardImage> {
-    let img = match open_arboard_clipboard().and_then(|mut cb| cb.get_image()) {
-        Ok(img) => img,
-        Err(arboard::Error::ContentNotAvailable) => return None,
-        Err(err) => {
-            warn!("No se pudo leer imagen del portapapeles del host: {err}");
-            return None;
+    let img = {
+        let _os_guard = CLIPBOARD_OS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match open_arboard_clipboard().and_then(|mut cb| cb.get_image()) {
+            Ok(img) => img,
+            Err(arboard::Error::ContentNotAvailable) => return None,
+            Err(err) => {
+                warn!("No se pudo leer imagen del portapapeles del host: {err}");
+                return None;
+            }
         }
     };
     let width = u32::try_from(img.width).ok()?;
@@ -161,6 +179,7 @@ pub fn set_image_rgba(width: u32, height: u32, rgba: &[u8]) -> bool {
         height: height as usize,
         bytes: Cow::Borrowed(rgba),
     };
+    let _os_guard = CLIPBOARD_OS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match open_arboard_clipboard().and_then(|mut cb| cb.set_image(data)) {
         Ok(()) => true,
         Err(err) => {
@@ -381,6 +400,7 @@ pub fn apply_clipboard_image(payload: &ClipboardImagePayload) -> Option<u64> {
 
 /// Lee las rutas de archivos existentes copiadas en Windows (`CF_HDROP`), hasta 200 archivos máximo.
 pub fn read_clipboard_files() -> Vec<PathBuf> {
+    let _os_guard = CLIPBOARD_OS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if unsafe { IsClipboardFormatAvailable(CF_HDROP) }.is_err() {
         return Vec::new();
     }
@@ -876,5 +896,23 @@ mod tests {
         let b = vec![PathBuf::from(r"C:\tmp\b.txt"), PathBuf::from(r"C:\tmp\a.txt")];
         assert_eq!(hash_files(&a), hash_files(&a));
         assert_ne!(hash_files(&a), hash_files(&b));
+    }
+
+    #[test]
+    fn concurrent_os_clipboard_reads_never_corrupt_process_heap() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..8 {
+                        let _ = ClipboardWatcher::new();
+                        let _ = get_text();
+                        let _ = read_clipboard_files();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("hilo de lectura concurrente de portapapeles sin crash");
+        }
     }
 }

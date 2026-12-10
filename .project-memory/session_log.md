@@ -622,3 +622,22 @@
   - `cargo test --workspace`: **162/162 passed** (`randydesk-client`: 28, `randydesk-host`: 59 + 3 `quic_loopback`, `randydesk-proto`: 19, `relay_e2e`: 2, `randydesk-tauri`: 51).
   - `cargo build -p randydesk-tauri --release`: OK (`21,679,104` bytes / `20.67 MB`, SHA-256 `7c9b8e2cf2ca092b0316e142b7f754da65cfd8c5bd23d4c4d09ebf2ff3351709`, manifiesto `RandyDesk.exe.sha256` UTF-8 sin BOM `80` bytes).
 - **Próximos pasos:** Validar en vivo en ambos equipos actualizados a `v1.0.18` que copiar tokens o tomar capturas locales nunca toque el portapapeles ni dispare teclas en el remoto, y que `Ctrl+V` / `Shift+Insert` pegue texto, fotos y archivos al vuelo.
+
+## 2026-12-10 — `v1.0.19`: Reactivación Instantánea de Junior sin Nueva Clave, Refresco en Vivo de Permisos y Blindaje Concurrencia Portapapeles
+- **Resumen técnico:**
+  - **Cloudflare Relay (`cloudflare-relay/src/worker.js` desplegado en vivo, `53,832` bytes, SHA-256 `17102ab8147191882a97490992f54f4910ceb3571a600bb79c588c50fe8d5f34`):**
+    - En `AccessControlDO.updateUser`, al revocar (`active = 0`) ya no se ejecutan `DELETE FROM sessions` (el bloqueo sigue siendo inmediato porque `verifyKeyHash` verifica `users.active === 1` y devuelve `revoked: true`). Al reactivar (`active = 1`), el operador Junior recupera automáticamente su acceso con la misma sesión/clave sin crear otra ni re-loguearse. Solo `deleteUser` y `POST /api/logout` purgan sesiones.
+    - En `/ws/client/`, `resolveAccessIdentity(request, env, { bypassCache: true })` elimina la ventana de caché de `15 s` por nodo Cloudflare al revocar o reactivar.
+    - Desplegado con `keep_bindings: ["secret_text"]` preservando los 3 secretos cifrados (`SENIOR_USERNAME`, `SENIOR_PASSWORD`, `SENIOR_MASTER_KEY`) y los 3 Durable Objects (`ACCESS_DO`, `BRIDGE_DO`, `HOST_DO`).
+  - **UI React (`apps/randydesk-ui/src/{App.tsx,views/AccessView.tsx}`):**
+    - Sondeo inteligente de `getAccessMe()` únicamente cuando hay clave/sesión guardada (`6 s` al ver *Roles y Accesos* o estar en estado `revoked`, `25 s` en reposo visible, pausado si `document.visibilityState !== 'visible'`, y refresco instantáneo `0 ms` al enfocar ventana / cambiar a *Roles y Accesos*) con toasts en vivo al reactivarse, revocarse o cambiar de rol.
+    - Botón manual `Actualizar` en `AccessView.tsx` junto a `Cerrar sesión` y textos actualizados en español.
+  - **Estabilidad Win32 portapapeles (`crates/randydesk-host/src/clipboard.rs`, `crates/randydesk-tauri/src/commands.rs`):**
+    - Durante pruebas multihilo del workspace se detectó y aisló una carrera real de corrupción de heap (`0xc0000374`) por llamadas concurrentes a `OpenClipboard(NULL)`/`CloseClipboard()` dentro del mismo proceso; se serializó todo acceso OS al portapapeles con `CLIPBOARD_OS_LOCK` (`set_text_checked` usado también desde `commands::copy_text`) y se añadió el test de regresión concurrente de 8 hilos (`concurrent_os_clipboard_reads_never_corrupt_process_heap`).
+- **Verificación ejecutada:**
+  - `node --check cloudflare-relay/src/worker.js` + despliegue Cloudflare API con verificación SHA-256 exacta + pruebas HTTP en vivo (`/` y `/api/me` `200 OK`).
+  - `npm run build` (`apps/randydesk-ui/`): OK (`3.06s`, 1598 módulos).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings.
+  - `cargo test --workspace` (**2 pasadas completas consecutivas**): **163/163 passed** (`randydesk-client`: 28, `randydesk-host`: 60 + 3 `quic_loopback`, `randydesk-proto`: 19, `relay_e2e`: 2, `randydesk-tauri`: 51).
+  - `cargo build -p randydesk-tauri --release`: OK (`21,686,784` bytes / `20.68 MB`, SHA-256 `e60ee76359e9c45255236eeedfc29d8f9a37e90d3c6639a8e450903afa52984a`, manifiesto `RandyDesk.exe.sha256` UTF-8 sin BOM `80` bytes).
+- **Próximos pasos:** Probar en vivo con el Junior (`Fernando - Junior`): pulsar *Revocar* y luego *Reactivar* confirmando que no requiere nueva clave y que su insignia se actualiza automáticamente en pocos segundos (o al instante al enfocar/pulsar *Actualizar*).

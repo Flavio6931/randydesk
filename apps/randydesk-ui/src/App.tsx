@@ -83,6 +83,8 @@ export const App: React.FC = () => {
   const lastProcessedRemoteSigRef = useRef<string>('');
   const hostChatInitializedRef = useRef<boolean>(false);
   const hostChatEpochRef = useRef<number>(0);
+  const accessRefreshInFlightRef = useRef<boolean>(false);
+  const prevIdentityRef = useRef<AccessIdentity | null>(null);
 
   // Modales
   const [hostModalOpen, setHostModalOpen] = useState(false);
@@ -145,9 +147,93 @@ export const App: React.FC = () => {
     if (installRes.status === 'fulfilled') setInstallStatus(installRes.value);
     if (settingsRes.status === 'fulfilled') setSettings(settingsRes.value);
     if (hostsRes.status === 'fulfilled') setHosts(hostsRes.value);
-    if (accessRes.status === 'fulfilled') setIdentity(accessRes.value);
+    if (accessRes.status === 'fulfilled') {
+      prevIdentityRef.current = accessRes.value;
+      setIdentity(accessRes.value);
+    }
     if (updRes.status === 'fulfilled') setUpdateState(updRes.value);
   }, []);
+
+  /** Refresca la identidad y rol en el Relay sin solapar peticiones y notifica cambios en vivo. */
+  const refreshIdentity = useCallback(
+    async (notifyTransition = true): Promise<AccessIdentity | null> => {
+      if (accessRefreshInFlightRef.current) return null;
+      accessRefreshInFlightRef.current = true;
+      try {
+        const next = await getAccessMe();
+        const prev = prevIdentityRef.current;
+        prevIdentityRef.current = next;
+        setIdentity(next);
+
+        if (notifyTransition && prev) {
+          if (prev.revoked && next.authenticated && !next.revoked) {
+            const roleLabel = next.role === 'senior' ? 'SENIOR' : 'JUNIOR';
+            addToast('success', `Tu acceso ${roleLabel} fue reactivado automáticamente.`);
+          } else if (prev.authenticated && !prev.revoked && next.revoked) {
+            addToast(
+              'warning',
+              'Tu acceso fue revocado temporalmente por un administrador Senior.'
+            );
+          } else if (
+            prev.authenticated &&
+            next.authenticated &&
+            !next.revoked &&
+            prev.role !== next.role &&
+            next.role
+          ) {
+            const roleLabel = next.role === 'senior' ? 'SENIOR' : 'JUNIOR';
+            addToast('info', `Tu rol se actualizó a ${roleLabel}.`);
+          }
+        }
+        return next;
+      } catch {
+        return null;
+      } finally {
+        accessRefreshInFlightRef.current = false;
+      }
+    },
+    [addToast]
+  );
+
+  const handleIdentityChange = useCallback((next: AccessIdentity) => {
+    prevIdentityRef.current = next;
+    setIdentity(next);
+  }, []);
+
+  // Sincronización automática inteligente de rol/revocación (solo cuando existe sesión/clave guardada)
+  const hasSavedAccessKey = Boolean(identity?.has_saved_key);
+  const isAccessRevoked = Boolean(identity?.revoked);
+
+  useEffect(() => {
+    if (!hasSavedAccessKey) return;
+
+    const fastMode = activeSection === 'access' || isAccessRevoked;
+    const pollMs = fastMode ? 6000 : 25000;
+
+    if (activeSection === 'access') {
+      refreshIdentity(true).catch(() => {});
+    }
+
+    const handleWake = () => {
+      if (document.visibilityState === 'visible') {
+        refreshIdentity(true).catch(() => {});
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshIdentity(true).catch(() => {});
+      }
+    }, pollMs);
+
+    window.addEventListener('focus', handleWake);
+    document.addEventListener('visibilitychange', handleWake);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', handleWake);
+      document.removeEventListener('visibilitychange', handleWake);
+    };
+  }, [hasSavedAccessKey, isAccessRevoked, activeSection, refreshIdentity]);
 
   useEffect(() => {
     refreshAll();
@@ -766,7 +852,8 @@ export const App: React.FC = () => {
               <AccessView
                 identity={identity}
                 minimizeToTray={Boolean(settings?.minimize_to_tray)}
-                onIdentityChange={setIdentity}
+                onIdentityChange={handleIdentityChange}
+                onRefreshIdentity={() => refreshIdentity(false)}
                 onToggleMinimizeToTray={handleToggleMinimizeToTray}
                 onHideToTray={handleHideToTray}
                 onToast={addToast}

@@ -50,6 +50,7 @@ interface AccessViewProps {
   identity: AccessIdentity | null;
   minimizeToTray: boolean;
   onIdentityChange: (next: AccessIdentity) => void;
+  onRefreshIdentity?: () => Promise<AccessIdentity | null>;
   onToggleMinimizeToTray: (enabled: boolean) => Promise<void> | void;
   onHideToTray: () => void;
   onToast: (kind: ToastKind, message: string) => void;
@@ -132,11 +133,13 @@ export const AccessView: React.FC<AccessViewProps> = ({
   identity,
   minimizeToTray,
   onIdentityChange,
+  onRefreshIdentity,
   onToggleMinimizeToTray,
   onHideToTray,
   onToast,
 }) => {
   const [authTab, setAuthTab] = useState<AuthTab>('credentials');
+  const [refreshingIdentity, setRefreshingIdentity] = useState(false);
   const [usernameInput, setUsernameInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -333,6 +336,26 @@ export const AccessView: React.FC<AccessViewProps> = ({
     window.setTimeout(() => setCopiedCreated(false), 2000);
   };
 
+  const handleManualRefreshIdentity = async () => {
+    if (!onRefreshIdentity || refreshingIdentity) return;
+    setRefreshingIdentity(true);
+    try {
+      const next = await onRefreshIdentity();
+      if (!next) {
+        onToast('warning', 'No se pudo consultar el estado actual en el servidor Relay.');
+      } else if (next.revoked) {
+        onToast('warning', 'Tu cuenta sigue revocada temporalmente por un Senior.');
+      } else if (next.authenticated) {
+        const roleLabel = next.role === 'senior' ? 'SENIOR' : 'JUNIOR';
+        onToast('success', `Estado actualizado: acceso ${roleLabel} activo.`);
+      } else {
+        onToast('info', 'Estado actualizado: sin sesión activa.');
+      }
+    } finally {
+      setRefreshingIdentity(false);
+    }
+  };
+
   const handleToggleActive = async (user: ManagedUser) => {
     setBusyUserId(user.id);
     try {
@@ -341,8 +364,8 @@ export const AccessView: React.FC<AccessViewProps> = ({
       onToast(
         res.user.active ? 'success' : 'warning',
         res.user.active
-          ? `Acceso reactivado para ${res.user.label}.`
-          : `Acceso revocado para ${res.user.label}.`
+          ? `Acceso reactivado para ${res.user.label} (con su misma sesión y clave).`
+          : `Acceso revocado temporalmente para ${res.user.label}.`
       );
     } catch (err) {
       onToast('error', extractErrorMessage(err));
@@ -494,23 +517,37 @@ export const AccessView: React.FC<AccessViewProps> = ({
                         : 'Puedes controlar equipos autorizados según las políticas activas.'
                     }`
                   : identity?.revoked
-                  ? 'Esta cuenta o clave fue revocada por un administrador Senior. Inicia sesión con una credencial válida.'
+                  ? 'Esta cuenta fue revocada temporalmente por un Senior. Cuando la reactive, tu acceso volverá automáticamente sin crear otra clave.'
                   : 'Inicia sesión con tu usuario y contraseña o usa tu clave directa para activar permisos Senior o Junior.'}
               </p>
             </div>
           </div>
 
-          {identity?.has_saved_key && (
-            <button
-              type="button"
-              disabled={validating}
-              onClick={handleClearKey}
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#1B202C] hover:bg-[#EF4444]/15 border border-[#2A3347] hover:border-[#EF4444]/35 text-[12px] font-medium text-[#C9D1D9] hover:text-[#FCA5A5] transition-colors"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Cerrar sesión</span>
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {onRefreshIdentity && (
+              <button
+                type="button"
+                disabled={refreshingIdentity || validating}
+                onClick={handleManualRefreshIdentity}
+                title="Comprobar estado de permisos ahora"
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#1B202C] hover:bg-[#232A3B] border border-[#2A3347] text-[12px] font-medium text-[#C9D1D9] hover:text-white transition-colors disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingIdentity ? 'animate-spin' : ''}`} />
+                <span>Actualizar</span>
+              </button>
+            )}
+            {identity?.has_saved_key && (
+              <button
+                type="button"
+                disabled={validating}
+                onClick={handleClearKey}
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#1B202C] hover:bg-[#EF4444]/15 border border-[#2A3347] hover:border-[#EF4444]/35 text-[12px] font-medium text-[#C9D1D9] hover:text-[#FCA5A5] transition-colors"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Cerrar sesión</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Selector de modo de acceso (Usuario y contraseña / Clave directa) */}

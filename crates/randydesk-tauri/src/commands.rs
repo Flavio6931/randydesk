@@ -22,7 +22,6 @@ use crate::session::{
 };
 use crate::state::AppState;
 use crate::updater::UpdateStateDto;
-use arboard::Clipboard;
 use randydesk_host::chat::ChatEntry;
 use randydesk_proto::{
     normalize_relay_ws_url, CodecKind, InputEvent, StreamSettings, DEFAULT_RELAY_URL,
@@ -102,12 +101,10 @@ pub fn get_host_info(state: State<'_, AppState>) -> Result<HostInfoDto, String> 
     Ok(host.snapshot())
 }
 
-/// Copia texto al portapapeles local de Windows.
+/// Copia texto al portapapeles local de Windows de forma serializada y segura entre hilos.
 #[tauri::command]
 pub fn copy_text(text: String) -> Result<(), String> {
-    let mut cb = Clipboard::new().map_err(|e| format!("No se pudo abrir el portapapeles: {e}"))?;
-    cb.set_text(text)
-        .map_err(|e| format!("No se pudo copiar al portapapeles: {e}"))
+    randydesk_host::clipboard::set_text_checked(&text)
 }
 
 /// Configura o limpia la contraseña opcional (PIN) del equipo local.

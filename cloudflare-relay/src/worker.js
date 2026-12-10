@@ -762,9 +762,8 @@ export class AccessControlDO extends DurableObject {
       nextActive,
       id,
     );
-    if (nextActive === 0) {
-      this.ctx.storage.sql.exec("DELETE FROM sessions WHERE user_id = ?", id);
-    }
+    // Conservamos `sessions` al revocar (`active = 0`): `verifyKeyHash` bloquea al instante con
+    // `revoked: true` y, al reactivar (`active = 1`), el operador recupera su sesión sin nueva clave.
     return {
       id: String(cur.id),
       label: nextLabel,
@@ -1578,11 +1577,11 @@ export default {
           headers: { "Retry-After": "60" },
         });
       }
-      const identity = await resolveAccessIdentity(request, env);
+      const identity = await resolveAccessIdentity(request, env, { bypassCache: true });
       if (identity.policy.require_client_auth) {
         if (identity.revoked) {
           return rejectWebSocketWithError(
-            "Tu clave de acceso fue revocada por un Senior. Solicita una nueva clave.",
+            "Tu acceso fue revocado temporalmente por un Senior. Espera a que lo reactive o solicita una nueva clave.",
           );
         }
         if (
