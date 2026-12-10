@@ -610,3 +610,15 @@
   - `cargo test --workspace`: **160/160 passed** (0 failed: 28 `randydesk-client`, 59 unit + 3 `quic_loopback` `randydesk-host`, 19 `randydesk-proto`, 2 `relay_e2e` `randydesk-relay`, 49 `randydesk-tauri`).
   - `cargo build -p randydesk-tauri --release`: OK (`RandyDesk.exe`, `20.67 MB`, `21,671,424` bytes, SHA-256 `55ae0d82e23b77749ba4ef0779afa721287c8569668798879d2253a87dcec572`, `RandyDesk.exe.sha256` UTF-8 sin BOM verificado 100%).
 - **Próximos pasos:** Actualizar ambos equipos a `v1.0.17` vía auto-actualizador rápido y validar en vivo sincronización de `Bloq Mayús`, Portapapeles Universal (`Ctrl+C`/`Ctrl+V` de texto, imágenes y archivos `CF_HDROP`) y Chat en vivo en modo embebido y bajo servicio `SYSTEM`.
+
+## 2026-12-10 — `v1.0.18`: Portapapeles Privado Bajo Demanda (`Ctrl+V`/`Shift+Insert`) y Capturas Siempre Locales
+- **Resumen técnico:**
+  - **Portapapeles saliente bajo demanda (`crates/randydesk-tauri/src/{session.rs,relay_session.rs,commands.rs}`):** se eliminó la tarea de sondeo saliente cada `250 ms` (`watcher_task`) reemplazando `spawn_clipboard_tasks` por `spawn_clipboard_applier` (solo aplica contenido recibido desde el remoto → local con anti-eco atómico). El portapapeles local (tokens, contraseñas, texto, imágenes o `CF_HDROP`) ya nunca se escribe en el equipo remoto en segundo plano y se envía en orden estrictamente FIFO únicamente al pulsar `Ctrl+V` o `Shift+Insert` dentro de la sesión remota (o mediante `Acciones → Enviar portapapeles`). Se añadió `initial_paste_sync_pending` para permitir pegar lo copiado justo antes de conectar en el primer `Ctrl+V`/`Shift+Insert` (limpiándose automáticamente ante `Ctrl+C`/`Ctrl+X` remoto o al recibir datos remotos).
+  - **Atajos de captura siempre locales (`crates/randydesk-tauri/src/{win_hook.rs,commands.rs}`):** se excluyó `Impr Pant` (`VK_SNAPSHOT = 0x2C`, solo o con `Alt`/`Win`) de `should_intercept_system_key` y de `send_key_event`; se detectó `Win + Shift + S` (`is_local_screenshot_shortcut`) liberando `Win`/`Shift` remotos y suprimiendo `'S'` al bajar (`LRESULT(1)`) para no escribir `'S'` ni disparar recortes en el remoto.
+  - **Versión:** `Cargo.toml` subido de `1.0.17` → `1.0.18` (100% compatible con protocolo v9 / `v1.0.17`).
+- **Verificación ejecutada:**
+  - `npm run build` (`apps/randydesk-ui/`): OK (`1.83s`, 1598 módulos).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings.
+  - `cargo test --workspace`: **162/162 passed** (`randydesk-client`: 28, `randydesk-host`: 59 + 3 `quic_loopback`, `randydesk-proto`: 19, `relay_e2e`: 2, `randydesk-tauri`: 51).
+  - `cargo build -p randydesk-tauri --release`: OK (`21,679,104` bytes / `20.67 MB`, SHA-256 `7c9b8e2cf2ca092b0316e142b7f754da65cfd8c5bd23d4c4d09ebf2ff3351709`, manifiesto `RandyDesk.exe.sha256` UTF-8 sin BOM `80` bytes).
+- **Próximos pasos:** Validar en vivo en ambos equipos actualizados a `v1.0.18` que copiar tokens o tomar capturas locales nunca toque el portapapeles ni dispare teclas en el remoto, y que `Ctrl+V` / `Shift+Insert` pegue texto, fotos y archivos al vuelo.

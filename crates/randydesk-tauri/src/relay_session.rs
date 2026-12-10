@@ -7,8 +7,8 @@ use crate::session::{
     cursor_kind_to_css, discover_client_stun, handle_video_frame, is_clipboard_text_within_limit,
     legacy_lock_release_for_version, lock_key_input_for_version, lock_states_input_if_supported,
     probe_direct_quic, punch_and_connect_quic, record_recent_host, sanitize_upload_remote_dir,
-    spawn_clipboard_tasks, ConnectRequest, IncomingClipboard, SessionClipboardCaps,
-    SessionClipboardSync, SessionCmd, SessionExit, SharedLockStates, SharedSessionState,
+    spawn_clipboard_applier, ConnectRequest, IncomingClipboard, SessionClipboardSync, SessionCmd,
+    SessionExit, SharedLockStates, SharedSessionState,
 };
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -48,7 +48,6 @@ pub async fn run_relay_session(
     relay_url: &str,
     target_id: &str,
     req: &mut ConnectRequest,
-    cmd_tx_weak: mpsc::WeakSender<SessionCmd>,
     cmd_rx: &mut mpsc::Receiver<SessionCmd>,
     shared: &Arc<Mutex<SharedSessionState>>,
     on_frame: &Channel<InvokeResponseBody>,
@@ -235,15 +234,8 @@ pub async fn run_relay_session(
     }
     info!("Sesión Relay E2E autenticada con ID {target_id}");
 
-    let (clip_in_tx, _clip_tasks) = spawn_clipboard_tasks(
-        Arc::clone(clipboard),
-        cmd_tx_weak,
-        SessionClipboardCaps {
-            host_version,
-            max_text_bytes: MAX_CLIPBOARD_TEXT_RELAY_BYTES,
-            max_image_bytes: MAX_CLIPBOARD_IMAGE_RELAY_BYTES,
-        },
-    );
+    let (clip_in_tx, _clip_tasks) =
+        spawn_clipboard_applier(Arc::clone(clipboard), MAX_CLIPBOARD_TEXT_RELAY_BYTES);
 
     let mut frame_decoder = FrameDecoder::new();
     let tracker = shared

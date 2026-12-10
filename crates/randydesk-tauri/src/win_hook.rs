@@ -23,6 +23,8 @@ const MODIFIER_VKS: &[u16] = &[0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
 const VK_PACKET_U16: u16 = 0x00E7;
 const VK_CAPITAL_U16: u16 = 0x0014;
 const VK_NUMLOCK_U16: u16 = 0x0090;
+const VK_SNAPSHOT_U16: u16 = 0x002C;
+const VK_S_U16: u16 = 0x0053;
 const VK_LWIN_U16: u16 = 0x005B;
 const VK_RWIN_U16: u16 = 0x005C;
 
@@ -330,8 +332,17 @@ fn release_modifiers(tx: &mpsc::Sender<SessionCmd>) {
     }
 }
 
+/// Detecta atajos locales de captura de pantalla (`Impr Pant` o `Win+Shift+S`) que nunca deben enviarse al remoto.
+pub(crate) fn is_local_screenshot_shortcut(
+    vk: u16,
+    win_was_down: bool,
+    shift_down: bool,
+) -> bool {
+    vk == VK_SNAPSHOT_U16 || (win_was_down && shift_down && vk == VK_S_U16)
+}
+
 /// Decide si una pulsación corresponde a un atajo de sistema (`Win`, `Win+*`, `Alt+Tab`, `Alt+Shift+Tab`,
-/// `Alt+Esc`, `Ctrl+Esc`, `PrintScreen`). Devuelve `(interceptar, nuevo_estado_win_down)`.
+/// `Alt+Esc`, `Ctrl+Esc`). Excluye `Impr Pant` para mantener siempre las capturas de pantalla locales.
 pub(crate) fn should_intercept_system_key(
     vk: u16,
     down: bool,
@@ -340,8 +351,8 @@ pub(crate) fn should_intercept_system_key(
     ctrl_down: bool,
 ) -> (bool, bool) {
     match vk {
+        VK_SNAPSHOT_U16 => (false, win_was_down),
         0x5B | 0x5C => (true, down),
-        0x2C => (true, win_was_down),
         0x09 if alt_down => (true, win_was_down),
         0x1B if alt_down || ctrl_down => (true, win_was_down),
         _ if win_was_down => (true, win_was_down),
@@ -453,6 +464,19 @@ unsafe extern "system" fn low_level_kb_proc(
                         let win_was_down = state.win_down.load(Ordering::Relaxed);
                         let alt_down = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
                         let ctrl_down = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+                        let shift_down = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
+                        if is_local_screenshot_shortcut(vk, win_was_down, shift_down) {
+                            if win_was_down {
+                                state.win_down.store(false, Ordering::Relaxed);
+                                release_modifiers(tx);
+                            }
+                            // En Win+Shift+S con Win bloqueado localmente, suprimimos la 'S' al bajar para evitar
+                            // escribir una 'S' suelta en el remoto; Impr Pant pasa libremente a Windows local.
+                            if vk == VK_S_U16 && down {
+                                return LRESULT(1);
+                            }
+                            return CallNextHookEx(None, n_code, w_param, l_param);
+                        }
                         let (hit, new_win_down) = should_intercept_system_key(
                             vk,
                             down,
@@ -538,7 +562,7 @@ mod tests {
             (true, false)
         );
 
-        // Alt+Tab, Alt+Shift+Tab, Alt+Esc, Ctrl+Esc y PrintScreen
+        // Alt+Tab, Alt+Shift+Tab, Alt+Esc y Ctrl+Esc se envían; PrintScreen siempre permanece local.
         assert_eq!(
             should_intercept_system_key(0x09, true, false, true, false),
             (true, false)
@@ -553,8 +577,25 @@ mod tests {
         );
         assert_eq!(
             should_intercept_system_key(0x2C, true, false, false, false),
-            (true, false)
+            (false, false)
         );
+        assert_eq!(
+            should_intercept_system_key(0x2C, true, true, false, false),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn keeps_local_screenshot_shortcuts_out_of_remote_session() {
+        // PrintScreen (solo, con Alt o con Win) y Win+Shift+S jamás se reenvían al remoto.
+        assert!(is_local_screenshot_shortcut(0x2C, false, false));
+        assert!(is_local_screenshot_shortcut(0x2C, true, false));
+        assert!(is_local_screenshot_shortcut(0x53, true, true));
+
+        // Win+S (sin Shift) o Shift+S (sin Win) o Win+R siguen funcionando normalmente.
+        assert!(!is_local_screenshot_shortcut(0x53, true, false));
+        assert!(!is_local_screenshot_shortcut(0x53, false, true));
+        assert!(!is_local_screenshot_shortcut(0x52, true, true));
     }
 
     #[test]

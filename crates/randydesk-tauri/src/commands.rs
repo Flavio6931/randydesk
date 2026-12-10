@@ -859,13 +859,27 @@ fn is_lock_key_code(code: &str) -> bool {
     matches!(code, "CapsLock" | "NumLock" | "ScrollLock")
 }
 
+/// Teclas que siempre deben permanecer locales en el equipo del técnico (nunca inyectarse en el remoto).
+fn is_local_only_key_code(code: &str) -> bool {
+    code == "PrintScreen"
+}
+
 fn is_ctrl_only_modifiers(ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
     ctrl && !alt && !shift && !win
 }
 
-fn is_ctrl_only_pressed() -> bool {
+fn is_shift_only_modifiers(ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
+    shift && !ctrl && !alt && !win
+}
+
+/// Determina si la combinación actual corresponde a pegar (`Ctrl+V` o `Shift+Insert`).
+fn is_paste_shortcut(code: &str, ctrl_only: bool, shift_only: bool) -> bool {
+    (ctrl_only && code == "KeyV") || (shift_only && code == "Insert")
+}
+
+fn read_modifier_flags() -> (bool, bool, bool, bool) {
     let is_down = |vk: i32| unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
-    is_ctrl_only_modifiers(
+    (
         is_down(0x11),
         is_down(0x12),
         is_down(0x10),
@@ -943,6 +957,10 @@ pub fn send_key_event(
     key: String,
     down: bool,
 ) -> Result<(), String> {
+    if is_local_only_key_code(&code) {
+        return Ok(());
+    }
+
     if is_lock_key_code(&code) {
         let fallback_key = map_dom_key_event(&code, &key, down);
         return state
@@ -950,7 +968,7 @@ pub fn send_key_event(
             .send_lock_key_event(&session_id, down, fallback_key);
     }
 
-    if !down && code == "KeyV" {
+    if !down && matches!(code.as_str(), "KeyV" | "Insert") {
         if let Some(clip) = state.sessions.clipboard_sync(&session_id) {
             if let Ok(mut cb) = clip.lock_state() {
                 if let Some(at) = cb.suppressed_paste_at.take() {
@@ -966,19 +984,21 @@ pub fn send_key_event(
         // Sincroniza Bloq Mayús/Num/Despl FIFO antes de la tecla si cambió fuera de RandyDesk.
         state.sessions.sync_lock_states(&session_id, false);
 
-        let ctrl_only = is_ctrl_only_pressed();
+        let (ctrl, alt, shift, win) = read_modifier_flags();
+        let ctrl_only = is_ctrl_only_modifiers(ctrl, alt, shift, win);
+        let shift_only = is_shift_only_modifiers(ctrl, alt, shift, win);
         if ctrl_only && matches!(code.as_str(), "KeyC" | "KeyX") {
             if let Some(clip) = state.sessions.clipboard_sync(&session_id) {
                 if let Ok(mut cb) = clip.lock_state() {
                     cb.mark_remote_copy_intent();
                 }
             }
-        } else if ctrl_only && code == "KeyV" {
+        } else if is_paste_shortcut(&code, ctrl_only, shift_only) {
             if let Some(clip) = state.sessions.clipboard_sync(&session_id) {
                 let caps = state.sessions.session_protocol_caps(&session_id);
                 if let Ok(tx) = state.sessions.cmd_sender(&session_id) {
-                    // Serializado bajo `poll_lock`: espera cualquier captura/codificación del
-                    // vigilante de 250 ms y encola texto/imagen en `cmd_tx` estrictamente FIFO antes de `KeyV`.
+                    // Portapapeles privado bajo demanda: envía texto/imagen local en orden FIFO
+                    // exclusivamente al pulsar Ctrl+V / Shift+Insert dentro de la sesión remota.
                     clip.poll_and_enqueue(&tx, caps);
                 }
 
@@ -1277,7 +1297,8 @@ pub fn clear_host_chat(state: State<'_, AppState>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        dom_wheel_to_win32, format_paste_start_notice, is_ctrl_only_modifiers, is_lock_key_code,
+        dom_wheel_to_win32, format_paste_start_notice, is_ctrl_only_modifiers,
+        is_local_only_key_code, is_lock_key_code, is_paste_shortcut, is_shift_only_modifiers,
         resolve_drop_target_dir,
     };
     use std::path::PathBuf;
@@ -1330,6 +1351,17 @@ mod tests {
         assert!(!is_ctrl_only_modifiers(true, true, false, false));
         assert!(!is_ctrl_only_modifiers(true, false, true, false));
         assert!(!is_ctrl_only_modifiers(true, false, false, true));
+
+        // Shift+Insert y Ctrl+V activan pegado bajo demanda; PrintScreen siempre queda local.
+        assert!(is_shift_only_modifiers(false, false, true, false));
+        assert!(!is_shift_only_modifiers(true, false, true, false));
+        assert!(is_paste_shortcut("KeyV", true, false));
+        assert!(is_paste_shortcut("Insert", false, true));
+        assert!(!is_paste_shortcut("KeyV", false, true));
+        assert!(!is_paste_shortcut("Insert", true, false));
+        assert!(!is_paste_shortcut("KeyC", true, false));
+        assert!(is_local_only_key_code("PrintScreen"));
+        assert!(!is_local_only_key_code("KeyS"));
     }
 
     #[test]

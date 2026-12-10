@@ -14,8 +14,9 @@ use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
 use randydesk_host::chat::{now_unix_secs, sanitize_chat_text, MAX_CHAT_HISTORY};
 use randydesk_host::clipboard::{
     decode_clipboard_image, encode_clipboard_image, get_image_rgba, get_text, hash_image,
-    set_image_rgba, set_text, ClipboardChange, ClipboardWatcher, MAX_CLIPBOARD_IMAGE_LAN_BYTES,
-    MAX_CLIPBOARD_IMAGE_RELAY_BYTES, MAX_CLIPBOARD_TEXT_BYTES, MAX_CLIPBOARD_TEXT_RELAY_BYTES,
+    read_clipboard_files, set_image_rgba, set_text, ClipboardChange, ClipboardWatcher,
+    MAX_CLIPBOARD_IMAGE_LAN_BYTES, MAX_CLIPBOARD_IMAGE_RELAY_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
+    MAX_CLIPBOARD_TEXT_RELAY_BYTES,
 };
 use randydesk_host::input::read_local_lock_states;
 use randydesk_host::service::tune_udp_socket_buffers;
@@ -82,12 +83,15 @@ pub(crate) fn is_clipboard_text_within_limit(text: &str, max_text_bytes: usize) 
     !text.is_empty() && text.len() <= max_text_bytes
 }
 
-/// Estado compartido del portapapeles universal de una sesión (vigilante 250 ms + flush pre-`Ctrl+V`).
+/// Estado compartido del portapapeles privado de una sesión (envío bajo demanda al pulsar `Ctrl+V`/`Shift+Insert`).
 pub struct ClientClipboardState {
     pub watcher: ClipboardWatcher,
     pub local_clipboard_is_newest: bool,
     pub pending_local_files: Vec<PathBuf>,
     pub suppressed_paste_at: Option<Instant>,
+    /// Permite enviar en el primer `Ctrl+V`/`Shift+Insert` lo que el usuario ya había copiado antes de conectar
+    /// sin empujar nada en segundo plano ni al abrir la sesión.
+    pub initial_paste_sync_pending: bool,
 }
 
 impl Default for ClientClipboardState {
@@ -97,13 +101,14 @@ impl Default for ClientClipboardState {
 }
 
 impl ClientClipboardState {
-    /// Inicializa el vigilante sincronizado con el portapapeles actual sin emitir contenido viejo.
+    /// Inicializa el estado sincronizado con el portapapeles actual sin enviar contenido en segundo plano.
     pub fn new() -> Self {
         Self {
             watcher: ClipboardWatcher::with_max_text_bytes(MAX_CLIPBOARD_TEXT_RELAY_BYTES),
             local_clipboard_is_newest: false,
             pending_local_files: Vec::new(),
             suppressed_paste_at: None,
+            initial_paste_sync_pending: true,
         }
     }
 
@@ -112,6 +117,7 @@ impl ClientClipboardState {
         self.local_clipboard_is_newest = false;
         self.pending_local_files.clear();
         self.suppressed_paste_at = None;
+        self.initial_paste_sync_pending = false;
     }
 
     /// Marca texto recibido desde el equipo remoto para neutralizar bucles eco y limpiar archivos pendientes.
@@ -119,6 +125,7 @@ impl ClientClipboardState {
         self.watcher.mark_applied(text);
         self.local_clipboard_is_newest = false;
         self.pending_local_files.clear();
+        self.initial_paste_sync_pending = false;
     }
 
     /// Marca una imagen recibida desde el equipo remoto para neutralizar ecos del historial de Windows.
@@ -126,10 +133,11 @@ impl ClientClipboardState {
         self.watcher.mark_applied_image_hash(image_hash);
         self.local_clipboard_is_newest = false;
         self.pending_local_files.clear();
+        self.initial_paste_sync_pending = false;
     }
 }
 
-/// Coordina sondeo serializado (vigilante 250 ms vs `Ctrl+V`) y aplicación atómica anti-eco por sesión.
+/// Coordina envío bajo demanda en `Ctrl+V`/`Shift+Insert` y aplicación atómica anti-eco de portapapeles remoto.
 /// Orden estricto de bloqueos: adquirir siempre `poll_lock` antes que `state` (nunca a la inversa).
 pub struct SessionClipboardSync {
     poll_lock: Mutex<()>,
@@ -165,8 +173,8 @@ impl SessionClipboardSync {
         }
     }
 
-    /// Sondea cambios locales, comprime si corresponde y los encola en `cmd_tx` bajo `poll_lock`,
-    /// garantizando orden estrictamente FIFO respecto a cualquier `KeyV` posterior.
+    /// Sondea el portapapeles local bajo demanda (al pulsar `Ctrl+V`/`Shift+Insert`), comprime si corresponde
+    /// y lo encola en `cmd_tx` bajo `poll_lock` garantizando orden estrictamente FIFO antes de pegar.
     pub fn poll_and_enqueue(&self, cmd_tx: &mpsc::Sender<SessionCmd>, caps: SessionClipboardCaps) {
         let Ok(_poll_guard) = self.poll_lock.lock() else {
             return;
@@ -182,23 +190,51 @@ impl SessionClipboardSync {
                 return;
             };
             cb.watcher.set_max_text_bytes(caps.max_text_bytes);
-            match cb.watcher.poll_change_rich(true) {
-                Some(ClipboardChange::Files(paths)) => {
-                    cb.pending_local_files = paths;
+            if let Some(change) = cb.watcher.poll_change_rich(true) {
+                cb.initial_paste_sync_pending = false;
+                match change {
+                    ClipboardChange::Files(paths) => {
+                        cb.pending_local_files = paths;
+                        cb.local_clipboard_is_newest = true;
+                        None
+                    }
+                    ClipboardChange::Text(text) => {
+                        cb.pending_local_files.clear();
+                        cb.local_clipboard_is_newest = true;
+                        Some(PendingOutbound::Text(text))
+                    }
+                    ClipboardChange::Image(raw) => {
+                        cb.pending_local_files.clear();
+                        cb.local_clipboard_is_newest = true;
+                        Some(PendingOutbound::Image(raw))
+                    }
+                }
+            } else if cb.initial_paste_sync_pending {
+                cb.initial_paste_sync_pending = false;
+                let files = read_clipboard_files();
+                if !files.is_empty() {
+                    cb.pending_local_files = files;
                     cb.local_clipboard_is_newest = true;
                     None
+                } else {
+                    let text = get_text();
+                    if !text.is_empty() {
+                        cb.pending_local_files.clear();
+                        cb.local_clipboard_is_newest = true;
+                        cb.watcher.mark_applied(&text);
+                        Some(PendingOutbound::Text(text))
+                    } else if let Some(raw) = get_image_rgba() {
+                        let hash = hash_image(raw.width, raw.height, &raw.rgba);
+                        cb.pending_local_files.clear();
+                        cb.local_clipboard_is_newest = true;
+                        cb.watcher.mark_applied_image_hash(hash);
+                        Some(PendingOutbound::Image(raw))
+                    } else {
+                        None
+                    }
                 }
-                Some(ClipboardChange::Text(text)) => {
-                    cb.pending_local_files.clear();
-                    cb.local_clipboard_is_newest = true;
-                    Some(PendingOutbound::Text(text))
-                }
-                Some(ClipboardChange::Image(raw)) => {
-                    cb.pending_local_files.clear();
-                    cb.local_clipboard_is_newest = true;
-                    Some(PendingOutbound::Image(raw))
-                }
-                None => None,
+            } else {
+                None
             }
         };
 
@@ -474,7 +510,6 @@ impl SessionManager {
         let clipboard = Arc::new(SessionClipboardSync::new());
 
         let address = req.original_address.clone();
-        let cmd_tx_weak = cmd_tx.downgrade();
         let shared_task = Arc::clone(&shared);
         let audio_task = Arc::clone(&audio_player);
         let passthrough_task = Arc::clone(&h264_passthrough);
@@ -483,7 +518,6 @@ impl SessionManager {
         let task = self.rt_handle.spawn(async move {
             session_supervisor(
                 req,
-                cmd_tx_weak,
                 cmd_rx,
                 &shared_task,
                 &on_frame,
@@ -1018,32 +1052,13 @@ pub(crate) fn legacy_lock_release_for_version(
     }
 }
 
-/// Lanza las tareas en segundo plano de vigilancia de portapapeles (`250 ms` hacia `cmd_tx` FIFO)
-/// y aplicación atómica anti-eco de texto/imágenes recibidos desde el host remoto.
-pub(crate) fn spawn_clipboard_tasks(
+/// Lanza únicamente la tarea de aplicación atómica anti-eco para contenido recibido desde el host remoto.
+/// No ejecuta vigilancia saliente en segundo plano: tu portapapeles local solo se envía al pulsar `Ctrl+V`/`Shift+Insert`.
+pub(crate) fn spawn_clipboard_applier(
     clipboard: Arc<SessionClipboardSync>,
-    cmd_tx_weak: mpsc::WeakSender<SessionCmd>,
-    caps: SessionClipboardCaps,
+    max_text_bytes: usize,
 ) -> (mpsc::Sender<IncomingClipboard>, AbortOnDrop) {
-    clipboard.set_transport_text_limit(caps.max_text_bytes);
-
-    let clip_watch = Arc::clone(&clipboard);
-    let watcher_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(250));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            let Some(tx) = cmd_tx_weak.upgrade() else {
-                break;
-            };
-            let c = Arc::clone(&clip_watch);
-            let _ = tokio::task::spawn_blocking(move || {
-                c.poll_and_enqueue(&tx, caps);
-            })
-            .await;
-        }
-    });
+    clipboard.set_transport_text_limit(max_text_bytes);
 
     let (in_tx, mut in_rx) = mpsc::channel::<IncomingClipboard>(8);
     let clip_apply = Arc::clone(&clipboard);
@@ -1073,7 +1088,7 @@ pub(crate) fn spawn_clipboard_tasks(
         }
     });
 
-    (in_tx, AbortOnDrop(vec![watcher_task, applier_task]))
+    (in_tx, AbortOnDrop(vec![applier_task]))
 }
 
 pub(crate) fn record_recent_host(
@@ -1289,7 +1304,6 @@ const DIRECT_HEALTHY_RESET_SECS: u64 = 120;
 #[allow(clippy::too_many_arguments)]
 async fn session_supervisor(
     mut req: ConnectRequest,
-    cmd_tx_weak: mpsc::WeakSender<SessionCmd>,
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
     shared: &Arc<Mutex<SharedSessionState>>,
     on_frame: &Channel<InvokeResponseBody>,
@@ -1321,7 +1335,6 @@ async fn session_supervisor(
 
         let res = run_single_session(
             &mut req,
-            cmd_tx_weak.clone(),
             &mut cmd_rx,
             shared,
             on_frame,
@@ -1646,7 +1659,6 @@ pub(crate) async fn punch_and_connect_quic(
 #[allow(clippy::too_many_arguments)]
 async fn run_single_session(
     req: &mut ConnectRequest,
-    cmd_tx_weak: mpsc::WeakSender<SessionCmd>,
     cmd_rx: &mut mpsc::Receiver<SessionCmd>,
     shared: &Arc<Mutex<SharedSessionState>>,
     on_frame: &Channel<InvokeResponseBody>,
@@ -1669,7 +1681,6 @@ async fn run_single_session(
             &relay_url,
             &target_id,
             req,
-            cmd_tx_weak,
             cmd_rx,
             shared,
             on_frame,
@@ -1888,15 +1899,8 @@ async fn run_single_session(
     }
     info!("Sesión QUIC autenticada con {}", req.address);
 
-    let (clip_in_tx, _clip_tasks) = spawn_clipboard_tasks(
-        clipboard,
-        cmd_tx_weak,
-        SessionClipboardCaps {
-            host_version,
-            max_text_bytes: MAX_CLIPBOARD_TEXT_BYTES,
-            max_image_bytes: MAX_CLIPBOARD_IMAGE_LAN_BYTES,
-        },
-    );
+    let (clip_in_tx, _clip_tasks) =
+        spawn_clipboard_applier(clipboard, MAX_CLIPBOARD_TEXT_BYTES);
 
     let mut ctrl_reader = FramedReader::new(ctrl_recv);
     let mut video_reader = FramedReader::new(video_recv);
@@ -2379,22 +2383,44 @@ mod tests {
             local_clipboard_is_newest: true,
             pending_local_files: vec![PathBuf::from(r"C:\demo.txt")],
             suppressed_paste_at: None,
+            initial_paste_sync_pending: true,
         };
         cb.mark_remote_copy_intent();
         assert!(!cb.local_clipboard_is_newest);
         assert!(cb.pending_local_files.is_empty());
+        assert!(!cb.initial_paste_sync_pending);
 
         cb.local_clipboard_is_newest = true;
+        cb.initial_paste_sync_pending = true;
         cb.pending_local_files.push(PathBuf::from(r"C:\a.png"));
         cb.mark_remote_text_applied("texto remoto");
         assert!(!cb.local_clipboard_is_newest);
         assert!(cb.pending_local_files.is_empty());
+        assert!(!cb.initial_paste_sync_pending);
 
         cb.local_clipboard_is_newest = true;
+        cb.initial_paste_sync_pending = true;
         cb.pending_local_files.push(PathBuf::from(r"C:\b.png"));
         cb.mark_remote_image_applied(0x1234_5678);
         assert!(!cb.local_clipboard_is_newest);
         assert!(cb.pending_local_files.is_empty());
+        assert!(!cb.initial_paste_sync_pending);
+    }
+
+    #[test]
+    fn clipboard_applier_runs_without_background_outbound_watcher() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let sync = Arc::new(SessionClipboardSync::new());
+            let (_in_tx, guard) =
+                spawn_clipboard_applier(Arc::clone(&sync), MAX_CLIPBOARD_TEXT_RELAY_BYTES);
+            // Solo existe la tarea receptora (remoto -> local); nunca un vigilante saliente en segundo plano.
+            assert_eq!(guard.0.len(), 1);
+            assert!(sync.lock_state().expect("state").initial_paste_sync_pending);
+        });
     }
 
     #[test]
@@ -2421,6 +2447,8 @@ mod tests {
     #[test]
     fn clipboard_poll_lock_serializes_inflight_sync_fifo_before_ctrl_v() {
         let sync = Arc::new(SessionClipboardSync::new());
+        // Simula sesión ya inicializada (sin sincronización inicial pendiente del portapapeles real del SO).
+        sync.lock_state().expect("state").initial_paste_sync_pending = false;
         let (tx, mut rx) = mpsc::channel::<SessionCmd>(16);
 
         // Simula al vigilante 250 ms manteniendo `poll_lock` mientras codifica y encola ClipboardSet.
