@@ -12,10 +12,12 @@ use crate::file_transfer::{
 use anyhow::{anyhow, Context, Result};
 use arboard::Clipboard;
 use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
+use randydesk_host::service::tune_udp_socket_buffers;
 use randydesk_proto::{
     compute_proof, discover_public_addr_sync, is_private_or_cgnat, parse_numeric_id, read_msg,
     write_msg, ClientMsg, CodecKind, CursorKind, FramedReader, HostMsg, InputEvent, MonitorInfo,
-    StreamSettings, MIN_PROTOCOL_VERSION, P2P_PUNCH_MAGIC, PROTOCOL_VERSION,
+    StreamSettings, FILE_CHUNK_SIZE, FILE_CHUNK_SIZE_DIRECT, MIN_PROTOCOL_VERSION,
+    P2P_PUNCH_MAGIC, PROTOCOL_VERSION,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -80,6 +82,7 @@ pub enum SessionCmd {
         remote_dir: String,
         reply: oneshot::Sender<Result<String, String>>,
     },
+    CancelFileTransfer(u64),
     Disconnect,
 }
 
@@ -383,6 +386,13 @@ impl SessionManager {
         tx.try_send(SessionCmd::RequestRemoteInstall).map_err(|_| {
             "No se pudo enviar la solicitud de instalación a la sesión activa".to_string()
         })
+    }
+
+    /// Cancela una transferencia de archivo activa o pendiente dentro de la sesión remota.
+    pub fn cancel_file_transfer(&self, session_id: &str, transfer_id: u64) -> Result<(), String> {
+        let tx = self.cmd_sender(session_id)?;
+        tx.try_send(SessionCmd::CancelFileTransfer(transfer_id))
+            .map_err(|_| "No se pudo enviar la cancelación a la sesión activa".to_string())
     }
 
     /// Ejecuta una acción especial remota (`sas`, `lock`, `taskmgr`, `win`, `keyframe`, `clipboard_*`).
@@ -925,8 +935,11 @@ fn build_quic_client_config(
     let mut transport = TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     transport.max_idle_timeout(Some(VarInt::from_u32(60_000).into()));
-    transport.receive_window(VarInt::from_u32(8 * 1024 * 1024));
-    transport.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
+    transport.receive_window(VarInt::from_u32(32 * 1024 * 1024));
+    transport.stream_receive_window(VarInt::from_u32(16 * 1024 * 1024));
+    transport.send_window(32 * 1024 * 1024);
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
     client_cfg.transport_config(Arc::new(transport));
     Ok(client_cfg)
 }
@@ -980,6 +993,7 @@ pub(crate) async fn probe_direct_quic(
 pub(crate) async fn discover_client_stun() -> Option<(std::net::UdpSocket, SocketAddr)> {
     tokio::task::spawn_blocking(|| {
         let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        tune_udp_socket_buffers(&sock);
         let pub_addr = discover_public_addr_sync(&sock, Duration::from_millis(350))?;
         Some((sock, pub_addr))
     })
@@ -1097,7 +1111,14 @@ async fn run_single_session(
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
         };
-        Endpoint::client(bind_addr)?
+        let sock = std::net::UdpSocket::bind(bind_addr)?;
+        tune_udp_socket_buffers(&sock);
+        Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            sock,
+            Arc::new(quinn::TokioRuntime),
+        )?
     };
     endpoint.set_default_client_config(client_cfg);
 
@@ -1119,6 +1140,7 @@ async fn run_single_session(
     }
 
     let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
+    let _ = ctrl_send.set_priority(10);
     write_msg(
         &mut ctrl_send,
         &ClientMsg::Hello {
@@ -1127,23 +1149,24 @@ async fn run_single_session(
     )
     .await?;
 
-    let (host_name, width, height, nonce) = match read_msg::<_, HostMsg>(&mut ctrl_recv).await? {
-        HostMsg::AuthChallenge {
-            version,
-            nonce,
-            host_name,
-            width,
-            height,
-        } => {
-            if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) {
-                return Ok(SessionExit::AuthFailed(format!(
-                    "Versión incompatible del host: {version}"
-                )));
+    let (host_version, host_name, width, height, nonce) =
+        match read_msg::<_, HostMsg>(&mut ctrl_recv).await? {
+            HostMsg::AuthChallenge {
+                version,
+                nonce,
+                host_name,
+                width,
+                height,
+            } => {
+                if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) {
+                    return Ok(SessionExit::AuthFailed(format!(
+                        "Versión incompatible del host: {version}"
+                    )));
+                }
+                (version, host_name, width, height, nonce)
             }
-            (host_name, width, height, nonce)
-        }
-        other => return Err(anyhow!("respuesta inesperada al Hello: {other:?}")),
-    };
+            other => return Err(anyhow!("respuesta inesperada al Hello: {other:?}")),
+        };
 
     let proof = compute_proof(&nonce, &req.password);
     write_msg(&mut ctrl_send, &ClientMsg::AuthResponse { proof }).await?;
@@ -1180,6 +1203,59 @@ async fn run_single_session(
         .await
         .context("el host no abrió stream de video")?;
 
+    let use_dedicated_file_stream = host_version >= 7;
+    let upload_chunk_size = if use_dedicated_file_stream {
+        FILE_CHUNK_SIZE_DIRECT
+    } else {
+        FILE_CHUNK_SIZE
+    };
+
+    let (xfer_tx, mut legacy_xfer_rx, file_ctrl_tx, mut file_in_rx, _file_tasks) =
+        if use_dedicated_file_stream {
+            let (mut file_send, file_recv) = conn
+                .accept_bi()
+                .await
+                .context("el host no abrió stream de archivos")?;
+            let _ = file_send.set_priority(-10);
+
+            let (xfer_tx, mut xfer_rx) = mpsc::channel::<ClientMsg>(16);
+            let (file_ctrl_tx, mut file_ctrl_rx) = mpsc::channel::<ClientMsg>(64);
+            let file_writer_task = tokio::spawn(async move {
+                loop {
+                    let fmsg = tokio::select! {
+                        biased;
+                        Some(ctrl_fmsg) = file_ctrl_rx.recv() => ctrl_fmsg,
+                        Some(upload_fmsg) = xfer_rx.recv() => upload_fmsg,
+                        else => break,
+                    };
+                    if write_msg(&mut file_send, &fmsg).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let (file_in_tx, file_in_rx) = mpsc::channel::<HostMsg>(16);
+            let file_reader_task = tokio::spawn(async move {
+                let mut file_reader = FramedReader::new(file_recv);
+                while let Ok(f_host_msg) = file_reader.read_msg::<HostMsg>().await {
+                    if file_in_tx.send(f_host_msg).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            (
+                xfer_tx,
+                None,
+                Some(file_ctrl_tx),
+                Some(file_in_rx),
+                AbortOnDrop(vec![file_writer_task, file_reader_task]),
+            )
+        } else {
+            let (xfer_tx, xfer_rx) = mpsc::channel::<ClientMsg>(32);
+            (xfer_tx, Some(xfer_rx), None, None, AbortOnDrop(Vec::new()))
+        };
+
     record_recent_host(
         &req.original_address,
         &host_name,
@@ -1210,7 +1286,6 @@ async fn run_single_session(
         .map(|g| g.transfer_tracker.clone())
         .unwrap_or_default();
     let mut files = SessionFileBridge::with_tracker(tracker);
-    let (xfer_tx, mut xfer_rx) = mpsc::channel::<ClientMsg>(32);
     let mut ping_ticker = tokio::time::interval(Duration::from_secs(2));
     ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stat_window_start = Instant::now();
@@ -1272,14 +1347,37 @@ async fn run_single_session(
                     }
                     Some(SessionCmd::ListFiles { path, reply }) => {
                         let msg = files.begin_list(path, reply);
-                        write_msg(&mut ctrl_send, &msg).await?;
+                        if let Some(ref fctrl_tx) = file_ctrl_tx {
+                            let _ = fctrl_tx.send(msg).await;
+                        } else {
+                            write_msg(&mut ctrl_send, &msg).await?;
+                        }
                     }
                     Some(SessionCmd::DownloadFile { remote_path, local_dir, reply }) => {
                         let msg = files.begin_download(remote_path, local_dir, reply);
-                        write_msg(&mut ctrl_send, &msg).await?;
+                        if let Some(ref fctrl_tx) = file_ctrl_tx {
+                            let _ = fctrl_tx.send(msg).await;
+                        } else {
+                            write_msg(&mut ctrl_send, &msg).await?;
+                        }
                     }
                     Some(SessionCmd::UploadFile { local_path, remote_dir, reply }) => {
-                        files.begin_upload(local_path, remote_dir, xfer_tx.clone(), reply);
+                        files.begin_upload_with_chunk_size(
+                            local_path,
+                            remote_dir,
+                            upload_chunk_size,
+                            xfer_tx.clone(),
+                            reply,
+                        );
+                    }
+                    Some(SessionCmd::CancelFileTransfer(transfer_id)) => {
+                        if let Some(cancel_msg) = files.cancel_transfer(transfer_id) {
+                            if let Some(ref fctrl_tx) = file_ctrl_tx {
+                                let _ = fctrl_tx.send(cancel_msg).await;
+                            } else {
+                                write_msg(&mut ctrl_send, &cancel_msg).await?;
+                            }
+                        }
                     }
                     Some(SessionCmd::Disconnect) | None => {
                         let _ = write_msg(&mut ctrl_send, &ClientMsg::Disconnect).await;
@@ -1287,9 +1385,6 @@ async fn run_single_session(
                         return Ok(SessionExit::UserRequested);
                     }
                 }
-            }
-            Some(fmsg) = xfer_rx.recv() => {
-                write_msg(&mut ctrl_send, &fmsg).await?;
             }
             ctrl_msg = ctrl_reader.read_msg::<HostMsg>() => {
                 match ctrl_msg? {
@@ -1329,7 +1424,7 @@ async fn run_single_session(
                         }
                     }
                     other => {
-                        files.handle_host_msg(other);
+                        files.handle_host_msg_async(other).await;
                     }
                 }
             }
@@ -1348,11 +1443,40 @@ async fn run_single_session(
                     &mut last_counted_frame_id,
                 )?;
             }
+            legacy_fmsg = recv_opt(&mut legacy_xfer_rx) => {
+                match legacy_fmsg {
+                    Some(fmsg) => write_msg(&mut ctrl_send, &fmsg).await?,
+                    None => legacy_xfer_rx = None,
+                }
+            }
+            f_host_msg = recv_opt(&mut file_in_rx) => {
+                match f_host_msg {
+                    Some(msg) => files.handle_host_msg_async(msg).await,
+                    None => file_in_rx = None,
+                }
+            }
             _ = ping_ticker.tick() => {
                 let now_ms = session_start.elapsed().as_millis() as u64;
                 write_msg(&mut ctrl_send, &ClientMsg::Ping(now_ms)).await?;
             }
         }
+    }
+}
+
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
     }
 }
 

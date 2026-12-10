@@ -157,6 +157,7 @@ export interface FileTransferProgress {
   percent: number;
   speed_bps: number;
   status: 'active' | 'done' | 'error' | string;
+  eta_secs?: number | null;
 }
 
 export interface SessionState {

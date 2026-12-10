@@ -1017,6 +1017,16 @@ pub async fn upload_dropped_files(
     Ok(uploaded_paths)
 }
 
+/// Cancela una transferencia de archivo activa o pendiente (subida o descarga) dentro de la sesión.
+#[tauri::command]
+pub fn cancel_file_transfer(
+    state: State<'_, AppState>,
+    session_id: String,
+    transfer_id: u64,
+) -> Result<(), String> {
+    state.sessions.cancel_file_transfer(&session_id, transfer_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::dom_wheel_to_win32;

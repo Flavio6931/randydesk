@@ -333,6 +333,13 @@ pub async fn run_relay_session(
                     Some(SessionCmd::UploadFile { local_path, remote_dir, reply }) => {
                         files.begin_upload(local_path, remote_dir, xfer_tx.clone(), reply);
                     }
+                    Some(SessionCmd::CancelFileTransfer(transfer_id)) => {
+                        if let Some(cancel_msg) = files.cancel_transfer(transfer_id) {
+                            let _ = out_tx
+                                .send(OutboundClientItem::Client(cancel_msg))
+                                .await;
+                        }
+                    }
                     Some(SessionCmd::Disconnect) | None => {
                         let _ = out_tx.send(OutboundClientItem::Client(ClientMsg::Disconnect)).await;
                         let _ = out_tx.send(OutboundClientItem::Close).await;
@@ -466,7 +473,7 @@ pub async fn run_relay_session(
                                 )?;
                             }
                             other => {
-                                files.handle_host_msg(other);
+                                files.handle_host_msg_async(other).await;
                             }
                         }
                     }

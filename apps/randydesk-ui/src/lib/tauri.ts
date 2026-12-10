@@ -943,6 +943,15 @@ export async function uploadDroppedFiles(
   });
 }
 
+/** Cancela una transferencia de archivo activa en la sesión remota. */
+export async function cancelFileTransfer(
+  sessionId: string,
+  transferId: number
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('cancel_file_transfer', { sessionId, transferId });
+}
+
 export type FileDropEventKind =
   | { type: 'enter'; paths: string[] }
   | { type: 'over' }

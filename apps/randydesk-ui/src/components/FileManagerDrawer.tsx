@@ -13,11 +13,12 @@ import {
 } from 'lucide-react';
 import type { FileTransferProgress, RemoteFileEntry, ToastKind } from '../types/randydesk';
 import {
+  cancelFileTransfer,
   downloadRemoteFile,
   listRemoteFiles,
   uploadRemoteFile,
 } from '../lib/tauri';
-import { extractErrorMessage, formatBytes } from '../lib/format';
+import { extractErrorMessage, formatBytes, formatEta } from '../lib/format';
 
 interface FileManagerDrawerProps {
   open: boolean;
@@ -117,9 +118,25 @@ export const FileManagerDrawer: React.FC<FileManagerDrawerProps> = ({
       ]);
       onToast('success', `Descargado en: ${res.saved_to}`);
     } catch (err) {
-      onToast('error', `Error al descargar: ${extractErrorMessage(err)}`);
+      const msg = extractErrorMessage(err);
+      if (!msg.toLowerCase().includes('cancel')) {
+        onToast('error', `Error al descargar: ${msg}`);
+      }
     } finally {
       setBusyPath(null);
+    }
+  };
+
+  /** Solicita cancelar una transferencia activa desde el gestor de archivos. */
+  const handleCancelTransfer = async (transferId: number) => {
+    try {
+      await cancelFileTransfer(sessionId, transferId);
+      onToast('info', 'Transferencia cancelada.');
+    } catch (err) {
+      onToast(
+        'error',
+        `No se pudo cancelar la transferencia: ${extractErrorMessage(err)}`
+      );
     }
   };
 
@@ -302,48 +319,83 @@ export const FileManagerDrawer: React.FC<FileManagerDrawerProps> = ({
           </span>
         </div>
         <div className="overflow-y-auto p-2 space-y-1.5">
-          {activeTransfers.map((tr) => (
-            <div
-              key={`live-${tr.transfer_id}`}
-              className="px-2.5 py-2 rounded-lg bg-[#141821] border border-[#2F81F7]/40 text-[11px] space-y-1.5"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-white truncate">
-                  {tr.direction === 'download' ? '↓ ' : '↑ '}
-                  {tr.file_name}
-                </span>
-                <span className="font-mono text-[10px] text-[#79B8FF] shrink-0">
-                  {tr.percent}% · {formatBytes(tr.speed_bps)}/s
-                </span>
+          {activeTransfers.map((tr) => {
+            const etaText = tr.status === 'active' ? formatEta(tr.eta_secs) : '';
+            const statusLabel =
+              tr.status === 'done'
+                ? 'Completado'
+                : tr.status === 'error'
+                ? 'Error'
+                : tr.status === 'cancelled' || tr.status === 'canceled'
+                ? 'Cancelado'
+                : tr.direction === 'download'
+                ? etaText
+                  ? `Descargando · ${etaText}`
+                  : 'Descargando...'
+                : etaText
+                ? `Subiendo · ${etaText}`
+                : 'Subiendo...';
+
+            return (
+              <div
+                key={`live-${tr.transfer_id}`}
+                className={`px-2.5 py-2 rounded-lg bg-[#141821] border text-[11px] space-y-1.5 ${
+                  tr.status === 'error'
+                    ? 'border-[#EF4444]/40'
+                    : tr.status === 'cancelled' || tr.status === 'canceled'
+                    ? 'border-[#F59E0B]/40'
+                    : tr.status === 'done'
+                    ? 'border-[#10B981]/40'
+                    : 'border-[#2F81F7]/40'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-white truncate min-w-0">
+                    {tr.direction === 'download' ? '↓ ' : '↑ '}
+                    {tr.file_name}
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono text-[10px] text-[#79B8FF] whitespace-nowrap">
+                      {tr.percent}% · {formatBytes(tr.speed_bps)}/s
+                    </span>
+                    {tr.status === 'active' && (
+                      <button
+                        type="button"
+                        onClick={() => handleCancelTransfer(tr.transfer_id)}
+                        title="Cancelar transferencia"
+                        aria-label="Cancelar transferencia"
+                        className="h-5 w-5 rounded-md flex items-center justify-center text-[#8B949E] hover:text-[#FCA5A5] hover:bg-[#EF4444]/15 transition-colors shrink-0"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[#0B0D11] overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all duration-150 ${
+                      tr.status === 'error'
+                        ? 'bg-[#EF4444]'
+                        : tr.status === 'cancelled' || tr.status === 'canceled'
+                        ? 'bg-[#F59E0B]'
+                        : tr.status === 'done'
+                        ? 'bg-[#10B981]'
+                        : 'bg-[#2F81F7]'
+                    }`}
+                    style={{ width: `${Math.min(100, Math.max(2, tr.percent))}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-[#8B949E]">
+                  <span className="whitespace-nowrap">
+                    {formatBytes(tr.bytes_done)} / {formatBytes(tr.total_bytes)}
+                  </span>
+                  <span className="whitespace-nowrap truncate">
+                    {statusLabel}
+                  </span>
+                </div>
               </div>
-              <div className="h-1.5 w-full rounded-full bg-[#0B0D11] overflow-hidden">
-                <div
-                  className={`h-full rounded-full transition-all duration-150 ${
-                    tr.status === 'error'
-                      ? 'bg-[#EF4444]'
-                      : tr.status === 'done'
-                      ? 'bg-[#10B981]'
-                      : 'bg-[#2F81F7]'
-                  }`}
-                  style={{ width: `${Math.min(100, Math.max(2, tr.percent))}%` }}
-                />
-              </div>
-              <div className="flex items-center justify-between font-mono text-[10px] text-[#8B949E]">
-                <span>
-                  {formatBytes(tr.bytes_done)} / {formatBytes(tr.total_bytes)}
-                </span>
-                <span>
-                  {tr.status === 'done'
-                    ? 'Completado'
-                    : tr.status === 'error'
-                    ? 'Error'
-                    : tr.direction === 'download'
-                    ? 'Descargando...'
-                    : 'Subiendo...'}
-                </span>
-              </div>
-            </div>
-          ))}
+            );
+          })}
 
           {activeTransfers.length === 0 && transfers.length === 0 ? (
             <p className="text-[11.5px] text-[#6E7681] px-2 py-2 text-center">

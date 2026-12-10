@@ -7,7 +7,7 @@ use randydesk_host::session::{accept_loop, HostServerConfig};
 use randydesk_host::tls::{create_ephemeral_server_identity, ALPN_PROTOCOL};
 use randydesk_proto::{
     compute_proof, read_msg, write_msg, ClientMsg, CodecKind, FramedReader, HostMsg,
-    StreamSettings, PROTOCOL_VERSION,
+    StreamSettings, FILE_CHUNK_SIZE_DIRECT, PROTOCOL_VERSION,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -212,6 +212,11 @@ async fn quic_loopback_rejects_bad_password_and_streams_frame_on_valid_auth() ->
 
         // Recibir VideoFrame por el stream unidireccional de video
         let mut video_rx = conn.accept_uni().await?;
+        if PROTOCOL_VERSION >= 7 {
+            let (_file_tx, mut file_rx) = conn.accept_bi().await?;
+            let init_msg: HostMsg = read_msg(&mut file_rx).await?;
+            assert_eq!(init_msg, HostMsg::Pong(0));
+        }
         let frame_msg: HostMsg = read_msg(&mut video_rx).await?;
         match frame_msg {
             HostMsg::VideoFrame {
@@ -328,6 +333,11 @@ async fn quic_high_throughput_lz4_and_h264_survives_heavy_select_preemption() ->
     write_msg(&mut ctrl_send, &ClientMsg::SetAudioEnabled(false)).await?;
 
     let video_recv = conn.accept_uni().await?;
+    let _file_bi = if PROTOCOL_VERSION >= 7 {
+        Some(conn.accept_bi().await?)
+    } else {
+        None
+    };
     let mut ctrl_reader = FramedReader::new(ctrl_recv);
     let mut video_reader = FramedReader::new(video_recv);
 
@@ -393,5 +403,179 @@ async fn quic_high_throughput_lz4_and_h264_survives_heavy_select_preemption() ->
     assert!(lz4_frames >= 4);
     assert!(h264_frames >= 2);
     assert!(pongs_received >= 12);
+    Ok(())
+}
+
+#[tokio::test]
+async fn quic_dedicated_file_stream_uploads_downloads_without_blocking_control() -> Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let identity = create_ephemeral_server_identity()?;
+    let server_ep = Endpoint::server(
+        identity.server_config,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )?;
+    let server_addr = server_ep.local_addr()?;
+
+    let cfg = HostServerConfig {
+        password: "clave-archivos".to_string(),
+        host_name: "PC-FILES".to_string(),
+        default_settings: StreamSettings::default(),
+        default_monitor: 0,
+        capturer_factory: Arc::new(|_| Ok(Box::new(MockCapturer { emitted: false }))),
+        active_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        direct_endpoints: Vec::new(),
+        punch_socket: None,
+    };
+
+    let server_task = tokio::spawn(accept_loop(server_ep.clone(), cfg));
+    let client_ep = build_test_client_endpoint()?;
+
+    let conn = client_ep.connect(server_addr, "localhost")?.await?;
+    let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
+    write_msg(
+        &mut ctrl_send,
+        &ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )
+    .await?;
+    let nonce = match read_msg::<_, HostMsg>(&mut ctrl_recv).await? {
+        HostMsg::AuthChallenge { version, nonce, .. } => {
+            assert_eq!(version, PROTOCOL_VERSION);
+            nonce
+        }
+        other => panic!("se esperaba AuthChallenge, llegó {other:?}"),
+    };
+    write_msg(
+        &mut ctrl_send,
+        &ClientMsg::AuthResponse {
+            proof: compute_proof(&nonce, "clave-archivos"),
+        },
+    )
+    .await?;
+    assert!(matches!(
+        read_msg::<_, HostMsg>(&mut ctrl_recv).await?,
+        HostMsg::AuthResult { ok: true, .. }
+    ));
+
+    let _video_rx = conn.accept_uni().await?;
+    let (mut file_send, file_recv) = conn.accept_bi().await?;
+    let mut file_reader = FramedReader::new(file_recv);
+    assert_eq!(file_reader.read_msg::<HostMsg>().await?, HostMsg::Pong(0));
+
+    let base = std::env::temp_dir().join(format!(
+        "randydesk-quic-files-e2e-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base)?;
+
+    // 1. Subida de ~2.25 MiB en bloques de 1 MiB (FILE_CHUNK_SIZE_DIRECT) sobre el stream dedicado
+    let total_len = 2 * FILE_CHUNK_SIZE_DIRECT + 262_144;
+    let payload: Vec<u8> = (0..total_len)
+        .map(|i| ((i.wrapping_mul(17)) ^ (i >> 9)) as u8)
+        .collect();
+
+    write_msg(
+        &mut file_send,
+        &ClientMsg::FileUploadStart {
+            transfer_id: 1,
+            remote_dir: base.to_string_lossy().to_string(),
+            file_name: "video_grande.bin".to_string(),
+            total_size: total_len as u64,
+        },
+    )
+    .await?;
+
+    let mut offset = 0u64;
+    for chunk in payload.chunks(FILE_CHUNK_SIZE_DIRECT) {
+        write_msg(
+            &mut file_send,
+            &ClientMsg::FileUploadChunk {
+                transfer_id: 1,
+                offset,
+                data: chunk.to_vec(),
+            },
+        )
+        .await?;
+        offset += chunk.len() as u64;
+    }
+    write_msg(&mut file_send, &ClientMsg::FileUploadFinish { transfer_id: 1 }).await?;
+
+    // Verificar en paralelo que el canal de control (Ping/Pong) responde sin bloqueo
+    write_msg(&mut ctrl_send, &ClientMsg::Ping(98765)).await?;
+    loop {
+        match read_msg::<_, HostMsg>(&mut ctrl_recv).await? {
+            HostMsg::Pong(98765) => break,
+            HostMsg::MonitorList { .. }
+            | HostMsg::PrivilegeState { .. }
+            | HostMsg::CursorShape(_)
+            | HostMsg::AudioData(_) => continue,
+            other => panic!("mensaje inesperado en control: {other:?}"),
+        }
+    }
+
+    let saved_path = match tokio::time::timeout(
+        Duration::from_secs(10),
+        file_reader.read_msg::<HostMsg>(),
+    )
+    .await??
+    {
+        HostMsg::FileTransferDone {
+            transfer_id: 1,
+            saved_path,
+        } => saved_path,
+        other => panic!("se esperaba FileTransferDone(1), llegó {other:?}"),
+    };
+    assert_eq!(std::fs::read(&saved_path)?, payload);
+
+    // 2. Descarga completa del mismo archivo sobre el stream dedicado en bloques de 1 MiB
+    write_msg(
+        &mut file_send,
+        &ClientMsg::FileDownloadReq {
+            transfer_id: 2,
+            remote_path: saved_path,
+        },
+    )
+    .await?;
+
+    let mut downloaded = Vec::with_capacity(total_len);
+    let mut chunk_sizes = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), file_reader.read_msg::<HostMsg>())
+            .await??
+        {
+            HostMsg::FileDownloadMeta {
+                transfer_id: 2,
+                file_name,
+                total_size,
+            } => {
+                assert_eq!(file_name, "video_grande.bin");
+                assert_eq!(total_size, total_len as u64);
+            }
+            HostMsg::FileDownloadChunk {
+                transfer_id: 2,
+                offset,
+                data,
+            } => {
+                assert_eq!(offset, downloaded.len() as u64);
+                chunk_sizes.push(data.len());
+                downloaded.extend_from_slice(&data);
+            }
+            HostMsg::FileTransferDone { transfer_id: 2, .. } => break,
+            other => panic!("mensaje inesperado en descarga QUIC v7: {other:?}"),
+        }
+    }
+    assert_eq!(downloaded, payload);
+    assert_eq!(
+        chunk_sizes,
+        vec![FILE_CHUNK_SIZE_DIRECT, FILE_CHUNK_SIZE_DIRECT, 262_144]
+    );
+
+    write_msg(&mut ctrl_send, &ClientMsg::Disconnect).await?;
+    conn.close(0u32.into(), b"files ok");
+    server_ep.close(0u32.into(), b"fin files");
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&base);
     Ok(())
 }

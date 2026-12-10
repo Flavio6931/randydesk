@@ -1,15 +1,15 @@
-//! Exploración segura de archivos del host y transferencias por bloques cifrados (`128 KiB`).
+//! Exploración segura de archivos del host y transferencias por bloques cifrados (`128 KiB` Relay / `1 MiB` QUIC directo) con E/S en disco de alto rendimiento (`4 MiB` + pre-asignación).
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use directories::UserDirs;
-use randydesk_proto::{FileEntry, HostMsg, FILE_CHUNK_SIZE};
+use randydesk_proto::{ClientMsg, FileEntry, HostMsg, FILE_CHUNK_SIZE, FILE_IO_BUFFER_BYTES};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
-use tokio::io::AsyncReadExt;
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 /// Ruta especial que indica listar las unidades lógicas de Windows (`C:\`, `D:\`, etc.).
@@ -192,27 +192,278 @@ pub fn create_directory(parent_dir: &str, name: &str) -> HostMsg {
     list_directory(&base.to_string_lossy())
 }
 
+enum UploadCmd {
+    Write {
+        offset: u64,
+        data: Vec<u8>,
+    },
+    Finish {
+        sync_reply: Option<std::sync::mpsc::SyncSender<std::result::Result<String, String>>>,
+    },
+}
+
 struct ActiveUpload {
-    temp_path: PathBuf,
-    final_dir: PathBuf,
-    file_name: String,
-    file: File,
-    written: u64,
+    cmd_tx: Option<mpsc::Sender<UploadCmd>>,
+    expected_offset: u64,
     total_size: u64,
-    completed: bool,
+    cancel_flag: Arc<AtomicBool>,
+    error_reported: Arc<AtomicBool>,
+    detached_for_finish: bool,
+    join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for ActiveUpload {
     fn drop(&mut self) {
-        if !self.completed {
-            let _ = fs::remove_file(&self.temp_path);
+        if !self.detached_for_finish {
+            self.cancel_flag.store(true, Ordering::Release);
+            self.cmd_tx.take();
+            if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
 
-/// Gestiona subidas entrantes (`.rdpart`) y descargas salientes en bloques de `128 KiB`.
+/// Envía un mensaje al canal de salida sin bloquear indefinidamente si la transferencia fue cancelada.
+fn send_host_msg_cancellable(
+    out_tx: &mpsc::Sender<HostMsg>,
+    mut msg: HostMsg,
+    cancel_flag: &AtomicBool,
+) {
+    loop {
+        match out_tx.try_send(msg) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                if cancel_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                msg = returned;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+}
+
+/// Envía un comando al hilo escritor desde APIs síncronas sin hacer panic dentro ni fuera de Tokio.
+fn send_upload_cmd_sync(
+    tx: &mpsc::Sender<UploadCmd>,
+    mut cmd: UploadCmd,
+) -> std::result::Result<(), ()> {
+    match tx.try_send(cmd) {
+        Ok(()) => return Ok(()),
+        Err(mpsc::error::TrySendError::Closed(_)) => return Err(()),
+        Err(mpsc::error::TrySendError::Full(returned)) => {
+            cmd = returned;
+        }
+    }
+    if tokio::runtime::Handle::try_current().is_err() {
+        return tx.blocking_send(cmd).map_err(|_| ());
+    }
+    loop {
+        std::thread::sleep(Duration::from_millis(1));
+        match tx.try_send(cmd) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(()),
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                cmd = returned;
+            }
+        }
+    }
+}
+
+/// Lee hasta llenar `buf` por completo o alcanzar EOF, evitando bloques parciales en bordes de `BufReader`.
+fn read_full_chunk(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_upload_worker(
+    transfer_id: u64,
+    temp_path: PathBuf,
+    final_dir: PathBuf,
+    file_name: String,
+    total_size: u64,
+    mut cmd_rx: mpsc::Receiver<UploadCmd>,
+    out_tx: Option<mpsc::Sender<HostMsg>>,
+    cancel_flag: Arc<AtomicBool>,
+    error_reported: Arc<AtomicBool>,
+    init_tx: Option<std::sync::mpsc::SyncSender<std::result::Result<(), String>>>,
+) {
+    let file = match OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&temp_path)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            let message = format!(
+                "No se pudo crear archivo temporal {}: {err}",
+                temp_path.display()
+            );
+            if let Some(itx) = init_tx {
+                let _ = itx.send(Err(message));
+            } else if let Some(tx) = out_tx.as_ref() {
+                error_reported.store(true, Ordering::Release);
+                send_host_msg_cancellable(
+                    tx,
+                    HostMsg::FileTransferError {
+                        transfer_id,
+                        message,
+                    },
+                    &cancel_flag,
+                );
+            }
+            return;
+        }
+    };
+
+    if total_size > 0 {
+        if let Err(err) = file.set_len(total_size) {
+            drop(file);
+            let _ = fs::remove_file(&temp_path);
+            let message = format!(
+                "No se pudo reservar espacio en disco ({total_size} bytes; espacio insuficiente o permiso denegado): {err}"
+            );
+            if let Some(itx) = init_tx {
+                let _ = itx.send(Err(message));
+            } else if let Some(tx) = out_tx.as_ref() {
+                error_reported.store(true, Ordering::Release);
+                send_host_msg_cancellable(
+                    tx,
+                    HostMsg::FileTransferError {
+                        transfer_id,
+                        message,
+                    },
+                    &cancel_flag,
+                );
+            }
+            return;
+        }
+    }
+
+    if let Some(itx) = init_tx {
+        let _ = itx.send(Ok(()));
+    }
+
+    let mut writer = Some(BufWriter::with_capacity(FILE_IO_BUFFER_BYTES, file));
+    let mut written = 0u64;
+    let mut completed = false;
+    let mut pending_sync_reply: Option<
+        std::sync::mpsc::SyncSender<std::result::Result<String, String>>,
+    > = None;
+
+    let outcome: std::result::Result<Option<String>, String> = loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            break Ok(None);
+        }
+        match cmd_rx.blocking_recv() {
+            Some(UploadCmd::Write { offset, data }) => {
+                if cancel_flag.load(Ordering::Acquire) {
+                    break Ok(None);
+                }
+                if offset != written {
+                    break Err(format!(
+                        "Desplazamiento inválido (esperado {written}, recibido {offset})"
+                    ));
+                }
+                let new_written = written.saturating_add(data.len() as u64);
+                if new_written > total_size {
+                    break Err(format!(
+                        "El archivo supera el tamaño declarado ({new_written} > {total_size} bytes)"
+                    ));
+                }
+                if let Some(w) = writer.as_mut() {
+                    if let Err(err) = w.write_all(&data) {
+                        break Err(format!("Error escribiendo archivo: {err}"));
+                    }
+                }
+                written = new_written;
+            }
+            Some(UploadCmd::Finish { sync_reply }) => {
+                pending_sync_reply = sync_reply;
+                if written != total_size {
+                    break Err(format!(
+                        "Tamaño incompleto ({written} de {total_size} bytes)"
+                    ));
+                }
+                if let Some(mut w) = writer.take() {
+                    if let Err(err) = w.flush() {
+                        drop(w);
+                        break Err(format!("Error vaciando búfer de escritura en disco: {err}"));
+                    }
+                    // Cerrar handle de Windows antes de `fs::rename` para evitar error de archivo en uso.
+                    drop(w);
+                }
+                let dest = unique_dest_path(&final_dir, &file_name);
+                if let Err(err) = fs::rename(&temp_path, &dest) {
+                    break Err(format!("Error al guardar archivo final: {err}"));
+                }
+                completed = true;
+                break Ok(Some(dest.to_string_lossy().to_string()));
+            }
+            None => break Ok(None),
+        }
+    };
+
+    drop(writer);
+    if !completed {
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    match outcome {
+        Ok(Some(saved_path)) => {
+            if let Some(reply) = pending_sync_reply {
+                let _ = reply.send(Ok(saved_path));
+            } else if let Some(tx) = out_tx.as_ref() {
+                send_host_msg_cancellable(
+                    tx,
+                    HostMsg::FileTransferDone {
+                        transfer_id,
+                        saved_path,
+                    },
+                    &cancel_flag,
+                );
+            }
+        }
+        Ok(None) => {
+            if let Some(reply) = pending_sync_reply {
+                let _ = reply.send(Err("Transferencia cancelada".to_string()));
+            }
+        }
+        Err(message) => {
+            if let Some(reply) = pending_sync_reply {
+                let _ = reply.send(Err(message));
+            } else if let Some(tx) = out_tx.as_ref() {
+                error_reported.store(true, Ordering::Release);
+                send_host_msg_cancellable(
+                    tx,
+                    HostMsg::FileTransferError {
+                        transfer_id,
+                        message,
+                    },
+                    &cancel_flag,
+                );
+            }
+        }
+    }
+}
+
+/// Gestiona subidas entrantes (`.rdpart` en hilo dedicado `4 MiB`) y descargas salientes por bloques configurables.
 pub struct HostFileManager {
+    chunk_size: usize,
     active_uploads: HashMap<u64, ActiveUpload>,
+    recently_failed_uploads: HashSet<u64>,
     cancelled_downloads: Arc<Mutex<HashSet<u64>>>,
 }
 
@@ -223,22 +474,40 @@ impl Default for HostFileManager {
 }
 
 impl HostFileManager {
-    /// Crea un gestor vacío de transferencias para una sesión activa.
+    /// Crea un gestor vacío con tamaño de bloque estándar (`FILE_CHUNK_SIZE` = `128 KiB`).
     pub fn new() -> Self {
+        Self::with_chunk_size(FILE_CHUNK_SIZE)
+    }
+
+    /// Crea un gestor con tamaño de bloque de descarga personalizado (`1 MiB` en QUIC directo, `128 KiB` en Relay).
+    pub fn with_chunk_size(chunk_size: usize) -> Self {
         Self {
+            chunk_size: chunk_size.max(4096),
             active_uploads: HashMap::new(),
+            recently_failed_uploads: HashSet::new(),
             cancelled_downloads: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
-    /// Inicia una recepción de archivo escribiendo en un archivo temporal `.rdpart`.
-    pub fn start_upload(
+    fn mark_failed_upload(&mut self, transfer_id: u64) {
+        if self.recently_failed_uploads.len() >= 64 {
+            self.recently_failed_uploads.clear();
+        }
+        self.recently_failed_uploads.insert(transfer_id);
+    }
+
+    fn start_upload_internal(
         &mut self,
         transfer_id: u64,
         remote_dir: &str,
         file_name: &str,
         total_size: u64,
+        out_tx: Option<mpsc::Sender<HostMsg>>,
+        wait_init: bool,
     ) -> std::result::Result<(), String> {
+        self.recently_failed_uploads.remove(&transfer_id);
+        self.active_uploads.remove(&transfer_id);
+
         let clean_name = sanitize_file_name(file_name).map_err(|e| e.to_string())?;
         let dir = if remote_dir.trim().is_empty() || remote_dir.trim() == DRIVES_SENTINEL {
             default_browse_dir()
@@ -250,30 +519,77 @@ impl HostFileManager {
         }
 
         let temp_path = dir.join(format!(".randydesk-{transfer_id}.rdpart"));
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&temp_path)
-            .with_context(|| format!("no se pudo crear {}", temp_path.display()))
-            .map_err(|e| e.to_string())?;
+        let (cmd_tx, cmd_rx) = mpsc::channel::<UploadCmd>(16);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let error_reported = Arc::new(AtomicBool::new(false));
+        let (init_tx, init_rx) = if wait_init {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<std::result::Result<(), String>>(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        let worker_cancel = Arc::clone(&cancel_flag);
+        let worker_reported = Arc::clone(&error_reported);
+        let join_handle = std::thread::Builder::new()
+            .name("randydesk-host-upload".to_string())
+            .spawn(move || {
+                run_upload_worker(
+                    transfer_id,
+                    temp_path,
+                    dir,
+                    clean_name,
+                    total_size,
+                    cmd_rx,
+                    out_tx,
+                    worker_cancel,
+                    worker_reported,
+                    init_tx,
+                );
+            })
+            .map_err(|e| format!("No se pudo iniciar hilo de escritura en disco: {e}"))?;
+
+        if let Some(rx) = init_rx {
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let _ = join_handle.join();
+                    return Err(err);
+                }
+                Err(_) => {
+                    let _ = join_handle.join();
+                    return Err("El hilo de escritura finalizó durante la inicialización".to_string());
+                }
+            }
+        }
 
         self.active_uploads.insert(
             transfer_id,
             ActiveUpload {
-                temp_path,
-                final_dir: dir,
-                file_name: clean_name,
-                file,
-                written: 0,
+                cmd_tx: Some(cmd_tx),
+                expected_offset: 0,
                 total_size,
-                completed: false,
+                cancel_flag,
+                error_reported,
+                detached_for_finish: false,
+                join_handle: Some(join_handle),
             },
         );
         Ok(())
     }
 
-    /// Escribe un bloque secuencial del archivo en subida verificando su desplazamiento.
+    /// Inicia una recepción de archivo escribiendo en `.rdpart` pre-asignado sobre un hilo dedicado.
+    pub fn start_upload(
+        &mut self,
+        transfer_id: u64,
+        remote_dir: &str,
+        file_name: &str,
+        total_size: u64,
+    ) -> std::result::Result<(), String> {
+        self.start_upload_internal(transfer_id, remote_dir, file_name, total_size, None, true)
+    }
+
+    /// Encola un bloque secuencial del archivo en subida hacia el hilo escritor verificando su desplazamiento.
     pub fn write_upload_chunk(
         &mut self,
         transfer_id: u64,
@@ -283,54 +599,264 @@ impl HostFileManager {
         let Some(up) = self.active_uploads.get_mut(&transfer_id) else {
             return Err("Transferencia no iniciada o cancelada".to_string());
         };
-        if offset != up.written {
+        if offset != up.expected_offset {
             return Err(format!(
-                "Desplazamiento inválido (esperado {}, recibido {})",
-                up.written, offset
+                "Desplazamiento inválido (esperado {}, recibido {offset})",
+                up.expected_offset
             ));
         }
-        up.file
-            .write_all(data)
-            .map_err(|e| format!("Error escribiendo archivo: {e}"))?;
-        up.written = up.written.saturating_add(data.len() as u64);
+        let new_offset = up.expected_offset.saturating_add(data.len() as u64);
+        if new_offset > up.total_size {
+            return Err(format!(
+                "El archivo supera el tamaño declarado ({new_offset} > {} bytes)",
+                up.total_size
+            ));
+        }
+        let Some(tx) = up.cmd_tx.as_ref() else {
+            return Err("Transferencia ya cerrada".to_string());
+        };
+        send_upload_cmd_sync(
+            tx,
+            UploadCmd::Write {
+                offset,
+                data: data.to_vec(),
+            },
+        )
+        .map_err(|_| "Error escribiendo archivo en disco".to_string())?;
+        up.expected_offset = new_offset;
         Ok(())
     }
 
-    /// Finaliza y renombra el archivo `.rdpart` evitando sobrescribir archivos existentes.
+    /// Finaliza y renombra el archivo `.rdpart` de forma síncrona evitando sobrescribir archivos existentes.
     pub fn finish_upload(&mut self, transfer_id: u64) -> std::result::Result<String, String> {
         let mut up = self
             .active_uploads
             .remove(&transfer_id)
             .ok_or_else(|| "Transferencia no encontrada".to_string())?;
-        if up.written != up.total_size {
-            return Err(format!(
-                "Tamaño incompleto ({} de {} bytes)",
-                up.written, up.total_size
-            ));
+        let (reply_tx, reply_rx) =
+            std::sync::mpsc::sync_channel::<std::result::Result<String, String>>(1);
+        if let Some(tx) = up.cmd_tx.take() {
+            if send_upload_cmd_sync(
+                &tx,
+                UploadCmd::Finish {
+                    sync_reply: Some(reply_tx),
+                },
+            )
+            .is_err()
+            {
+                return Err("El hilo de escritura finalizó inesperadamente".to_string());
+            }
         }
-        let _ = up.file.flush();
-        let dest = unique_dest_path(&up.final_dir, &up.file_name);
-        fs::rename(&up.temp_path, &dest)
-            .map_err(|e| format!("Error al guardar archivo final: {e}"))?;
-        up.completed = true;
-        Ok(dest.to_string_lossy().to_string())
+        up.detached_for_finish = true;
+        let result = reply_rx
+            .recv()
+            .map_err(|_| "El hilo de escritura cerró sin confirmar".to_string())?;
+        if let Some(handle) = up.join_handle.take() {
+            let _ = handle.join();
+        }
+        result
     }
 
-    /// Cancela una subida o descarga activa y limpia temporales `.rdpart`.
+    /// Cancela una subida o descarga activa y limpia determinísticamente los temporales `.rdpart`.
     pub fn cancel_transfer(&mut self, transfer_id: u64) {
         self.active_uploads.remove(&transfer_id);
+        self.mark_failed_upload(transfer_id);
         if let Ok(mut set) = self.cancelled_downloads.lock() {
             set.insert(transfer_id);
         }
     }
 
-    /// Procesa un mensaje de control de archivos; devuelve `None` si fue atendido o `Some(msg)` si es de otro tipo.
+    /// Procesa de forma asíncrona un mensaje de archivos con backpressure natural hacia QUIC/Relay.
+    /// Devuelve `None` si fue atendido o `Some(msg)` si corresponde a otro subsistema.
+    pub async fn handle_client_msg_async(
+        &mut self,
+        msg: ClientMsg,
+        out_tx: &mpsc::Sender<HostMsg>,
+    ) -> Option<ClientMsg> {
+        match msg {
+            ClientMsg::FileListReq { path } => {
+                let resp = tokio::task::spawn_blocking(move || list_directory(&path))
+                    .await
+                    .unwrap_or_else(|_| HostMsg::FileListResp {
+                        path: String::new(),
+                        parent: None,
+                        entries: Vec::new(),
+                        error: Some("Error interno listando directorio".to_string()),
+                    });
+                let _ = out_tx.send(resp).await;
+                None
+            }
+            ClientMsg::FileMkdir { parent_dir, name } => {
+                let resp = tokio::task::spawn_blocking(move || create_directory(&parent_dir, &name))
+                    .await
+                    .unwrap_or_else(|_| HostMsg::FileListResp {
+                        path: String::new(),
+                        parent: None,
+                        entries: Vec::new(),
+                        error: Some("Error interno creando carpeta".to_string()),
+                    });
+                let _ = out_tx.send(resp).await;
+                None
+            }
+            ClientMsg::FileUploadStart {
+                transfer_id,
+                remote_dir,
+                file_name,
+                total_size,
+            } => {
+                if let Err(message) = self.start_upload_internal(
+                    transfer_id,
+                    &remote_dir,
+                    &file_name,
+                    total_size,
+                    Some(out_tx.clone()),
+                    false,
+                ) {
+                    self.mark_failed_upload(transfer_id);
+                    let _ = out_tx
+                        .send(HostMsg::FileTransferError {
+                            transfer_id,
+                            message,
+                        })
+                        .await;
+                }
+                None
+            }
+            ClientMsg::FileUploadChunk {
+                transfer_id,
+                offset,
+                data,
+            } => {
+                enum ChunkOutcome {
+                    Ok,
+                    Error(String),
+                    WorkerFailed { already_reported: bool },
+                    Missing,
+                }
+                let outcome = if let Some(up) = self.active_uploads.get_mut(&transfer_id) {
+                    if offset != up.expected_offset {
+                        ChunkOutcome::Error(format!(
+                            "Desplazamiento inválido (esperado {}, recibido {offset})",
+                            up.expected_offset
+                        ))
+                    } else {
+                        let new_offset = up.expected_offset.saturating_add(data.len() as u64);
+                        if new_offset > up.total_size {
+                            ChunkOutcome::Error(format!(
+                                "El archivo supera el tamaño declarado ({new_offset} > {} bytes)",
+                                up.total_size
+                            ))
+                        } else if let Some(tx) = up.cmd_tx.as_ref() {
+                            if tx.send(UploadCmd::Write { offset, data }).await.is_ok() {
+                                up.expected_offset = new_offset;
+                                ChunkOutcome::Ok
+                            } else {
+                                ChunkOutcome::WorkerFailed {
+                                    already_reported: up.error_reported.load(Ordering::Acquire),
+                                }
+                            }
+                        } else {
+                            ChunkOutcome::WorkerFailed {
+                                already_reported: up.error_reported.load(Ordering::Acquire),
+                            }
+                        }
+                    }
+                } else {
+                    ChunkOutcome::Missing
+                };
+
+                match outcome {
+                    ChunkOutcome::Ok => {}
+                    ChunkOutcome::Error(message) => {
+                        self.active_uploads.remove(&transfer_id);
+                        self.mark_failed_upload(transfer_id);
+                        let _ = out_tx
+                            .send(HostMsg::FileTransferError {
+                                transfer_id,
+                                message,
+                            })
+                            .await;
+                    }
+                    ChunkOutcome::WorkerFailed { already_reported } => {
+                        self.active_uploads.remove(&transfer_id);
+                        self.mark_failed_upload(transfer_id);
+                        if !already_reported {
+                            let _ = out_tx
+                                .send(HostMsg::FileTransferError {
+                                    transfer_id,
+                                    message: "Error escribiendo archivo en disco".to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                    ChunkOutcome::Missing => {
+                        if !self.recently_failed_uploads.contains(&transfer_id) {
+                            let _ = out_tx
+                                .send(HostMsg::FileTransferError {
+                                    transfer_id,
+                                    message: "Transferencia no iniciada o cancelada".to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                }
+                None
+            }
+            ClientMsg::FileUploadFinish { transfer_id } => {
+                if let Some(mut up) = self.active_uploads.remove(&transfer_id) {
+                    let send_res = if let Some(tx) = up.cmd_tx.as_ref() {
+                        tx.send(UploadCmd::Finish { sync_reply: None }).await
+                    } else {
+                        Ok(())
+                    };
+                    match send_res {
+                        Ok(()) => {
+                            up.detached_for_finish = true;
+                            up.cmd_tx.take();
+                        }
+                        Err(_) => {
+                            if !up.error_reported.load(Ordering::Acquire) {
+                                let _ = out_tx
+                                    .send(HostMsg::FileTransferError {
+                                        transfer_id,
+                                        message: "El hilo de escritura finalizó inesperadamente"
+                                            .to_string(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                } else if !self.recently_failed_uploads.contains(&transfer_id) {
+                    let _ = out_tx
+                        .send(HostMsg::FileTransferError {
+                            transfer_id,
+                            message: "Transferencia no encontrada".to_string(),
+                        })
+                        .await;
+                }
+                None
+            }
+            ClientMsg::FileDownloadReq {
+                transfer_id,
+                remote_path,
+            } => {
+                self.spawn_download(transfer_id, remote_path, out_tx.clone());
+                None
+            }
+            ClientMsg::FileTransferCancel { transfer_id } => {
+                self.cancel_transfer(transfer_id);
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    /// Procesa síncronamente un mensaje de control de archivos (compatibilidad con sesiones legadas `< v7` y pruebas).
     pub fn handle_client_msg(
         &mut self,
-        msg: randydesk_proto::ClientMsg,
+        msg: ClientMsg,
         out_tx: &mpsc::Sender<HostMsg>,
-    ) -> Option<randydesk_proto::ClientMsg> {
-        use randydesk_proto::ClientMsg;
+    ) -> Option<ClientMsg> {
         match msg {
             ClientMsg::FileListReq { path } => {
                 let _ = out_tx.try_send(list_directory(&path));
@@ -346,7 +872,9 @@ impl HostFileManager {
                 file_name,
                 total_size,
             } => {
-                if let Err(message) = self.start_upload(transfer_id, &remote_dir, &file_name, total_size) {
+                if let Err(message) =
+                    self.start_upload(transfer_id, &remote_dir, &file_name, total_size)
+                {
                     let _ = out_tx.try_send(HostMsg::FileTransferError {
                         transfer_id,
                         message,
@@ -397,7 +925,7 @@ impl HostFileManager {
         }
     }
 
-    /// Lanza en segundo plano la lectura asíncrona y envío por bloques de un archivo remoto.
+    /// Lanza en un hilo bloqueante dedicado la lectura con `BufReader(4 MiB)` y envío por bloques de un archivo remoto.
     pub fn spawn_download(
         &self,
         transfer_id: u64,
@@ -405,119 +933,115 @@ impl HostFileManager {
         out_tx: mpsc::Sender<HostMsg>,
     ) {
         let cancelled = Arc::clone(&self.cancelled_downloads);
-        tokio::spawn(async move {
-            let path = PathBuf::from(&remote_path);
-            let file_name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) if !n.is_empty() => n.to_string(),
-                _ => {
-                    let _ = out_tx
-                        .send(HostMsg::FileTransferError {
+        let chunk_size = self.chunk_size;
+        let err_tx = out_tx.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("randydesk-host-download".to_string())
+            .spawn(move || {
+                let path = PathBuf::from(&remote_path);
+                let file_name = match path.file_name().and_then(|n| n.to_str()) {
+                    Some(n) if !n.is_empty() => n.to_string(),
+                    _ => {
+                        let _ = out_tx.blocking_send(HostMsg::FileTransferError {
                             transfer_id,
                             message: "Ruta de archivo inválida".to_string(),
-                        })
-                        .await;
-                    return;
-                }
-            };
-            let mut file = match tokio::fs::File::open(&path).await {
-                Ok(f) => f,
-                Err(err) => {
-                    let _ = out_tx
-                        .send(HostMsg::FileTransferError {
-                            transfer_id,
-                            message: format!("No se pudo abrir archivo: {err}"),
-                        })
-                        .await;
-                    return;
-                }
-            };
-            let total_size = match file.metadata().await {
-                Ok(m) if m.is_file() => m.len(),
-                Ok(_) => {
-                    let _ = out_tx
-                        .send(HostMsg::FileTransferError {
-                            transfer_id,
-                            message: "Solo se pueden descargar archivos".to_string(),
-                        })
-                        .await;
-                    return;
-                }
-                Err(err) => {
-                    let _ = out_tx
-                        .send(HostMsg::FileTransferError {
-                            transfer_id,
-                            message: format!("Error leyendo metadatos: {err}"),
-                        })
-                        .await;
-                    return;
-                }
-            };
-
-            if out_tx
-                .send(HostMsg::FileDownloadMeta {
-                    transfer_id,
-                    file_name,
-                    total_size,
-                })
-                .await
-                .is_err()
-            {
-                return;
-            }
-
-            let mut offset = 0u64;
-            let mut buf = vec![0u8; FILE_CHUNK_SIZE];
-            loop {
-                if cancelled
-                    .lock()
-                    .map(|mut s| s.remove(&transfer_id))
-                    .unwrap_or(false)
-                {
-                    let _ = out_tx
-                        .send(HostMsg::FileTransferError {
-                            transfer_id,
-                            message: "Transferencia cancelada".to_string(),
-                        })
-                        .await;
-                    return;
-                }
-
-                match file.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let chunk = buf[..n].to_vec();
-                        if out_tx
-                            .send(HostMsg::FileDownloadChunk {
-                                transfer_id,
-                                offset,
-                                data: chunk,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        offset = offset.saturating_add(n as u64);
-                    }
-                    Err(err) => {
-                        let _ = out_tx
-                            .send(HostMsg::FileTransferError {
-                                transfer_id,
-                                message: format!("Error leyendo archivo: {err}"),
-                            })
-                            .await;
+                        });
                         return;
                     }
-                }
-            }
+                };
+                let file = match File::open(&path) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        let _ = out_tx.blocking_send(HostMsg::FileTransferError {
+                            transfer_id,
+                            message: format!("No se pudo abrir archivo: {err}"),
+                        });
+                        return;
+                    }
+                };
+                let total_size = match file.metadata() {
+                    Ok(m) if m.is_file() => m.len(),
+                    Ok(_) => {
+                        let _ = out_tx.blocking_send(HostMsg::FileTransferError {
+                            transfer_id,
+                            message: "Solo se pueden descargar archivos".to_string(),
+                        });
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = out_tx.blocking_send(HostMsg::FileTransferError {
+                            transfer_id,
+                            message: format!("Error leyendo metadatos: {err}"),
+                        });
+                        return;
+                    }
+                };
 
-            let _ = out_tx
-                .send(HostMsg::FileTransferDone {
+                if out_tx
+                    .blocking_send(HostMsg::FileDownloadMeta {
+                        transfer_id,
+                        file_name,
+                        total_size,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+
+                let mut reader = BufReader::with_capacity(FILE_IO_BUFFER_BYTES, file);
+                let mut offset = 0u64;
+                let mut buf = vec![0u8; chunk_size];
+                loop {
+                    if cancelled
+                        .lock()
+                        .map(|mut s| s.remove(&transfer_id))
+                        .unwrap_or(false)
+                    {
+                        let _ = out_tx.blocking_send(HostMsg::FileTransferError {
+                            transfer_id,
+                            message: "Transferencia cancelada".to_string(),
+                        });
+                        return;
+                    }
+
+                    match read_full_chunk(&mut reader, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let chunk = buf[..n].to_vec();
+                            if out_tx
+                                .blocking_send(HostMsg::FileDownloadChunk {
+                                    transfer_id,
+                                    offset,
+                                    data: chunk,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            offset = offset.saturating_add(n as u64);
+                        }
+                        Err(err) => {
+                            let _ = out_tx.blocking_send(HostMsg::FileTransferError {
+                                transfer_id,
+                                message: format!("Error leyendo archivo: {err}"),
+                            });
+                            return;
+                        }
+                    }
+                }
+
+                let _ = out_tx.blocking_send(HostMsg::FileTransferDone {
                     transfer_id,
                     saved_path: remote_path,
-                })
-                .await;
-        });
+                });
+            });
+
+        if let Err(err) = spawn_res {
+            let _ = err_tx.try_send(HostMsg::FileTransferError {
+                transfer_id,
+                message: format!("No se pudo iniciar hilo de lectura de descarga: {err}"),
+            });
+        }
     }
 }
 
@@ -567,6 +1091,183 @@ mod tests {
         };
         assert!(error.is_none());
         assert_eq!(entries.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn async_buffered_upload_preallocates_roundtrips_multichunk_and_cleans_cancel() {
+        use randydesk_proto::FILE_CHUNK_SIZE_DIRECT;
+
+        let base = std::env::temp_dir().join(format!(
+            "randydesk-files-async-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let dir_str = base.to_string_lossy().to_string();
+
+        let (out_tx, mut out_rx) = mpsc::channel::<HostMsg>(16);
+        let mut mgr = HostFileManager::with_chunk_size(FILE_CHUNK_SIZE_DIRECT);
+
+        // 1. Subida multi-bloque (~2.5 MiB) usando canal acotado + BufWriter(4 MiB) + set_len
+        let total_len = 2 * FILE_CHUNK_SIZE_DIRECT + 137_513;
+        let payload: Vec<u8> = (0..total_len).map(|i| ((i * 31) ^ (i >> 7)) as u8).collect();
+
+        assert!(mgr
+            .handle_client_msg_async(
+                ClientMsg::FileUploadStart {
+                    transfer_id: 10,
+                    remote_dir: dir_str.clone(),
+                    file_name: "paquete.bin".to_string(),
+                    total_size: total_len as u64,
+                },
+                &out_tx,
+            )
+            .await
+            .is_none());
+
+        let mut offset = 0u64;
+        for chunk in payload.chunks(FILE_CHUNK_SIZE_DIRECT) {
+            assert!(mgr
+                .handle_client_msg_async(
+                    ClientMsg::FileUploadChunk {
+                        transfer_id: 10,
+                        offset,
+                        data: chunk.to_vec(),
+                    },
+                    &out_tx,
+                )
+                .await
+                .is_none());
+            offset += chunk.len() as u64;
+        }
+
+        assert!(mgr
+            .handle_client_msg_async(
+                ClientMsg::FileUploadFinish { transfer_id: 10 },
+                &out_tx,
+            )
+            .await
+            .is_none());
+
+        let saved_path = match tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("timeout esperando FileTransferDone")
+            .expect("canal cerrado")
+        {
+            HostMsg::FileTransferDone {
+                transfer_id: 10,
+                saved_path,
+            } => saved_path,
+            other => panic!("se esperaba FileTransferDone(10), llegó {other:?}"),
+        };
+        assert_eq!(fs::read(&saved_path).unwrap(), payload);
+        assert!(!base.join(".randydesk-10.rdpart").exists());
+
+        // 2. Descarga con bloques de 1 MiB (FILE_CHUNK_SIZE_DIRECT) y BufReader(4 MiB)
+        assert!(mgr
+            .handle_client_msg_async(
+                ClientMsg::FileDownloadReq {
+                    transfer_id: 11,
+                    remote_path: saved_path.clone(),
+                },
+                &out_tx,
+            )
+            .await
+            .is_none());
+
+        let mut downloaded = Vec::with_capacity(total_len);
+        let mut chunk_sizes = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+                .await
+                .expect("timeout leyendo descarga")
+                .expect("canal descarga cerrado")
+            {
+                HostMsg::FileDownloadMeta {
+                    transfer_id: 11,
+                    file_name,
+                    total_size,
+                } => {
+                    assert_eq!(file_name, "paquete.bin");
+                    assert_eq!(total_size, total_len as u64);
+                }
+                HostMsg::FileDownloadChunk {
+                    transfer_id: 11,
+                    offset,
+                    data,
+                } => {
+                    assert_eq!(offset, downloaded.len() as u64);
+                    chunk_sizes.push(data.len());
+                    downloaded.extend_from_slice(&data);
+                }
+                HostMsg::FileTransferDone {
+                    transfer_id: 11, ..
+                } => break,
+                other => panic!("mensaje inesperado en descarga: {other:?}"),
+            }
+        }
+        assert_eq!(downloaded, payload);
+        assert_eq!(
+            chunk_sizes,
+            vec![FILE_CHUNK_SIZE_DIRECT, FILE_CHUNK_SIZE_DIRECT, 137_513]
+        );
+
+        // 3. Pre-asignación `set_len` y limpieza determinista de `.rdpart` al cancelar
+        let cancel_total = 2 * 1024 * 1024u64;
+        assert!(mgr
+            .handle_client_msg_async(
+                ClientMsg::FileUploadStart {
+                    transfer_id: 12,
+                    remote_dir: dir_str,
+                    file_name: "cancelado.bin".to_string(),
+                    total_size: cancel_total,
+                },
+                &out_tx,
+            )
+            .await
+            .is_none());
+        assert!(mgr
+            .handle_client_msg_async(
+                ClientMsg::FileUploadChunk {
+                    transfer_id: 12,
+                    offset: 0,
+                    data: vec![0xAB; 64 * 1024],
+                },
+                &out_tx,
+            )
+            .await
+            .is_none());
+
+        let rdpart = base.join(".randydesk-12.rdpart");
+        let mut preallocated_len = None;
+        for _ in 0..50 {
+            if let Ok(meta) = fs::metadata(&rdpart) {
+                if meta.len() == cancel_total {
+                    preallocated_len = Some(meta.len());
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            preallocated_len,
+            Some(cancel_total),
+            "el archivo .rdpart debe pre-asignarse a total_size con set_len"
+        );
+
+        assert!(mgr
+            .handle_client_msg_async(
+                ClientMsg::FileTransferCancel { transfer_id: 12 },
+                &out_tx,
+            )
+            .await
+            .is_none());
+        assert!(
+            !rdpart.exists(),
+            "cancelar debe cerrar el handle y borrar .rdpart determinísticamente"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

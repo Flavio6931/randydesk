@@ -65,6 +65,7 @@ impl HostService {
         // Entrar al reactor Tokio es obligatorio si se invoca desde el hilo de UI.
         let _guard = rt.enter();
         let std_udp = bind_udp_with_fallback(port)?;
+        tune_udp_socket_buffers(&std_udp);
         let actual_port = std_udp.local_addr()?.port();
         let punch_socket = std_udp.try_clone().ok().map(Arc::new);
         let public_endpoint = if normalized_relay.is_some() {
@@ -216,6 +217,30 @@ fn bind_udp_with_fallback(port: u16) -> Result<UdpSocket> {
     }
 }
 
+/// Amplía de forma best-effort los búferes de envío y recepción del socket UDP del SO a `4 MiB` para QUIC de alto rendimiento.
+pub fn tune_udp_socket_buffers(sock: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
+    };
+
+    const TARGET_UDP_BUF_BYTES: i32 = 4 * 1024 * 1024;
+    let raw = SOCKET(sock.as_raw_socket() as usize);
+    let val_bytes = TARGET_UDP_BUF_BYTES.to_ne_bytes();
+
+    // SAFETY: `raw` es un socket WinSock válido durante el préstamo de `sock` y `val_bytes` es un `i32` válido de 4 bytes.
+    unsafe {
+        let rc_send = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, Some(&val_bytes));
+        if rc_send != 0 {
+            warn!("No se pudo ampliar SO_SNDBUF UDP a {TARGET_UDP_BUF_BYTES} B (rc={rc_send})");
+        }
+        let rc_recv = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, Some(&val_bytes));
+        if rc_recv != 0 {
+            warn!("No se pudo ampliar SO_RCVBUF UDP a {TARGET_UDP_BUF_BYTES} B (rc={rc_recv})");
+        }
+    }
+}
+
 /// Comprueba si una IPv4 pertenece al rango CGNAT `100.64.0.0/10` usado por Tailscale.
 pub fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
@@ -276,5 +301,54 @@ mod tests {
         let fallback_port = fallback.local_addr().expect("fallback local_addr").port();
         assert!(fallback_port > 0);
         assert_ne!(fallback_port, busy_port);
+    }
+
+    #[test]
+    fn tune_udp_socket_buffers_applies_4mib_on_bound_socket() {
+        use std::os::windows::io::AsRawSocket;
+        use windows::core::PSTR;
+        use windows::Win32::Networking::WinSock::{
+            getsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
+        };
+
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind UDP loopback");
+        tune_udp_socket_buffers(&sock);
+
+        let raw = SOCKET(sock.as_raw_socket() as usize);
+        let mut snd_buf = 0i32;
+        let mut rcv_buf = 0i32;
+        let mut snd_len = std::mem::size_of::<i32>() as i32;
+        let mut rcv_len = std::mem::size_of::<i32>() as i32;
+
+        // SAFETY: `raw` es un socket válido y los punteros apuntan a `i32` inicializados en pila.
+        let (rc_s, rc_r) = unsafe {
+            (
+                getsockopt(
+                    raw,
+                    SOL_SOCKET,
+                    SO_SNDBUF,
+                    PSTR(&mut snd_buf as *mut i32 as *mut u8),
+                    &mut snd_len,
+                ),
+                getsockopt(
+                    raw,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    PSTR(&mut rcv_buf as *mut i32 as *mut u8),
+                    &mut rcv_len,
+                ),
+            )
+        };
+
+        assert_eq!(rc_s, 0, "getsockopt SO_SNDBUF debe tener éxito");
+        assert_eq!(rc_r, 0, "getsockopt SO_RCVBUF debe tener éxito");
+        assert!(
+            snd_buf >= 4 * 1024 * 1024,
+            "SO_SNDBUF esperado >= 4 MiB, obtenido {snd_buf}"
+        );
+        assert!(
+            rcv_buf >= 4 * 1024 * 1024,
+            "SO_RCVBUF esperado >= 4 MiB, obtenido {rcv_buf}"
+        );
     }
 }

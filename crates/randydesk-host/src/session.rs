@@ -10,7 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use quinn::{Connection, Endpoint};
 use randydesk_proto::{
     generate_nonce, read_msg, verify_proof, write_msg, ClientMsg, CodecKind, FramedReader, HostMsg,
-    StreamSettings, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    StreamSettings, FILE_CHUNK_SIZE_DIRECT, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -336,6 +336,7 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         .accept_bi()
         .await
         .context("cliente cerró antes de abrir stream de control")?;
+    let _ = ctrl_send.set_priority(10);
 
     let Some(_client_guard) =
         ActiveClientGuard::try_acquire(Arc::clone(&cfg.active_clients), MAX_CONCURRENT_SESSIONS)
@@ -498,6 +499,43 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         .open_uni()
         .await
         .context("no se pudo abrir stream unidireccional de video")?;
+    let _ = video_send.set_priority(5);
+
+    // 5. En protocolo >= v7 abrir bi-stream dedicado de archivos con prioridad mínima (-10)
+    //    para maximizar velocidad LAN/SSD sin interferir nunca con mouse/teclado (10) ni video (5).
+    let file_tasks_guard = if client_version >= 7 {
+        let (mut file_send, file_recv) = conn
+            .open_bi()
+            .await
+            .context("no se pudo abrir stream dedicado de archivos")?;
+        let _ = file_send.set_priority(-10);
+        // Materializa inmediatamente el stream en la red QUIC para que `conn.accept_bi()` del cliente no espere.
+        write_msg(&mut file_send, &HostMsg::Pong(0))
+            .await
+            .context("no se pudo inicializar stream dedicado de archivos")?;
+
+        let (ded_file_tx, mut ded_file_rx) = tokio::sync::mpsc::channel::<HostMsg>(16);
+        let file_writer_task = tokio::spawn(async move {
+            while let Some(msg) = ded_file_rx.recv().await {
+                if write_msg(&mut file_send, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let file_reader_task = tokio::spawn(async move {
+            let mut file_mgr =
+                crate::files::HostFileManager::with_chunk_size(FILE_CHUNK_SIZE_DIRECT);
+            let mut file_reader = FramedReader::new(file_recv);
+            while let Ok(msg) = file_reader.read_msg::<ClientMsg>().await {
+                if let Some(unhandled) = file_mgr.handle_client_msg_async(msg, &ded_file_tx).await {
+                    warn!("Mensaje inesperado en stream dedicado de archivos: {unhandled:?}");
+                }
+            }
+        });
+        Some((AbortOnDrop(file_writer_task), AbortOnDrop(file_reader_task)))
+    } else {
+        None
+    };
 
     let shared_settings = Arc::new(Mutex::new(cfg.default_settings));
     let scale_percent = Arc::new(AtomicU8::new(100));
@@ -579,6 +617,7 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
     )
     .await;
 
+    drop(file_tasks_guard);
     stop_flag.store(true, Ordering::Relaxed);
     frame_slot.close();
     video_writer_task.abort();
@@ -587,6 +626,15 @@ pub async fn handle_connection(conn: Connection, cfg: HostServerConfig) -> Resul
         let _ = t.join();
     }
     session_res
+}
+
+/// Guardia RAII para abortar tareas auxiliares (como el stream de archivos) al salir de la sesión.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Contexto de privilegios y configuración local para notificaciones UIPI y elevación remota.
@@ -729,8 +777,12 @@ async fn run_session_loops(
                         });
                     }
                     Ok(other) => {
-                        if let Some(unhandled) = file_mgr.handle_client_msg(other, file_tx) {
-                            warn!("Mensaje inesperado en sesión autenticada: {unhandled:?}");
+                        if priv_ctx.client_version < 7 {
+                            if let Some(unhandled) = file_mgr.handle_client_msg(other, file_tx) {
+                                warn!("Mensaje inesperado en sesión autenticada: {unhandled:?}");
+                            }
+                        } else {
+                            warn!("Mensaje inesperado en stream de control v7+: {other:?}");
                         }
                     }
                     Err(err) => {

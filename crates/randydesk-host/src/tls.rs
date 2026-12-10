@@ -74,8 +74,11 @@ fn build_server_identity(cert_bytes: Vec<u8>, key_bytes: Vec<u8>) -> Result<Host
     let mut transport = TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     transport.max_idle_timeout(Some(VarInt::from_u32(60_000).into()));
-    transport.receive_window(VarInt::from_u32(8 * 1024 * 1024));
-    transport.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
+    transport.receive_window(VarInt::from_u32(32 * 1024 * 1024));
+    transport.stream_receive_window(VarInt::from_u32(16 * 1024 * 1024));
+    transport.send_window(32 * 1024 * 1024);
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
     server_config.transport_config(Arc::new(transport));
 
     Ok(HostIdentity {

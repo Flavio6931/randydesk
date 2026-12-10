@@ -695,6 +695,7 @@ async fn handle_relay_bridge_session(
     let writer_qos = Arc::clone(&video_qos);
 
     let writer_task = tokio::spawn(async move {
+        let mut file_open = true;
         loop {
             tokio::select! {
                 biased;
@@ -777,6 +778,19 @@ async fn handle_relay_bridge_session(
                         None => break,
                     }
                 }
+                maybe_file = file_rx.recv(), if file_open => {
+                    match maybe_file {
+                        Some(file_msg) => {
+                            let Ok(bytes) = enc.encrypt_msg(&file_msg) else { break; };
+                            if ws_tx.send(Message::Binary(bytes)).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => {
+                            file_open = false;
+                        }
+                    }
+                }
             }
         }
     });
@@ -795,7 +809,8 @@ async fn handle_relay_bridge_session(
     let mut idle_ticker = tokio::time::interval(Duration::from_secs(10));
     idle_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_client_activity = Instant::now();
-    let mut file_mgr = crate::files::HostFileManager::new();
+    let mut file_mgr =
+        crate::files::HostFileManager::with_chunk_size(randydesk_proto::FILE_CHUNK_SIZE);
     let mut input_block = crate::input_block::RemoteInputBlockGuard::new();
 
     let session_res: Result<()> = loop {
@@ -891,7 +906,9 @@ async fn handle_relay_bridge_session(
                             });
                         }
                         Ok(other) => {
-                            if let Some(unhandled) = file_mgr.handle_client_msg(other, &file_tx) {
+                            if let Some(unhandled) =
+                                file_mgr.handle_client_msg_async(other, &file_tx).await
+                            {
                                 warn!("Mensaje inesperado en sesión Relay: {unhandled:?}");
                             }
                         }
@@ -912,11 +929,6 @@ async fn handle_relay_bridge_session(
             }
             Some(aux_msg) = aux_rx.recv() => {
                 let _ = ctrl_tx.try_send(OutboundItem::Host(aux_msg));
-            }
-            Some(file_msg) = file_rx.recv() => {
-                if ctrl_tx.send(OutboundItem::Host(file_msg)).await.is_err() {
-                    break Ok(());
-                }
             }
             Some(audio_msg) = audio_rx.recv() => {
                 let _ = ctrl_tx.try_send(OutboundItem::Host(audio_msg));

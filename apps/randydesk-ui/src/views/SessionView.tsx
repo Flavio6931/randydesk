@@ -37,6 +37,7 @@ import type {
   ToastKind,
 } from '../types/randydesk';
 import {
+  cancelFileTransfer,
   getSessionState,
   requestRemoteInstall,
   sendKeyEvent,
@@ -52,7 +53,7 @@ import {
   windowApi,
   type FramePacket,
 } from '../lib/tauri';
-import { codecLabel, extractErrorMessage, formatBytes } from '../lib/format';
+import { codecLabel, extractErrorMessage, formatBytes, formatEta } from '../lib/format';
 import {
   H264_ANNEXB_MAGIC,
   H264WebCodecsPlayer,
@@ -355,10 +356,13 @@ export const SessionView: React.FC<SessionViewProps> = ({
             }
           })
           .catch((err) => {
-            onToastRef.current(
-              'error',
-              `Error al enviar archivo(s): ${extractErrorMessage(err)}`
-            );
+            const msg = extractErrorMessage(err);
+            if (!msg.toLowerCase().includes('cancel')) {
+              onToastRef.current(
+                'error',
+                `Error al enviar archivo(s): ${msg}`
+              );
+            }
           });
       }
     })
@@ -654,6 +658,22 @@ export const SessionView: React.FC<SessionViewProps> = ({
       onToast('error', `No se pudo cambiar el bloqueo remoto: ${extractErrorMessage(err)}`);
     }
   };
+
+  /** Solicita cancelar una transferencia activa y notifica al usuario. */
+  const handleCancelTransfer = useCallback(
+    async (transferId: number) => {
+      try {
+        await cancelFileTransfer(session.sessionId, transferId);
+        onToast('info', 'Transferencia cancelada.');
+      } catch (err) {
+        onToast(
+          'error',
+          `No se pudo cancelar la transferencia: ${extractErrorMessage(err)}`
+        );
+      }
+    },
+    [session.sessionId, onToast]
+  );
 
   const statusDotClass =
     state.status === 'connected'
@@ -1390,49 +1410,76 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
       {/* Píldora flotante de progreso de archivos cuando el gestor está cerrado */}
       {!fileDrawerOpen && (state.transfers?.length ?? 0) > 0 && (
-        <div className="absolute bottom-4 right-4 z-20 w-[290px] space-y-1.5">
-          {(state.transfers ?? []).map((tr) => (
-            <div
-              key={`pill-${tr.transfer_id}`}
-              className="px-3 py-2.5 rounded-xl bg-[#141821]/95 backdrop-blur-xl border border-[#2A3347] shadow-glass space-y-1.5"
-            >
-              <div className="flex items-center justify-between gap-2 text-[11.5px]">
-                <span className="font-medium text-white truncate">
-                  {tr.direction === 'download' ? '↓ ' : '↑ '}
-                  {tr.file_name}
-                </span>
-                <span className="font-mono text-[10.5px] text-[#79B8FF] shrink-0">
-                  {tr.percent}% · {formatBytes(tr.speed_bps)}/s
-                </span>
+        <div className="absolute bottom-4 right-4 z-20 w-[320px] space-y-1.5">
+          {(state.transfers ?? []).map((tr) => {
+            const etaText = tr.status === 'active' ? formatEta(tr.eta_secs) : '';
+            const statusLabel =
+              tr.status === 'done'
+                ? 'Completado'
+                : tr.status === 'error'
+                ? 'Error'
+                : tr.status === 'cancelled' || tr.status === 'canceled'
+                ? 'Cancelado'
+                : tr.direction === 'download'
+                ? etaText
+                  ? `Descargando · ${etaText}`
+                  : 'Descargando'
+                : etaText
+                ? `Subiendo · ${etaText}`
+                : 'Subiendo';
+
+            return (
+              <div
+                key={`pill-${tr.transfer_id}`}
+                className="px-3 py-2.5 rounded-xl bg-[#141821]/95 backdrop-blur-xl border border-[#2A3347] shadow-glass space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                  <span className="font-medium text-white truncate min-w-0">
+                    {tr.direction === 'download' ? '↓ ' : '↑ '}
+                    {tr.file_name}
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono text-[10.5px] text-[#79B8FF] whitespace-nowrap">
+                      {tr.percent}% · {formatBytes(tr.speed_bps)}/s
+                    </span>
+                    {tr.status === 'active' && (
+                      <button
+                        type="button"
+                        onClick={() => handleCancelTransfer(tr.transfer_id)}
+                        title="Cancelar transferencia"
+                        aria-label="Cancelar transferencia"
+                        className="h-5 w-5 rounded-md flex items-center justify-center text-[#8B949E] hover:text-[#FCA5A5] hover:bg-[#EF4444]/15 transition-colors shrink-0"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[#0B0D11] overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all duration-150 ${
+                      tr.status === 'error'
+                        ? 'bg-[#EF4444]'
+                        : tr.status === 'cancelled' || tr.status === 'canceled'
+                        ? 'bg-[#F59E0B]'
+                        : tr.status === 'done'
+                        ? 'bg-[#10B981]'
+                        : 'bg-[#2F81F7]'
+                    }`}
+                    style={{ width: `${Math.min(100, Math.max(2, tr.percent))}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-[#8B949E]">
+                  <span className="whitespace-nowrap">
+                    {formatBytes(tr.bytes_done)} / {formatBytes(tr.total_bytes)}
+                  </span>
+                  <span className="whitespace-nowrap truncate">
+                    {statusLabel}
+                  </span>
+                </div>
               </div>
-              <div className="h-1.5 w-full rounded-full bg-[#0B0D11] overflow-hidden">
-                <div
-                  className={`h-full rounded-full transition-all duration-150 ${
-                    tr.status === 'error'
-                      ? 'bg-[#EF4444]'
-                      : tr.status === 'done'
-                      ? 'bg-[#10B981]'
-                      : 'bg-[#2F81F7]'
-                  }`}
-                  style={{ width: `${Math.min(100, Math.max(2, tr.percent))}%` }}
-                />
-              </div>
-              <div className="flex items-center justify-between font-mono text-[10px] text-[#8B949E]">
-                <span>
-                  {formatBytes(tr.bytes_done)} / {formatBytes(tr.total_bytes)}
-                </span>
-                <span>
-                  {tr.status === 'done'
-                    ? 'Completado'
-                    : tr.status === 'error'
-                    ? 'Error'
-                    : tr.direction === 'download'
-                    ? 'Descargando'
-                    : 'Subiendo'}
-                </span>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

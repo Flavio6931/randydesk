@@ -33,10 +33,16 @@ pub const DEFAULT_RELAY_URL: &str = "wss://randydesk-relay.copiaste2024.workers.
 pub const LEGACY_RELAY_URL: &str = "wss://randydesk-relay.onrender.com";
 
 /// Versión actual del protocolo de comunicación.
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 
-/// Tamaño de bloque usado en transferencias de archivos cifradas (128 KiB).
+/// Tamaño de bloque usado en transferencias de archivos cifradas sobre Relay (128 KiB).
 pub const FILE_CHUNK_SIZE: usize = 128 * 1024;
+
+/// Tamaño de bloque usado en transferencias directas QUIC/P2P de alta velocidad (1 MiB).
+pub const FILE_CHUNK_SIZE_DIRECT: usize = 1024 * 1024;
+
+/// Capacidad del búfer de E/S en disco (`BufReader`/`BufWriter`) para transferencias (4 MiB).
+pub const FILE_IO_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Versión mínima compatible del protocolo para interoperar con versiones `v0.4.x`.
 pub const MIN_PROTOCOL_VERSION: u16 = 1;

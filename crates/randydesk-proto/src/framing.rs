@@ -19,22 +19,21 @@ pub enum FramingError {
     FrameTooLarge { size: usize },
 }
 
-/// Serializa y escribe un mensaje precedido por su longitud `u32` en little-endian.
+/// Serializa y escribe un mensaje precedido por su longitud `u32` en little-endian en una única asignación contigua.
 pub async fn write_msg<W, T>(writer: &mut W, msg: &T) -> Result<(), FramingError>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let payload = bincode::serialize(msg)?;
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(FramingError::FrameTooLarge {
-            size: payload.len(),
-        });
+    let raw_size = bincode::serialized_size(msg)?;
+    let size = usize::try_from(raw_size).unwrap_or(usize::MAX);
+    if size > MAX_FRAME_BYTES {
+        return Err(FramingError::FrameTooLarge { size });
     }
-    let len = payload.len() as u32;
-    writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_all(&payload).await?;
-    writer.flush().await?;
+    let mut buf = Vec::with_capacity(4 + size);
+    buf.extend_from_slice(&(size as u32).to_le_bytes());
+    bincode::serialize_into(&mut buf, msg)?;
+    writer.write_all(&buf).await?;
     Ok(())
 }
 
@@ -106,9 +105,9 @@ impl<R: AsyncRead + Unpin> FramedReader<R> {
                 self.len_read = 0;
                 self.payload_read = 0;
                 self.expected_len = None;
-                if self.payload.capacity() > 4 * 1024 * 1024 {
+                if self.payload.capacity() > 8 * 1024 * 1024 {
                     self.payload.clear();
-                    self.payload.shrink_to(1024 * 1024);
+                    self.payload.shrink_to(2 * 1024 * 1024);
                 }
                 return Ok(decoded?);
             }

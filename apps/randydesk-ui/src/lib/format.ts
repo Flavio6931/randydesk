@@ -106,6 +106,20 @@ export function formatBytes(bytes: number): string {
   return `${val.toFixed(val >= 100 ? 0 : 1)} ${units[idx]}`;
 }
 
+/** Formatea segundos restantes de transferencia en formato compacto (~45 s, ~1m 20s, ~2h 15m). */
+export function formatEta(secs: number | null | undefined): string {
+  if (secs == null || !Number.isFinite(secs) || secs <= 0) return '';
+  if (secs < 60) return `~${Math.ceil(secs)} s`;
+  if (secs < 3600) {
+    const m = Math.floor(secs / 60);
+    const s = Math.floor(secs % 60);
+    return `~${m}m ${s}s`;
+  }
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  return `~${h}h ${m}m`;
+}
+
 /** Etiqueta corta del códec para insignias y selectores. */
 export function codecLabel(codec: CodecKind): string {
   switch (codec) {
