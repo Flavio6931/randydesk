@@ -728,3 +728,17 @@
   - Empaquetado SFX `randydesk-bundle` (`target\release-sfx\release\RandyDesk.exe`): `20,494,848` bytes (`19.55 MiB`), SHA-256 `7a663465940691e5cc83bc3736fcb07c48d5dd34681a52b6ab478b7caead4479` (`RandyDesk.exe.sha256` ASCII limpio sin BOM).
   - Smoke test E2E en `%TEMP%\rd_v201_smoke`: `--apply-update --target ... --no-launch` (exit `0`, `23` archivos, `FileVersion`/`ProductVersion` = `2.0.1+2`, hashes EXE y DLL exactos, limpieza completa del directorio temporal).
 - **Próximos pasos:** Probar en vivo la actualización automática hacia `v2.0.1` en ambos equipos y validar consumo de CPU en decodificación H.264 GPU DXVA/D3D11 zero-copy.
+
+
+
+## 2026-12-11 — RandyDesk v2.0.2: Hotfix Marco Frameless Win32 (eliminación de doble barra de título)
+- **Resumen técnico:**
+  - `Cargo.toml` (+ `Cargo.lock`) y `apps/randydesk-flutter/pubspec.yaml`: bump a `2.0.2` (`2.0.2+3`).
+  - `apps/randydesk-flutter/windows/runner/{flutter_window.cpp,native_platform.h,native_platform.cpp}`: movido el bloque `DwmExtendFrameIntoClientArea` + `SetWindowPos(..., SWP_FRAMECHANGED)` fuera del constructor de `NativePlatform` hacia `NativePlatform::ApplyFramelessFrame()` (llamado tras asignar `FlutterWindow::native_platform_`, sincronizando además el HWND hijo con `GetClientRect`/`MoveWindow`) para que `WM_NCCALCSIZE` ya sea interceptado desde el primer cuadro; añadido manejo de `WM_NCACTIVATE` (`DefWindowProcW(..., -1)` cuando `!IsIconic`) para impedir repintados fantasma de barra nativa al cambiar foco.
+- **Verificación ejecutada:**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings**, 0 errores.
+  - `cargo test --workspace`: **160/160 passed**.
+  - `apps/randydesk-flutter`: `flutter analyze` (**No issues found!**), `flutter test` (**1/1 passed**), `flutter build windows --release` (`419,840` bytes, 0 warnings `/W4 /WX`).
+  - **Auditoría REA (`inspect_pe_imports`):** `RandyDesk.exe` (`8f5eb242...`) con **0** `MSVCP140`/`VCRUNTIME140` y **`flutter_windows.dll` (29 fns) en `delay_load`**.
+  - **Empaquetado SFX y Smoke Test:** `target\release-sfx\release\RandyDesk.exe` (`20,498,944` bytes / `19.55 MiB`, SHA-256 `0b7f3d81fe52774b39bfc4c4c42455e06e814707d4b9c0cb376284aa64f4f9fd`); smoke test síncrono `--apply-update --target ... --no-launch` (exit `0`, `23` archivos, `2.0.2+3`, hashes EXE y DLL 100% coincidentes).
+- **Próximos pasos:** Validar en vivo tras auto-actualizar a `v2.0.2` que la ventana muestra únicamente la barra Obsidian de Flutter y probar decodificación H.264 GPU en sesión remota.

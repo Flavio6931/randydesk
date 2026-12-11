@@ -130,17 +130,28 @@ NativePlatform::NativePlatform(flutter::FlutterEngine* engine,
     ::SetPropW(child_, kPropOrigProc, reinterpret_cast<HANDLE>(orig));
   }
 
-  // Forzar recálculo inmediato de WM_NCCALCSIZE para retirar la barra nativa
-  // antes de mostrar el primer cuadro, manteniendo sombra DWM de Windows 11.
-  if (top_level_) {
-    const MARGINS margins{0, 0, 0, 1};
-    ::DwmExtendFrameIntoClientArea(top_level_, &margins);
-    ::SetWindowPos(top_level_, nullptr, 0, 0, 0, 0,
-                   SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE |
-                       SWP_NOZORDER | SWP_NOACTIVATE);
-  }
-
   AddTrayIcon();
+}
+
+void NativePlatform::ApplyFramelessFrame() {
+  if (!top_level_ || !::IsWindow(top_level_)) {
+    return;
+  }
+  // Retira la barra nativa de Windows manteniendo sombra y esquinas redondeadas
+  // de Windows 11, ahora que `FlutterWindow::native_platform_` ya está activo.
+  const MARGINS margins{0, 0, 0, 1};
+  ::DwmExtendFrameIntoClientArea(top_level_, &margins);
+  ::SetWindowPos(top_level_, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE |
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+
+  if (child_ && ::IsWindow(child_)) {
+    RECT rect{};
+    if (::GetClientRect(top_level_, &rect)) {
+      ::MoveWindow(child_, rect.left, rect.top, rect.right - rect.left,
+                   rect.bottom - rect.top, TRUE);
+    }
+  }
 }
 
 NativePlatform::~NativePlatform() {
@@ -232,6 +243,17 @@ bool NativePlatform::HandleTopLevelMessage(HWND hwnd,
       }
       *result = 0;
       return true;
+    }
+
+    case WM_NCACTIVATE: {
+      if (!::IsIconic(hwnd)) {
+        // Evita que DefWindowProc repinte una barra de título nativa fantasma
+        // al cambiar el foco mientras el área cliente cubre toda la ventana.
+        *result = ::DefWindowProcW(hwnd, message, wparam,
+                                   static_cast<LPARAM>(-1));
+        return true;
+      }
+      return false;
     }
 
     case WM_NCHITTEST: {

@@ -28,6 +28,12 @@ class NativePlatform {
   NativePlatform(const NativePlatform&) = delete;
   NativePlatform& operator=(const NativePlatform&) = delete;
 
+  // Aplica el marco sin barra nativa (DWM + WM_NCCALCSIZE) y sincroniza el
+  // tamaño del HWND hijo Flutter. Debe llamarse después de asignar el puntero
+  // miembro en `FlutterWindow` para que `HandleTopLevelMessage` intercepte
+  // `WM_NCCALCSIZE`.
+  void ApplyFramelessFrame();
+
   // Libera icono de bandeja, subclase del hijo y canal antes de destruir el motor.
   void Shutdown();
 

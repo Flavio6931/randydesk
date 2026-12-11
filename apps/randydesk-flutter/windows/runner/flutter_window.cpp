@@ -31,6 +31,7 @@ bool FlutterWindow::OnCreate() {
   native_platform_ = std::make_unique<NativePlatform>(
       flutter_controller_->engine(), GetHandle(),
       flutter_controller_->view()->GetNativeWindow());
+  native_platform_->ApplyFramelessFrame();
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
