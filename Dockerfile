@@ -5,8 +5,8 @@ COPY Cargo.toml ./
 COPY crates/randydesk-proto ./crates/randydesk-proto
 COPY crates/randydesk-relay ./crates/randydesk-relay
 
-# Compila únicamente randydesk-proto y randydesk-relay en Linux (excluye dev-dependencies de Windows)
-RUN sed -i '/"crates\/randydesk-host"/d; /"crates\/randydesk-client"/d' Cargo.toml && \
+# Compila únicamente randydesk-proto y randydesk-relay en Linux (excluye crates Windows)
+RUN sed -i '/"crates\/randydesk-host"/d; /"crates\/randydesk-core"/d; /"crates\/randydesk-ffi"/d; /"crates\/randydesk-bundle"/d' Cargo.toml && \
     sed -i '/^\[dev-dependencies\]/,$d' crates/randydesk-relay/Cargo.toml && \
     rm -rf crates/randydesk-relay/tests && \
     cargo build --release -p randydesk-relay

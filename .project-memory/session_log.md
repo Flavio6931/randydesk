@@ -699,3 +699,14 @@
   - `cargo test --workspace`: **239/239** passed (`randydesk-bundle`: 9, `randydesk-client`: 28, `randydesk-core`: 54, `randydesk-ffi`: 6, `randydesk-host`: 62 + 3 `quic_loopback`, `randydesk-iced`: 5, `randydesk-proto`: 19, `randydesk-relay`: 2 `relay_e2e`, `randydesk-tauri`: 51).
   - Simulación real E2E `v1.0.19` -> `v2.0.0` en `%TEMP%\rd_v2_release_sim`: `--apply-update --no-launch` (exit `0`, 23 archivos, 0 `.rdnew`), `--probe-drop-target 500 500` (exit `0`, `DIR:...`), `--recycle-file C:\Windows\win.ini` (exit `1`), modo portátil SFX `--probe-drop-target 500 500` (exit `0`) y verificación de versión `2.0.0` en SFX, Flutter EXE (`2.0.0+1`) y `librandydesk.dll`.
 - **Próximos pasos:** Validar actualización en vivo `v1.0.19` -> `v2.0.0` en los equipos Senior y Junior y probar sesión remota completa sin procesos WebView2.
+
+
+## 2026-12-11 — Limpieza y reorganización del repositorio (arquitectura oficial Flutter + Rust FFI)
+- **Resumen técnico:**
+  - Eliminados clientes legados y archivos obsoletos (`crates/randydesk-client`, `crates/randydesk-tauri`, `apps/randydesk-ui`, `crates/randydesk-iced`, `render.yaml`, `dist/`) más carpeta y acceso directo de prueba del Escritorio (`RandyDesk-Flutter`, `RandyDesk Flutter.lnk`).
+  - Limpiado `Cargo.toml` / `Cargo.lock` (6 crates limpios, sin `eframe`/`tray-icon`/Tauri/Iced), `crates/randydesk-bundle/build.rs` (icono directo desde Flutter), `Dockerfile`, `.gitignore`, `README.md` y `.agents/AGENTS.md`.
+- **Verificación ejecutada:**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings** (`3.65 s`).
+  - `cargo test --workspace`: **155/155 passed** (`randydesk-bundle`: 9, `randydesk-core`: 54, `randydesk-ffi`: 6, `randydesk-host`: 62 + 3 `quic_loopback`, `randydesk-proto`: 19, `randydesk-relay`: 2 `relay_e2e`).
+  - `flutter analyze`: **No issues found!** · `flutter test`: **1/1 passed**.
+- **Próximos pasos:** Continuar evolución directa sobre `apps/randydesk-flutter` + `crates/randydesk-{proto,host,core,ffi,bundle}` (ej. decode H.264 por GPU / Modo Privacidad).

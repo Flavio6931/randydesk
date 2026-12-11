@@ -1,7 +1,0 @@
-services:
-  - type: web
-    name: randydesk-relay
-    runtime: docker
-    plan: free
-    healthCheckPath: /health
-    autoDeploy: true

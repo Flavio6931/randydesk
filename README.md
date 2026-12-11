@@ -1,28 +1,35 @@
 # RandyDesk
 
-Software ligero de escritorio remoto para Windows escrito en **Rust puro**, inspirado en RustDesk y optimizado para **sesiones ilimitadas (2–24+ horas)** sin depender de Tailscale ni servicios pagos.
+Escritorio remoto nativo para Windows construido con **Flutter (Dart AOT) + C++ Win32 + Rust FFI (`librandydesk.dll`)**, sin WebView2 ni límites de tiempo, con estética **Obsidian Craft 2.0**, cifrado extremo a extremo **X25519 + ChaCha20-Poly1305** y control de acceso por roles (`Senior` / `Junior`).
 
-## Cómo conectarse sin Tailscale (ID numérico + Relay E2E)
+## Estructura del proyecto
 
-1. **Tu servidor Relay (`randydesk-relay`):**
-   - **Para probar hoy en 10 segundos** desde tu PC (si tienes `cloudflared`):
-     ```powershell
-     .\dist\randydesk-relay.exe
-     cloudflared tunnel --url http://127.0.0.1:21119
-     ```
-     Copia la URL `https://xxxx.trycloudflare.com` que imprime `cloudflared`.
-   - **Para dejarlo gratis 24/7 en la nube:** conecta este repositorio en **Render** (incluye `Dockerfile` y `render.yaml` con `plan: free`).
-2. **En ambas PCs (la tuya y la de tu compañero):**
-   - Abran **`RandyDesk.exe`**, pulsen **`Configurar servidor Relay`** en la barra inferior y peguen la URL del Relay.
-   - El panel izquierdo mostrará **`● Listo en Internet (Relay)`** debajo de tu **ID de 9 dígitos** (ej. `482 910 331`).
-   - Escribe el ID de tu compañero, pon su contraseña/PIN y listo: todo el video, teclado y ratón viajan cifrados **E2E (X25519 + ChaCha20-Poly1305)**.
-
-*(En red local Wi-Fi/oficina funciona directo sin Relay escribiendo la IP `192.168.x.x`).*
+- `apps/randydesk-flutter/` — Interfaz oficial **Flutter (Dart AOT)** + runner C++ Win32 nativo (textura externa GPU, ventana frameless/Aero Snap, bandeja del sistema, Drag & Drop con coordenadas y diálogos nativos, sin plugins C++ externos).
+- `crates/randydesk-proto/` — Protocolo binario v9 (`bincode`), framing cancel-safe, STUN RFC 5389, cifrado E2E e IMA-ADPCM.
+- `crates/randydesk-host/` — Agente anfitrión Windows: captura DXGI/GDI, H.264 GPU Media Foundation / OpenH264, audio WASAPI, `SendInput`, bloqueo físico remoto, portapapeles universal, chat Named Pipe `SYSTEM`, transferencia de archivos con Drop exacto y servicio `RandyDeskService`.
+- `crates/randydesk-core/` — Motor cliente compartido (QUIC/P2P + Relay E2E, accesos, instalador Windows, auto-actualizador obligatorio SHA-256, `WH_KEYBOARD_LL`).
+- `crates/randydesk-ffi/` — Librería dinámica C ABI (`librandydesk.dll`) que conecta Flutter con `randydesk-core`.
+- `crates/randydesk-bundle/` — Empaquetador autodescomprimible SFX (`RandyDesk.exe`, 1 solo archivo) para auto-actualización y ejecución portátil.
+- `crates/randydesk-relay/` — Servidor Rendezvous Rust auto-hospedable (opcional, con `Dockerfile`).
+- `cloudflare-relay/` — Servidor Rendezvous + Relay E2E + `AccessControlDO` desplegado en Cloudflare Workers.
 
 ## Compilación y verificación
 
 ```powershell
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --workspace --release
+# 1. Verificación Rust (clippy + tests + librandydesk.dll Release)
+cargo clippy --workspace --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo test --workspace; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo build -p randydesk-ffi --release; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# 2. Compilación Flutter Windows Release
+Push-Location apps\randydesk-flutter
+flutter analyze; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+flutter test; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+flutter build windows --release; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+Pop-Location
+
+# 3. Empaquetado final en 1 solo RandyDesk.exe (SFX)
+$env:RANDYDESK_FLUTTER_BUNDLE_DIR = (Resolve-Path 'apps\randydesk-flutter\build\windows\x64\runner\Release').Path
+cargo build -p randydesk-bundle --release --target-dir target\release-sfx
+Remove-Item Env:\RANDYDESK_FLUTTER_BUNDLE_DIR
 ```
