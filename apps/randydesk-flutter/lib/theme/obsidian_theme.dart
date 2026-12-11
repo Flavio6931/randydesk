@@ -1,27 +1,29 @@
 import 'package:material_ui/material_ui.dart';
 
-/// Paleta y tokens de diseño Obsidian Craft 2.0 (paridad con la UI React/Tailwind).
+/// Paleta y tokens de diseño Obsidian Pro 2.5 (retrocompatible con Obsidian Craft 2.0).
 class Obsidian {
   Obsidian._();
 
   // Superficies
-  static const Color canvas = Color(0xFF0B0D11);
-  static const Color titlebar = Color(0xFF0E1117);
-  static const Color sidebar = Color(0xFF101319);
-  static const Color card = Color(0xFF141821);
-  static const Color elevated = Color(0xFF1B202C);
-  static const Color glass = Color(0xFF0F131C);
-  static const Color elevatedHover = Color(0xFF232A3A);
+  static const Color canvas = Color(0xFF090B10);
+  static const Color titlebar = Color(0xFF0C0F16);
+  static const Color sidebar = Color(0xFF0D1017);
+  static const Color card = Color(0xFF121621);
+  static const Color elevated = Color(0xFF191F2E);
+  static const Color glass = Color(0xFF0E121B);
+  static const Color elevatedHover = Color(0xFF21293C);
 
-  // Bordes
-  static const Color border = Color(0xFF1F2533);
-  static const Color borderStrong = Color(0xFF2A3347);
-  static const Color borderSoft = Color(0xFF252D3D);
+  // Bordes y reflejos de superficie
+  static const Color border = Color(0xFF1E2534);
+  static const Color borderSoft = Color(0xFF252E42);
+  static const Color borderStrong = Color(0xFF2E3951);
+  static const Color surfaceRim = Color(0x12FFFFFF);
 
   // Acentos
-  static const Color cobalt = Color(0xFF2F81F7);
-  static const Color cobaltLight = Color(0xFF79B8FF);
-  static const Color cobaltHover = Color(0xFF3B8CFF);
+  static const Color cobalt = Color(0xFF3B82F6);
+  static const Color cobaltLight = Color(0xFF93C5FD);
+  static const Color cobaltHover = Color(0xFF4F94FF);
+  static const Color cobaltGlow = Color(0x383B82F6);
   static const Color emerald = Color(0xFF10B981);
   static const Color emeraldLight = Color(0xFF6EE7B7);
   static const Color amber = Color(0xFFF59E0B);
@@ -38,13 +40,19 @@ class Obsidian {
   static const Color textDim = Color(0xFF6E7681);
   static const Color textCool = Color(0xFF9BA6B8);
 
-  static const String fontMono = 'Consolas';
+  // Tipografía
+  static const String fontUi = 'Inter';
+  static const String fontMono = 'JetBrainsMono';
 
+  // Sombras
   static const List<BoxShadow> shadowCard = [
     BoxShadow(color: Color(0x59000000), blurRadius: 12, offset: Offset(0, 4)),
   ];
   static const List<BoxShadow> shadowGlass = [
     BoxShadow(color: Color(0x99000000), blurRadius: 32, offset: Offset(0, 12)),
+  ];
+  static const List<BoxShadow> shadowFloating = [
+    BoxShadow(color: Color(0xB8000000), blurRadius: 28, offset: Offset(0, 12)),
   ];
 
   /// Colores de avatar/miniatura por `color_idx` (0..6).
@@ -61,6 +69,7 @@ class Obsidian {
   /// Color con opacidad `a` (0..1) sin depender de APIs deprecadas.
   static Color a(Color c, double a) => c.withAlpha((a * 255).round().clamp(0, 255));
 
+  /// Estilo tipográfico principal (Inter con fallback a Segoe UI).
   static TextStyle ui({
     double size = 13,
     FontWeight weight = FontWeight.w400,
@@ -69,7 +78,8 @@ class Obsidian {
     double? letterSpacing,
   }) =>
       TextStyle(
-        fontFamily: 'Segoe UI',
+        fontFamily: fontUi,
+        fontFamilyFallback: const ['Segoe UI'],
         fontSize: size,
         fontWeight: weight,
         color: color,
@@ -78,29 +88,34 @@ class Obsidian {
         decoration: TextDecoration.none,
       );
 
+  /// Estilo tipográfico monoespaciado tabular (JetBrainsMono con fallback a Consolas).
   static TextStyle mono({
     double size = 12,
     FontWeight weight = FontWeight.w400,
     Color color = text,
     double? letterSpacing,
+    double? height,
   }) =>
       TextStyle(
         fontFamily: fontMono,
+        fontFamilyFallback: const ['Consolas'],
+        fontFeatures: const [FontFeature.tabularFigures()],
         fontSize: size,
         fontWeight: weight,
         color: color,
         letterSpacing: letterSpacing,
+        height: height,
         decoration: TextDecoration.none,
       );
 
-  /// Tema Material oscuro Obsidian para toda la app.
+  /// Tema Material oscuro Obsidian Pro 2.5 para toda la app.
   static ThemeData themeData() {
     return ThemeData(
       useMaterial3: true,
       brightness: Brightness.dark,
       scaffoldBackgroundColor: canvas,
       canvasColor: canvas,
-      fontFamily: 'Segoe UI',
+      fontFamily: fontUi,
       colorScheme: const ColorScheme.dark(
         primary: cobalt,
         secondary: emerald,
@@ -116,11 +131,12 @@ class Obsidian {
       scrollbarTheme: ScrollbarThemeData(
         thickness: WidgetStateProperty.all(6),
         radius: const Radius.circular(9999),
-        thumbColor: WidgetStateProperty.all(border),
+        thumbColor: WidgetStateProperty.all(borderStrong),
       ),
       popupMenuTheme: PopupMenuThemeData(
         color: elevated,
         surfaceTintColor: const Color(0x00000000),
+        elevation: 8,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(10),
           side: const BorderSide(color: borderStrong),
@@ -132,9 +148,10 @@ class Obsidian {
           color: elevated,
           borderRadius: BorderRadius.circular(6),
           border: Border.all(color: borderStrong),
+          boxShadow: shadowCard,
         ),
         textStyle: ui(size: 11.5),
-        waitDuration: const Duration(milliseconds: 400),
+        waitDuration: const Duration(milliseconds: 380),
       ),
     );
   }

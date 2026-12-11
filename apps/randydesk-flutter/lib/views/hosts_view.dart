@@ -5,12 +5,14 @@ import 'package:material_ui/material_ui.dart';
 import '../models/dtos.dart';
 import '../theme/obsidian_theme.dart';
 import '../widgets/host_modals.dart';
+import '../widgets/obsidian_primitives.dart';
 
 enum _HostFilter { recent, favorites, all }
 
 enum _ViewMode { grid, list }
 
-/// Vista principal Equipos: barra de conexión rápida, filtros, búsqueda y tarjetas/tabla.
+/// Vista principal Equipos (Obsidian Pro 2.5): cabecera editorial, barra de conexión
+/// rápida con foco luminoso, filtros, búsqueda y tarjetas/lista compacta.
 class HostsView extends StatefulWidget {
   const HostsView({
     super.key,
@@ -22,6 +24,7 @@ class HostsView extends StatefulWidget {
     required this.onOpenEditModal,
     required this.onDeleteHost,
     required this.onToggleFavorite,
+    this.onOpenQuickConnect,
     this.showLocalSystemBanner = false,
     this.localSystemActionLabel = 'Instalar en Windows',
     this.localSystemBusy = false,
@@ -49,6 +52,7 @@ class HostsView extends StatefulWidget {
   final ValueChanged<HostItemDto> onOpenEditModal;
   final ValueChanged<HostItemDto> onDeleteHost;
   final ValueChanged<HostItemDto> onToggleFavorite;
+  final VoidCallback? onOpenQuickConnect;
 
   final bool showLocalSystemBanner;
   final String localSystemActionLabel;
@@ -62,19 +66,35 @@ class HostsView extends StatefulWidget {
 
 class _HostsViewState extends State<HostsView> {
   final TextEditingController _quickAddrCtrl = TextEditingController();
+  final FocusNode _quickAddrFocus = FocusNode();
   final TextEditingController _searchCtrl = TextEditingController();
   final Map<String, Uint8List?> _thumbCache = <String, Uint8List?>{};
 
+  bool _quickAddrFocused = false;
   String _quickCodec = 'H264';
   _HostFilter _filter = _HostFilter.all;
   _ViewMode _viewMode = _ViewMode.grid;
   String _search = '';
 
   @override
+  void initState() {
+    super.initState();
+    _quickAddrFocus.addListener(_handleQuickFocusChange);
+  }
+
+  @override
   void dispose() {
+    _quickAddrFocus.removeListener(_handleQuickFocusChange);
+    _quickAddrFocus.dispose();
     _quickAddrCtrl.dispose();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _handleQuickFocusChange() {
+    if (_quickAddrFocused != _quickAddrFocus.hasFocus && mounted) {
+      setState(() => _quickAddrFocused = _quickAddrFocus.hasFocus);
+    }
   }
 
   Uint8List? _decodeThumb(String? dataUrl) {
@@ -151,9 +171,9 @@ class _HostsViewState extends State<HostsView> {
       children: [
         if (widget.showLocalSystemBanner) _buildLocalSystemBanner(),
 
-        // Cabecera + barra de comandos
+        // Cabecera compacta + barra de comandos + controles de vista
         Container(
-          padding: const EdgeInsets.fromLTRB(24, 20, 24, 16),
+          padding: const EdgeInsets.fromLTRB(24, 14, 24, 14),
           decoration: const BoxDecoration(
             color: Obsidian.canvas,
             border: Border(bottom: BorderSide(color: Obsidian.border)),
@@ -161,236 +181,11 @@ class _HostsViewState extends State<HostsView> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Control remoto',
-                          style: Obsidian.ui(
-                            size: 18,
-                            weight: FontWeight.w600,
-                            color: Obsidian.textStrong,
-                            letterSpacing: -0.2,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          'Conéctate al instante por ID de 9 dígitos, IP LAN o Tailscale con cifrado E2E.',
-                          style: Obsidian.ui(size: 12.5, color: Obsidian.textMuted),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: Obsidian.card,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: Obsidian.border),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(LucideIcons.wifi, size: 14, color: Obsidian.emerald),
-                        const SizedBox(width: 8),
-                        Text(
-                          '$onlineCount equipo(s) en línea ahora',
-                          style: Obsidian.ui(size: 11.5, color: Obsidian.textMuted),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 16),
-
-              // Seamless Command Bar
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: Obsidian.card,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Obsidian.border),
-                  boxShadow: Obsidian.shadowCard,
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Row(
-                        children: [
-                          const SizedBox(width: 10),
-                          const Icon(LucideIcons.monitor, size: 16, color: Obsidian.textDim),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: TextField(
-                              controller: _quickAddrCtrl,
-                              style: Obsidian.mono(size: 13.5, color: Obsidian.textStrong),
-                              decoration: InputDecoration(
-                                border: InputBorder.none,
-                                isDense: true,
-                                contentPadding: const EdgeInsets.symmetric(vertical: 8),
-                                hintText:
-                                    'ID de 9 dígitos o IP local (ej. 482 910 374 o 192.168.1.25)',
-                                hintStyle: Obsidian.ui(size: 13, color: Obsidian.textDim),
-                              ),
-                              onChanged: (_) => setState(() {}),
-                              onSubmitted: (_) => _handleQuickConnect(),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Container(width: 1, height: 24, color: Obsidian.border),
-                    const SizedBox(width: 8),
-                    _CodecSelect(
-                      value: _quickCodec,
-                      onChanged: (v) => setState(() => _quickCodec = v),
-                    ),
-                    const SizedBox(width: 8),
-                    ValueListenableBuilder<TextEditingValue>(
-                      valueListenable: _quickAddrCtrl,
-                      builder: (_, val, _) {
-                        final enabled = val.text.trim().isNotEmpty;
-                        return ElevatedButton(
-                          onPressed: enabled ? _handleQuickConnect : null,
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: Obsidian.cobalt,
-                            foregroundColor: Obsidian.textStrong,
-                            disabledBackgroundColor: Obsidian.a(Obsidian.cobalt, 0.40),
-                            disabledForegroundColor: Obsidian.a(Obsidian.textStrong, 0.55),
-                            minimumSize: const Size(0, 36),
-                            padding: const EdgeInsets.symmetric(horizontal: 16),
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                'Conectar',
-                                style: Obsidian.ui(
-                                  size: 13,
-                                  weight: FontWeight.w600,
-                                  color: Obsidian.textStrong,
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              const Icon(LucideIcons.arrowRight, size: 14),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
-                    const SizedBox(width: 8),
-                    TextButton.icon(
-                      onPressed: () => widget.onOpenAddModal(_quickAddrCtrl.text.trim()),
-                      style: TextButton.styleFrom(
-                        backgroundColor: Obsidian.elevated,
-                        foregroundColor: Obsidian.text,
-                        minimumSize: const Size(0, 36),
-                        padding: const EdgeInsets.symmetric(horizontal: 14),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                          side: const BorderSide(color: Obsidian.borderStrong),
-                        ),
-                      ),
-                      icon: const Icon(LucideIcons.plus, size: 14),
-                      label: Text('Agregar', style: Obsidian.ui(size: 12.5, weight: FontWeight.w500)),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 14),
-
-              // Filtros + búsqueda + Grid/List
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(4),
-                    decoration: BoxDecoration(
-                      color: Obsidian.card,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: Obsidian.border),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _FilterChipBtn(
-                          label: 'Recientes',
-                          active: _filter == _HostFilter.recent,
-                          onTap: () => setState(() => _filter = _HostFilter.recent),
-                        ),
-                        _FilterChipBtn(
-                          label: 'Favoritos',
-                          active: _filter == _HostFilter.favorites,
-                          onTap: () => setState(() => _filter = _HostFilter.favorites),
-                        ),
-                        _FilterChipBtn(
-                          label: 'Todos (${widget.hosts.length})',
-                          active: _filter == _HostFilter.all,
-                          onTap: () => setState(() => _filter = _HostFilter.all),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      SizedBox(
-                        width: 210,
-                        height: 32,
-                        child: TextField(
-                          controller: _searchCtrl,
-                          style: Obsidian.ui(size: 12, color: Obsidian.textStrong),
-                          decoration: obsidianInputDecoration(
-                            hint: 'Buscar equipo o ID...',
-                            contentPadding:
-                                const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                            prefixIcon: const Icon(
-                              LucideIcons.search,
-                              size: 14,
-                              color: Obsidian.textDim,
-                            ),
-                          ),
-                          onChanged: (v) => setState(() => _search = v),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Container(
-                        padding: const EdgeInsets.all(2),
-                        decoration: BoxDecoration(
-                          color: Obsidian.card,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: Obsidian.border),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _ViewToggleBtn(
-                              icon: LucideIcons.layoutGrid,
-                              tooltip: 'Vista en cuadrícula',
-                              active: _viewMode == _ViewMode.grid,
-                              onTap: () => setState(() => _viewMode = _ViewMode.grid),
-                            ),
-                            _ViewToggleBtn(
-                              icon: LucideIcons.list,
-                              tooltip: 'Vista en lista compacta',
-                              active: _viewMode == _ViewMode.list,
-                              onTap: () => setState(() => _viewMode = _ViewMode.list),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+              _buildHeaderRow(onlineCount),
+              const SizedBox(height: 12),
+              _buildCommandBar(),
+              const SizedBox(height: 12),
+              _buildFilterBar(),
             ],
           ),
         ),
@@ -407,24 +202,309 @@ class _HostsViewState extends State<HostsView> {
     );
   }
 
+  /// Fila superior editorial: título, estado de presencia en vivo y atajo `Ctrl+K`.
+  Widget _buildHeaderRow(int onlineCount) {
+    final hasOnline = onlineCount > 0;
+    return Row(
+      children: [
+        Text(
+          'Control remoto',
+          style: Obsidian.ui(
+            size: 17,
+            weight: FontWeight.w600,
+            color: Obsidian.textStrong,
+            letterSpacing: -0.25,
+          ),
+        ),
+        const SizedBox(width: 12),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+          decoration: BoxDecoration(
+            color: hasOnline ? Obsidian.a(Obsidian.emerald, 0.10) : Obsidian.card,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: hasOnline ? Obsidian.a(Obsidian.emerald, 0.28) : Obsidian.border,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ObsidianPulseDot(
+                color: hasOnline ? Obsidian.emerald : Obsidian.textDim,
+                size: 6.5,
+                animate: hasOnline,
+              ),
+              const SizedBox(width: 7),
+              Text(
+                hasOnline ? '$onlineCount en línea' : 'Sin equipos en línea',
+                style: Obsidian.ui(
+                  size: 11.5,
+                  weight: FontWeight.w500,
+                  color: hasOnline ? Obsidian.emeraldLight : Obsidian.textMuted,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const Spacer(),
+        if (widget.onOpenQuickConnect != null)
+          Tooltip(
+            message: 'Abrir conexión rápida (Ctrl+K)',
+            child: ObsidianKeycap(
+              label: 'Ctrl+K',
+              onTap: widget.onOpenQuickConnect,
+            ),
+          ),
+      ],
+    );
+  }
+
+  /// Barra de conexión rápida con halo Cobalt animado al enfocar el campo.
+  Widget _buildCommandBar() {
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 150),
+      curve: Curves.easeOut,
+      decoration: BoxDecoration(
+        color: Obsidian.card,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: _quickAddrFocused ? Obsidian.cobalt : Obsidian.border,
+        ),
+        boxShadow: _quickAddrFocused
+            ? const [
+                BoxShadow(color: Obsidian.cobaltGlow, blurRadius: 14),
+                ...Obsidian.shadowCard,
+              ]
+            : Obsidian.shadowCard,
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(11),
+        child: CustomPaint(
+          foregroundPainter: _TopRimHairlinePainter(
+            radius: 12,
+            color: _quickAddrFocused
+                ? Obsidian.a(Obsidian.cobaltLight, 0.24)
+                : Obsidian.surfaceRim,
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 6),
+            child: Row(
+              children: [
+                Expanded(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onTap: _quickAddrFocus.requestFocus,
+                    child: Row(
+                      children: [
+                        const SizedBox(width: 9),
+                        AnimatedSwitcher(
+                          duration: const Duration(milliseconds: 150),
+                          child: Icon(
+                            LucideIcons.monitor,
+                            key: ValueKey<bool>(_quickAddrFocused),
+                            size: 15,
+                            color: _quickAddrFocused
+                                ? Obsidian.cobaltLight
+                                : Obsidian.textDim,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: TextField(
+                            controller: _quickAddrCtrl,
+                            focusNode: _quickAddrFocus,
+                            cursorColor: Obsidian.cobaltLight,
+                            style: Obsidian.mono(
+                              size: 13.5,
+                              color: Obsidian.textStrong,
+                            ),
+                            decoration: InputDecoration(
+                              border: InputBorder.none,
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                              hintText: 'ID de 9 dígitos o IP local (ej. 482 910 374)',
+                              hintStyle: Obsidian.ui(
+                                size: 12.5,
+                                color: Obsidian.textDim,
+                              ),
+                            ),
+                            onSubmitted: (_) => _handleQuickConnect(),
+                          ),
+                        ),
+                        ValueListenableBuilder<TextEditingValue>(
+                          valueListenable: _quickAddrCtrl,
+                          builder: (_, val, _) {
+                            if (val.text.isEmpty) return const SizedBox.shrink();
+                            return _CompactIconBtn(
+                              icon: LucideIcons.x,
+                              size: 13,
+                              tooltip: 'Limpiar dirección',
+                              onTap: () {
+                                _quickAddrCtrl.clear();
+                                _quickAddrFocus.requestFocus();
+                              },
+                            );
+                          },
+                        ),
+                        const SizedBox(width: 4),
+                      ],
+                    ),
+                  ),
+                ),
+                Container(width: 1, height: 22, color: Obsidian.border),
+                const SizedBox(width: 8),
+                _CodecSelect(
+                  value: _quickCodec,
+                  onChanged: (v) => setState(() => _quickCodec = v),
+                ),
+                const SizedBox(width: 8),
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _quickAddrCtrl,
+                  builder: (_, val, _) {
+                    final enabled = val.text.trim().isNotEmpty;
+                    return _ConnectPrimaryBtn(
+                      enabled: enabled,
+                      onPressed: enabled ? _handleQuickConnect : null,
+                    );
+                  },
+                ),
+                const SizedBox(width: 6),
+                _AddSecondaryBtn(
+                  onPressed: () => widget.onOpenAddModal(_quickAddrCtrl.text.trim()),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Fila de filtros de lista, búsqueda local y alternador cuadrícula/lista.
+  Widget _buildFilterBar() {
+    return SizedBox(
+      width: double.infinity,
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 12,
+        runSpacing: 8,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(3),
+            decoration: BoxDecoration(
+              color: Obsidian.card,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Obsidian.border),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _FilterChipBtn(
+                  label: 'Recientes',
+                  active: _filter == _HostFilter.recent,
+                  onTap: () => setState(() => _filter = _HostFilter.recent),
+                ),
+                _FilterChipBtn(
+                  label: 'Favoritos',
+                  active: _filter == _HostFilter.favorites,
+                  onTap: () => setState(() => _filter = _HostFilter.favorites),
+                ),
+                _FilterChipBtn(
+                  label: 'Todos (${widget.hosts.length})',
+                  active: _filter == _HostFilter.all,
+                  onTap: () => setState(() => _filter = _HostFilter.all),
+                ),
+              ],
+            ),
+          ),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: 220,
+                height: 32,
+                child: TextField(
+                  controller: _searchCtrl,
+                  cursorColor: Obsidian.cobaltLight,
+                  style: Obsidian.ui(size: 12, color: Obsidian.textStrong),
+                  decoration: obsidianInputDecoration(
+                    hint: 'Buscar equipo o ID...',
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    prefixIcon: const Icon(
+                      LucideIcons.search,
+                      size: 13.5,
+                      color: Obsidian.textDim,
+                    ),
+                    suffixIcon: _search.isNotEmpty
+                        ? _CompactIconBtn(
+                            icon: LucideIcons.x,
+                            size: 12.5,
+                            tooltip: 'Borrar búsqueda',
+                            onTap: () {
+                              _searchCtrl.clear();
+                              setState(() => _search = '');
+                            },
+                          )
+                        : null,
+                  ).copyWith(
+                    prefixIconConstraints: const BoxConstraints.tightFor(width: 32, height: 32),
+                    suffixIconConstraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                  ),
+                  onChanged: (v) => setState(() => _search = v),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  color: Obsidian.card,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Obsidian.border),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _ViewToggleBtn(
+                      icon: LucideIcons.layoutGrid,
+                      tooltip: 'Vista en cuadrícula',
+                      active: _viewMode == _ViewMode.grid,
+                      onTap: () => setState(() => _viewMode = _ViewMode.grid),
+                    ),
+                    _ViewToggleBtn(
+                      icon: LucideIcons.list,
+                      tooltip: 'Vista en lista compacta',
+                      active: _viewMode == _ViewMode.list,
+                      onTap: () => setState(() => _viewMode = _ViewMode.list),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildLocalSystemBanner() {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
       decoration: BoxDecoration(
-        color: Obsidian.a(Obsidian.amber, 0.10),
-        border: Border(bottom: BorderSide(color: Obsidian.a(Obsidian.amber, 0.30))),
+        color: Obsidian.a(Obsidian.amber, 0.09),
+        border: Border(bottom: BorderSide(color: Obsidian.a(Obsidian.amber, 0.28))),
       ),
       child: Row(
         children: [
           Container(
-            width: 32,
-            height: 32,
+            width: 30,
+            height: 30,
             decoration: BoxDecoration(
-              color: Obsidian.a(Obsidian.amber, 0.15),
+              color: Obsidian.a(Obsidian.amber, 0.14),
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Obsidian.a(Obsidian.amber, 0.35)),
+              border: Border.all(color: Obsidian.a(Obsidian.amber, 0.34)),
             ),
-            child: const Icon(LucideIcons.shieldAlert, size: 16, color: Obsidian.amberLight),
+            child: const Icon(LucideIcons.shieldAlert, size: 15, color: Obsidian.amberLight),
           ),
           const SizedBox(width: 10),
           Expanded(
@@ -448,9 +528,10 @@ class _HostsViewState extends State<HostsView> {
             style: ElevatedButton.styleFrom(
               backgroundColor: Obsidian.amber,
               foregroundColor: Obsidian.canvas,
-              minimumSize: const Size(0, 32),
+              elevation: 0,
+              minimumSize: const Size(0, 30),
               padding: const EdgeInsets.symmetric(horizontal: 12),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
             ),
             child: Text(
               widget.localSystemBusy ? 'Aplicando...' : widget.localSystemActionLabel,
@@ -458,14 +539,13 @@ class _HostsViewState extends State<HostsView> {
             ),
           ),
           const SizedBox(width: 6),
-          Tooltip(
-            message: 'Ocultar aviso por ahora',
-            child: IconButton(
-              onPressed: widget.onDismissLocalSystemBanner,
-              icon: const Icon(LucideIcons.x, size: 14, color: Obsidian.amberLight),
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints.tightFor(width: 28, height: 28),
-            ),
+          _CompactIconBtn(
+            icon: LucideIcons.x,
+            size: 14,
+            color: Obsidian.amberLight,
+            hoverColor: Obsidian.amberPale,
+            tooltip: 'Ocultar aviso por ahora',
+            onTap: widget.onDismissLocalSystemBanner,
           ),
         ],
       ),
@@ -477,63 +557,88 @@ class _HostsViewState extends State<HostsView> {
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
-        child: Container(
-          width: double.infinity,
-          constraints: const BoxConstraints(maxHeight: 280),
-          decoration: BoxDecoration(
-            color: Obsidian.a(Obsidian.sidebar, 0.45),
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: Obsidian.border),
-          ),
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: Obsidian.card,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: Obsidian.border),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 460, maxHeight: 280),
+          child: ObsidianSurface(
+            color: Obsidian.a(Obsidian.sidebar, 0.72),
+            borderColor: Obsidian.border,
+            radius: 14,
+            padding: const EdgeInsets.all(28),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Container(
+                  width: 46,
+                  height: 46,
+                  decoration: BoxDecoration(
+                    color: Obsidian.card,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Obsidian.borderSoft),
+                  ),
+                  child: Icon(
+                    hasSearch ? LucideIcons.search : LucideIcons.monitor,
+                    size: 19,
+                    color: Obsidian.textDim,
+                  ),
                 ),
-                child: const Icon(LucideIcons.monitor, size: 20, color: Obsidian.textDim),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                hasSearch ? 'Sin resultados para tu búsqueda' : 'No hay equipos en esta vista',
-                style: Obsidian.ui(size: 14, weight: FontWeight.w600, color: Obsidian.text),
-              ),
-              const SizedBox(height: 4),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 340),
-                child: Text(
+                const SizedBox(height: 12),
+                Text(
+                  hasSearch ? 'Sin resultados para tu búsqueda' : 'No hay equipos en esta vista',
+                  style: Obsidian.ui(size: 14, weight: FontWeight.w600, color: Obsidian.textStrong),
+                ),
+                const SizedBox(height: 4),
+                Text(
                   hasSearch
                       ? 'Prueba con otro nombre o borra el filtro de búsqueda.'
                       : 'Agrega tus equipos frecuentes para ver su presencia en línea y conectarte en un clic.',
                   textAlign: TextAlign.center,
                   style: Obsidian.ui(size: 12.5, color: Obsidian.textMuted),
                 ),
-              ),
-              if (!hasSearch) ...[
                 const SizedBox(height: 16),
-                ElevatedButton.icon(
-                  onPressed: () => widget.onOpenAddModal(''),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Obsidian.cobalt,
-                    foregroundColor: Obsidian.textStrong,
-                    minimumSize: const Size(0, 36),
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                if (hasSearch)
+                  TextButton(
+                    onPressed: () {
+                      _searchCtrl.clear();
+                      setState(() => _search = '');
+                    },
+                    style: TextButton.styleFrom(
+                      backgroundColor: Obsidian.elevated,
+                      foregroundColor: Obsidian.text,
+                      minimumSize: const Size(0, 34),
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        side: const BorderSide(color: Obsidian.borderStrong),
+                      ),
+                    ),
+                    child: Text(
+                      'Limpiar búsqueda',
+                      style: Obsidian.ui(size: 12.5, weight: FontWeight.w500),
+                    ),
+                  )
+                else
+                  ElevatedButton.icon(
+                    onPressed: () => widget.onOpenAddModal(''),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Obsidian.cobalt,
+                      foregroundColor: Obsidian.textStrong,
+                      elevation: 0,
+                      minimumSize: const Size(0, 34),
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                    icon: const Icon(LucideIcons.plus, size: 14),
+                    label: Text(
+                      'Agregar primer equipo',
+                      style: Obsidian.ui(
+                        size: 12.5,
+                        weight: FontWeight.w600,
+                        color: Obsidian.textStrong,
+                      ),
+                    ),
                   ),
-                  icon: const Icon(LucideIcons.plus, size: 14),
-                  label: Text(
-                    'Agregar primer equipo',
-                    style: Obsidian.ui(size: 12.5, weight: FontWeight.w600, color: Obsidian.textStrong),
-                  ),
-                ),
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -544,16 +649,16 @@ class _HostsViewState extends State<HostsView> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final w = constraints.maxWidth;
-        final cols = w >= 1400 ? 4 : (w >= 1140 ? 3 : (w >= 540 ? 2 : 1));
-        const spacing = 16.0;
-        final usableW = (w - 48 - spacing * (cols - 1)).clamp(200.0, 2000.0);
+        final cols = w >= 1220 ? 4 : (w >= 820 ? 3 : (w >= 520 ? 2 : 1));
+        const spacing = 14.0;
+        final usableW = (w - 48 - spacing * (cols - 1)).clamp(200.0, 2400.0);
         final cardW = usableW / cols;
-        // 16:9 aproximado en miniatura + ~90px pie de tarjeta
-        final thumbH = (cardW * 9 / 16).clamp(132.0, 190.0);
-        final cardH = thumbH + 92;
+        // Proporción 16:9 acotada + 86 px pie compacto para 3×2 tarjetas completas en 1280×800.
+        final thumbH = (cardW * 9 / 16).clamp(112.0, 160.0);
+        final cardH = thumbH + 86.0;
 
         return GridView.builder(
-          padding: const EdgeInsets.all(24),
+          padding: const EdgeInsets.fromLTRB(24, 18, 24, 20),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: cols,
             crossAxisSpacing: spacing,
@@ -594,98 +699,38 @@ class _HostsViewState extends State<HostsView> {
   }
 
   Widget _buildList(List<HostItemDto> filtered) {
+    final headerStyle = Obsidian.ui(
+      size: 11.5,
+      weight: FontWeight.w500,
+      color: Obsidian.textMuted,
+    );
+
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(24),
-      child: Container(
-        decoration: BoxDecoration(
-          color: Obsidian.card,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Obsidian.border),
-          boxShadow: Obsidian.shadowCard,
-        ),
-        clipBehavior: Clip.antiAlias,
+      padding: const EdgeInsets.fromLTRB(24, 18, 24, 24),
+      child: ObsidianSurface(
+        padding: EdgeInsets.zero,
+        radius: 12,
+        color: Obsidian.card,
+        borderColor: Obsidian.border,
+        shadows: Obsidian.shadowCard,
         child: Column(
           children: [
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
               decoration: BoxDecoration(
-                color: Obsidian.a(Obsidian.sidebar, 0.7),
+                color: Obsidian.a(Obsidian.sidebar, 0.78),
                 border: const Border(bottom: BorderSide(color: Obsidian.border)),
               ),
               child: Row(
                 children: [
-                  Expanded(
-                    flex: 3,
-                    child: Text(
-                      'EQUIPO',
-                      style: Obsidian.ui(
-                        size: 11,
-                        weight: FontWeight.w600,
-                        color: Obsidian.textDim,
-                        letterSpacing: 0.6,
-                      ),
-                    ),
-                  ),
-                  Expanded(
-                    flex: 2,
-                    child: Text(
-                      'DIRECCIÓN / ID',
-                      style: Obsidian.ui(
-                        size: 11,
-                        weight: FontWeight.w600,
-                        color: Obsidian.textDim,
-                        letterSpacing: 0.6,
-                      ),
-                    ),
-                  ),
-                  Expanded(
-                    flex: 2,
-                    child: Text(
-                      'ESTADO',
-                      style: Obsidian.ui(
-                        size: 11,
-                        weight: FontWeight.w600,
-                        color: Obsidian.textDim,
-                        letterSpacing: 0.6,
-                      ),
-                    ),
-                  ),
+                  Expanded(flex: 3, child: Text('Equipo', style: headerStyle)),
+                  Expanded(flex: 2, child: Text('Dirección / ID', style: headerStyle)),
+                  Expanded(flex: 2, child: Text('Estado', style: headerStyle)),
+                  SizedBox(width: 82, child: Text('Códec', style: headerStyle)),
+                  Expanded(flex: 2, child: Text('Última conexión', style: headerStyle)),
                   SizedBox(
-                    width: 80,
-                    child: Text(
-                      'CÓDEC',
-                      style: Obsidian.ui(
-                        size: 11,
-                        weight: FontWeight.w600,
-                        color: Obsidian.textDim,
-                        letterSpacing: 0.6,
-                      ),
-                    ),
-                  ),
-                  Expanded(
-                    flex: 2,
-                    child: Text(
-                      'ÚLTIMA CONEXIÓN',
-                      style: Obsidian.ui(
-                        size: 11,
-                        weight: FontWeight.w600,
-                        color: Obsidian.textDim,
-                        letterSpacing: 0.6,
-                      ),
-                    ),
-                  ),
-                  SizedBox(
-                    width: 210,
-                    child: Text(
-                      'ACCIONES',
-                      textAlign: TextAlign.right,
-                      style: Obsidian.ui(
-                        size: 11,
-                        weight: FontWeight.w600,
-                        color: Obsidian.textDim,
-                        letterSpacing: 0.6,
-                      ),
-                    ),
+                    width: 212,
+                    child: Text('Acciones', textAlign: TextAlign.right, style: headerStyle),
                   ),
                 ],
               ),
@@ -721,65 +766,110 @@ class _HostsViewState extends State<HostsView> {
   }
 }
 
-class _CodecSelect extends StatelessWidget {
+/// Selector de códec de video en la barra de conexión rápida.
+class _CodecSelect extends StatefulWidget {
   const _CodecSelect({required this.value, required this.onChanged});
   final String value;
   final ValueChanged<String> onChanged;
 
   @override
+  State<_CodecSelect> createState() => _CodecSelectState();
+}
+
+class _CodecSelectState extends State<_CodecSelect> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
-    return Container(
-      height: 36,
-      padding: const EdgeInsets.symmetric(horizontal: 10),
-      decoration: BoxDecoration(
-        color: Obsidian.elevated,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Obsidian.borderSoft),
-      ),
-      child: DropdownButtonHideUnderline(
-        child: DropdownButton<String>(
-          value: value,
-          dropdownColor: Obsidian.elevated,
-          icon: const Icon(LucideIcons.chevronDown, size: 14, color: Obsidian.textMuted),
-          style: Obsidian.ui(size: 12, weight: FontWeight.w500, color: Obsidian.text),
-          items: const [
-            DropdownMenuItem(value: 'H264', child: Text('H.264 (GPU / Fluido)')),
-            DropdownMenuItem(value: 'Jpeg', child: Text('JPEG (Equilibrado)')),
-            DropdownMenuItem(value: 'Lz4Rgba', child: Text('LZ4 (LAN sin pérdida)')),
-          ],
-          onChanged: (v) {
-            if (v != null) onChanged(v);
-          },
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 120),
+        height: 34,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: _hovered ? Obsidian.elevatedHover : Obsidian.elevated,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: _hovered ? Obsidian.borderStrong : Obsidian.borderSoft,
+          ),
+        ),
+        child: DropdownButtonHideUnderline(
+          child: DropdownButton<String>(
+            value: widget.value,
+            isDense: true,
+            dropdownColor: Obsidian.elevated,
+            focusColor: const Color(0x00000000),
+            borderRadius: BorderRadius.circular(8),
+            icon: const Padding(
+              padding: EdgeInsets.only(left: 6),
+              child: Icon(LucideIcons.chevronDown, size: 13.5, color: Obsidian.textMuted),
+            ),
+            style: Obsidian.ui(size: 12, weight: FontWeight.w500, color: Obsidian.text),
+            items: const [
+              DropdownMenuItem(value: 'H264', child: Text('H.264 (GPU)')),
+              DropdownMenuItem(value: 'Jpeg', child: Text('JPEG')),
+              DropdownMenuItem(value: 'Lz4Rgba', child: Text('LZ4 LAN')),
+            ],
+            onChanged: (v) {
+              if (v != null) widget.onChanged(v);
+            },
+          ),
         ),
       ),
     );
   }
 }
 
-class _FilterChipBtn extends StatelessWidget {
-  const _FilterChipBtn({required this.label, required this.active, required this.onTap});
-  final String label;
-  final bool active;
-  final VoidCallback onTap;
+/// Botón primario `Conectar` limpio (sin flechas decorativas) con hover Cobalt nítido.
+class _ConnectPrimaryBtn extends StatefulWidget {
+  const _ConnectPrimaryBtn({required this.enabled, required this.onPressed});
+  final bool enabled;
+  final VoidCallback? onPressed;
+
+  @override
+  State<_ConnectPrimaryBtn> createState() => _ConnectPrimaryBtnState();
+}
+
+class _ConnectPrimaryBtnState extends State<_ConnectPrimaryBtn> {
+  bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
+    final bg = !widget.enabled
+        ? Obsidian.a(Obsidian.cobalt, 0.28)
+        : (_hovered ? Obsidian.cobaltHover : Obsidian.cobalt);
+    final fg = widget.enabled
+        ? Obsidian.textStrong
+        : Obsidian.a(Obsidian.textStrong, 0.45);
+
     return MouseRegion(
-      cursor: SystemMouseCursors.click,
+      cursor: widget.enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+        onTap: widget.onPressed,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          height: 34,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: active ? Obsidian.elevated : const Color(0x00000000),
-            borderRadius: BorderRadius.circular(6),
+            color: bg,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: widget.enabled
+                  ? Obsidian.a(Obsidian.cobaltLight, _hovered ? 0.35 : 0.18)
+                  : Obsidian.a(Obsidian.cobalt, 0.18),
+            ),
           ),
           child: Text(
-            label,
+            'Conectar',
             style: Obsidian.ui(
-              size: 12,
-              weight: FontWeight.w500,
-              color: active ? Obsidian.textStrong : Obsidian.textMuted,
+              size: 12.5,
+              weight: FontWeight.w600,
+              color: fg,
             ),
           ),
         ),
@@ -788,7 +878,171 @@ class _FilterChipBtn extends StatelessWidget {
   }
 }
 
-class _ViewToggleBtn extends StatelessWidget {
+/// Botón secundario `Agregar` con transición suave de borde y superficie.
+class _AddSecondaryBtn extends StatefulWidget {
+  const _AddSecondaryBtn({required this.onPressed});
+  final VoidCallback onPressed;
+
+  @override
+  State<_AddSecondaryBtn> createState() => _AddSecondaryBtnState();
+}
+
+class _AddSecondaryBtnState extends State<_AddSecondaryBtn> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onPressed,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          height: 34,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          decoration: BoxDecoration(
+            color: _hovered ? Obsidian.elevatedHover : Obsidian.elevated,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: _hovered ? Obsidian.borderStrong : Obsidian.borderSoft,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                LucideIcons.plus,
+                size: 14,
+                color: _hovered ? Obsidian.textStrong : Obsidian.textSoft,
+              ),
+              const SizedBox(width: 5),
+              Text(
+                'Agregar',
+                style: Obsidian.ui(
+                  size: 12.5,
+                  weight: FontWeight.w500,
+                  color: _hovered ? Obsidian.textStrong : Obsidian.text,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Botón compacto de icono sin padding excesivo de Material, con hover sutil.
+class _CompactIconBtn extends StatefulWidget {
+  const _CompactIconBtn({
+    required this.icon,
+    required this.tooltip,
+    this.onTap,
+    this.size = 14,
+    this.dimension = 24,
+    this.color = Obsidian.textMuted,
+    this.hoverColor = Obsidian.textStrong,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback? onTap;
+  final double size;
+  final double dimension;
+  final Color color;
+  final Color hoverColor;
+
+  @override
+  State<_CompactIconBtn> createState() => _CompactIconBtnState();
+}
+
+class _CompactIconBtnState extends State<_CompactIconBtn> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: widget.tooltip,
+      child: MouseRegion(
+        cursor: widget.onTap != null ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 110),
+            width: widget.dimension,
+            height: widget.dimension,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: _hovered ? Obsidian.elevated : const Color(0x00000000),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Icon(
+              widget.icon,
+              size: widget.size,
+              color: _hovered ? widget.hoverColor : widget.color,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FilterChipBtn extends StatefulWidget {
+  const _FilterChipBtn({required this.label, required this.active, required this.onTap});
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  State<_FilterChipBtn> createState() => _FilterChipBtnState();
+}
+
+class _FilterChipBtnState extends State<_FilterChipBtn> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+          decoration: BoxDecoration(
+            color: widget.active
+                ? Obsidian.elevated
+                : (_hovered ? Obsidian.a(Obsidian.elevated, 0.45) : const Color(0x00000000)),
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(
+              color: widget.active ? Obsidian.borderSoft : const Color(0x00000000),
+            ),
+          ),
+          child: Text(
+            widget.label,
+            style: Obsidian.ui(
+              size: 12,
+              weight: widget.active ? FontWeight.w600 : FontWeight.w500,
+              color: widget.active
+                  ? Obsidian.textStrong
+                  : (_hovered ? Obsidian.text : Obsidian.textMuted),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ViewToggleBtn extends StatefulWidget {
   const _ViewToggleBtn({
     required this.icon,
     required this.tooltip,
@@ -801,20 +1055,38 @@ class _ViewToggleBtn extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_ViewToggleBtn> createState() => _ViewToggleBtnState();
+}
+
+class _ViewToggleBtnState extends State<_ViewToggleBtn> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
     return Tooltip(
-      message: tooltip,
+      message: widget.tooltip,
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
         child: GestureDetector(
-          onTap: onTap,
-          child: Container(
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
             padding: const EdgeInsets.all(6),
             decoration: BoxDecoration(
-              color: active ? Obsidian.elevated : const Color(0x00000000),
+              color: widget.active
+                  ? Obsidian.elevated
+                  : (_hovered ? Obsidian.a(Obsidian.elevated, 0.45) : const Color(0x00000000)),
               borderRadius: BorderRadius.circular(6),
             ),
-            child: Icon(icon, size: 14, color: active ? Obsidian.textStrong : Obsidian.textDim),
+            child: Icon(
+              widget.icon,
+              size: 14,
+              color: widget.active
+                  ? Obsidian.textStrong
+                  : (_hovered ? Obsidian.text : Obsidian.textDim),
+            ),
           ),
         ),
       ),
@@ -822,6 +1094,7 @@ class _ViewToggleBtn extends StatelessWidget {
   }
 }
 
+/// Tarjeta de equipo en cuadrícula con highlight superior, borde Cobalt en hover y pie compacto.
 class _HostGridCard extends StatefulWidget {
   const _HostGridCard({
     required this.host,
@@ -851,6 +1124,7 @@ class _HostGridCard extends StatefulWidget {
 
 class _HostGridCardState extends State<_HostGridCard> {
   bool _hovered = false;
+  bool _menuHovered = false;
 
   @override
   Widget build(BuildContext context) {
@@ -861,316 +1135,389 @@ class _HostGridCardState extends State<_HostGridCard> {
       onExit: (_) => setState(() => _hovered = false),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 140),
+        curve: Curves.easeOut,
         decoration: BoxDecoration(
           color: Obsidian.card,
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
-            color: _hovered ? Obsidian.a(Obsidian.cobalt, 0.55) : Obsidian.border,
+            color: _hovered ? Obsidian.cobalt : Obsidian.border,
           ),
-          boxShadow: Obsidian.shadowCard,
+          boxShadow: _hovered
+              ? [
+                  BoxShadow(
+                    color: Obsidian.a(Obsidian.cobalt, 0.16),
+                    blurRadius: 16,
+                    offset: const Offset(0, 6),
+                  ),
+                  ...Obsidian.shadowCard,
+                ]
+              : Obsidian.shadowCard,
         ),
         clipBehavior: Clip.antiAlias,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // Miniatura 16:9 clickable
-            MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: GestureDetector(
-                onTap: widget.onConnect,
-                child: SizedBox(
-                  height: widget.thumbHeight,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      if (widget.thumbBytes != null)
-                        Image.memory(
-                          widget.thumbBytes!,
-                          fit: BoxFit.cover,
-                          gaplessPlayback: true,
-                        )
-                      else
+        child: CustomPaint(
+          foregroundPainter: _TopRimHairlinePainter(
+            radius: 12,
+            color: _hovered ? Obsidian.a(Obsidian.cobaltLight, 0.24) : Obsidian.surfaceRim,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Miniatura 16:9 clickable
+              MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GestureDetector(
+                  onTap: widget.onConnect,
+                  child: SizedBox(
+                    height: widget.thumbHeight,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (widget.thumbBytes != null)
+                          Image.memory(
+                            widget.thumbBytes!,
+                            fit: BoxFit.cover,
+                            gaplessPlayback: true,
+                          )
+                        else
+                          Container(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: palette.gradientColors,
+                              ),
+                            ),
+                            child: CustomPaint(
+                              painter: _SubtleGridPatternPainter(accentColor: palette.swatch),
+                              child: Center(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      width: 36,
+                                      height: 36,
+                                      decoration: BoxDecoration(
+                                        color: Obsidian.a(Obsidian.canvas, 0.36),
+                                        borderRadius: BorderRadius.circular(9),
+                                        border: Border.all(
+                                          color: Obsidian.a(Obsidian.textStrong, 0.10),
+                                        ),
+                                      ),
+                                      child: Icon(
+                                        LucideIcons.monitor,
+                                        size: 17,
+                                        color: Obsidian.a(Obsidian.textStrong, 0.56),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 7),
+                                    Text(
+                                      widget.host.displayAddress,
+                                      style: Obsidian.mono(
+                                        size: 11,
+                                        weight: FontWeight.w500,
+                                        color: Obsidian.a(Obsidian.textStrong, 0.45),
+                                        letterSpacing: 1.0,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+
+                        // Scrim inferior suave hacia Obsidian.card
                         Container(
                           decoration: BoxDecoration(
                             gradient: LinearGradient(
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
-                              colors: palette.gradientColors,
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [
+                                Obsidian.a(const Color(0xFF000000), 0.18),
+                                const Color(0x00000000),
+                                Obsidian.a(Obsidian.card, 0.65),
+                                Obsidian.card,
+                              ],
+                              stops: const [0.0, 0.48, 0.84, 1.0],
                             ),
                           ),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(
-                                LucideIcons.monitor,
-                                size: 32,
-                                color: Obsidian.a(Obsidian.textStrong, 0.25),
-                              ),
-                              const SizedBox(height: 6),
-                              Text(
-                                widget.host.displayAddress,
-                                style: Obsidian.mono(
-                                  size: 11,
-                                  color: Obsidian.a(Obsidian.textStrong, 0.30),
-                                  letterSpacing: 1.5,
+                        ),
+
+                        // Overlay hover limpio con botón "Conectar"
+                        IgnorePointer(
+                          ignoring: !_hovered,
+                          child: AnimatedOpacity(
+                            opacity: _hovered ? 1.0 : 0.0,
+                            duration: const Duration(milliseconds: 140),
+                            curve: Curves.easeOut,
+                            child: Container(
+                              color: Obsidian.a(Obsidian.canvas, 0.44),
+                              alignment: Alignment.center,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                                decoration: BoxDecoration(
+                                  color: Obsidian.cobalt,
+                                  borderRadius: BorderRadius.circular(8),
+                                  boxShadow: Obsidian.shadowFloating,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(
+                                      LucideIcons.play,
+                                      size: 13,
+                                      color: Obsidian.textStrong,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      'Conectar',
+                                      style: Obsidian.ui(
+                                        size: 12,
+                                        weight: FontWeight.w600,
+                                        color: Obsidian.textStrong,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                            ],
+                            ),
                           ),
                         ),
 
-                      // Smooth bottom dark scrim gradient
-                      Container(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [
-                              Obsidian.a(const Color(0xFF000000), 0.22),
-                              const Color(0x00000000),
-                              Obsidian.card,
-                            ],
-                            stops: const [0.0, 0.55, 1.0],
-                          ),
-                        ),
-                      ),
-
-                      // Hover "Conectar ahora"
-                      if (_hovered)
-                        Container(
-                          color: Obsidian.a(Obsidian.canvas, 0.46),
-                          alignment: Alignment.center,
+                        // Badge de presencia compacto
+                        Positioned(
+                          top: 9,
+                          left: 9,
                           child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
                             decoration: BoxDecoration(
-                              color: Obsidian.cobalt,
-                              borderRadius: BorderRadius.circular(8),
-                              boxShadow: Obsidian.shadowGlass,
+                              color: widget.online
+                                  ? Obsidian.a(Obsidian.canvas, 0.80)
+                                  : Obsidian.a(Obsidian.canvas, 0.62),
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: widget.online
+                                    ? Obsidian.a(Obsidian.emerald, 0.36)
+                                    : Obsidian.a(Obsidian.textStrong, 0.10),
+                              ),
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                const Icon(LucideIcons.play, size: 14, color: Obsidian.textStrong),
+                                ObsidianPulseDot(
+                                  color: widget.online ? Obsidian.emerald : Obsidian.textDim,
+                                  size: 6,
+                                  animate: widget.online,
+                                ),
                                 const SizedBox(width: 6),
                                 Text(
-                                  'Conectar ahora',
+                                  widget.online ? 'En línea' : 'Desconectado',
                                   style: Obsidian.ui(
-                                    size: 12,
-                                    weight: FontWeight.w600,
-                                    color: Obsidian.textStrong,
+                                    size: 10.5,
+                                    weight: widget.online ? FontWeight.w600 : FontWeight.w500,
+                                    color: widget.online
+                                        ? Obsidian.emeraldLight
+                                        : Obsidian.textMuted,
                                   ),
                                 ),
                               ],
                             ),
                           ),
                         ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
 
-                      // Píldora En línea + Estrella favorito
-                      Positioned(
-                        top: 10,
-                        left: 10,
-                        right: 10,
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: Obsidian.a(Obsidian.canvas, 0.76),
-                                borderRadius: BorderRadius.circular(999),
-                                border: Border.all(
-                                  color: widget.online
-                                      ? Obsidian.a(Obsidian.emerald, 0.40)
-                                      : Obsidian.a(Obsidian.textStrong, 0.12),
-                                ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 6,
-                                    height: 6,
-                                    decoration: BoxDecoration(
-                                      color: widget.online ? Obsidian.emerald : Obsidian.textDim,
-                                      shape: BoxShape.circle,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    widget.online ? 'En línea' : 'Desconectado',
-                                    style: Obsidian.ui(
-                                      size: 10.5,
-                                      weight: FontWeight.w600,
-                                      color: widget.online
-                                          ? Obsidian.emeraldLight
-                                          : Obsidian.textMuted,
-                                    ),
-                                  ),
-                                ],
+              // Pie compacto de tarjeta (86 px): nombre, favorito, menú ⋮, ID + códec, última conexión
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(13, 6, 8, 7),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              widget.host.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Obsidian.ui(
+                                size: 13.5,
+                                weight: FontWeight.w600,
+                                color: Obsidian.textStrong,
                               ),
                             ),
-                            Tooltip(
-                              message: widget.host.favorite
-                                  ? 'Quitar de favoritos'
-                                  : 'Marcar favorito',
-                              child: GestureDetector(
-                                onTap: widget.onToggleFavorite,
-                                child: Container(
-                                  padding: const EdgeInsets.all(6),
-                                  decoration: BoxDecoration(
-                                    color: widget.host.favorite
-                                        ? Obsidian.a(Obsidian.amber, 0.20)
-                                        : Obsidian.a(Obsidian.canvas, 0.65),
-                                    borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(
-                                      color: widget.host.favorite
-                                          ? Obsidian.a(Obsidian.amber, 0.42)
-                                          : Obsidian.a(Obsidian.textStrong, 0.12),
+                          ),
+                          const SizedBox(width: 4),
+                          _CompactIconBtn(
+                            icon: LucideIcons.star,
+                            size: 13.5,
+                            dimension: 24,
+                            color: widget.host.favorite
+                                ? const Color(0xFFFBBF24)
+                                : Obsidian.textDim,
+                            hoverColor: Obsidian.amberLight,
+                            tooltip: widget.host.favorite
+                                ? 'Quitar de favoritos'
+                                : 'Marcar favorito',
+                            onTap: widget.onToggleFavorite,
+                          ),
+                          PopupMenuButton<String>(
+                            tooltip: 'Opciones del equipo',
+                            padding: EdgeInsets.zero,
+                            onSelected: (action) {
+                              switch (action) {
+                                case 'pin':
+                                  widget.onConnectWithPin();
+                                  break;
+                                case 'edit':
+                                  widget.onEdit();
+                                  break;
+                                case 'delete':
+                                  widget.onDelete();
+                                  break;
+                              }
+                            },
+                            itemBuilder: (_) => [
+                              PopupMenuItem<String>(
+                                value: 'pin',
+                                child: Row(
+                                  children: [
+                                    const Icon(
+                                      LucideIcons.lock,
+                                      size: 14,
+                                      color: Obsidian.amberLight,
                                     ),
-                                  ),
-                                  child: Icon(
-                                    LucideIcons.star,
-                                    size: 14,
-                                    color: widget.host.favorite
-                                        ? const Color(0xFFFBBF24)
-                                        : Obsidian.textMuted,
-                                  ),
+                                    const SizedBox(width: 8),
+                                    Text('Conectar con PIN', style: Obsidian.ui(size: 12)),
+                                  ],
+                                ),
+                              ),
+                              PopupMenuItem<String>(
+                                value: 'edit',
+                                child: Row(
+                                  children: [
+                                    const Icon(
+                                      LucideIcons.pencil,
+                                      size: 14,
+                                      color: Obsidian.cobaltLight,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text('Editar', style: Obsidian.ui(size: 12)),
+                                  ],
+                                ),
+                              ),
+                              const PopupMenuDivider(height: 8),
+                              PopupMenuItem<String>(
+                                value: 'delete',
+                                child: Row(
+                                  children: [
+                                    const Icon(
+                                      LucideIcons.trash2,
+                                      size: 14,
+                                      color: Obsidian.dangerLight,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      'Eliminar',
+                                      style: Obsidian.ui(size: 12, color: Obsidian.dangerLight),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                            child: MouseRegion(
+                              cursor: SystemMouseCursors.click,
+                              onEnter: (_) => setState(() => _menuHovered = true),
+                              onExit: (_) => setState(() => _menuHovered = false),
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 110),
+                                width: 24,
+                                height: 24,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: _menuHovered
+                                      ? Obsidian.elevated
+                                      : const Color(0x00000000),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Icon(
+                                  LucideIcons.ellipsisVertical,
+                                  size: 15,
+                                  color: _menuHovered
+                                      ? Obsidian.textStrong
+                                      : Obsidian.textMuted,
                                 ),
                               ),
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              widget.host.displayAddress,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Obsidian.mono(
+                                size: 11.5,
+                                color: Obsidian.textCool,
+                                height: 1.15,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 7),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: Obsidian.a(Obsidian.elevated, 0.85),
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(color: Obsidian.border),
+                            ),
+                            child: Text(
+                              codecShortLabel(widget.host.codec),
+                              style: Obsidian.mono(
+                                size: 10,
+                                weight: FontWeight.w500,
+                                color: Obsidian.textMuted,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          const Icon(LucideIcons.clock, size: 11, color: Obsidian.textDim),
+                          const SizedBox(width: 5),
+                          Expanded(
+                            child: Text(
+                              formatRelativeTime(widget.host.lastConnected),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Obsidian.ui(size: 11, color: Obsidian.textDim),
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
                 ),
               ),
-            ),
-
-            // Pie limpio de tarjeta + menú ⋮
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text(
-                            widget.host.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Obsidian.ui(
-                              size: 13.5,
-                              weight: FontWeight.w600,
-                              color: Obsidian.textStrong,
-                            ),
-                          ),
-                          const SizedBox(height: 3),
-                          Row(
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  widget.host.displayAddress,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Obsidian.mono(size: 11.5, color: Obsidian.textCool),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-                                decoration: BoxDecoration(
-                                  color: Obsidian.elevated,
-                                  borderRadius: BorderRadius.circular(4),
-                                  border: Border.all(color: Obsidian.borderSoft),
-                                ),
-                                child: Text(
-                                  codecShortLabel(widget.host.codec),
-                                  style: Obsidian.mono(size: 10, color: Obsidian.textSoft),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          Row(
-                            children: [
-                              const Icon(LucideIcons.clock, size: 12, color: Obsidian.textDim),
-                              const SizedBox(width: 5),
-                              Text(
-                                formatRelativeTime(widget.host.lastConnected),
-                                style: Obsidian.ui(size: 11, color: Obsidian.textDim),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                    PopupMenuButton<String>(
-                      tooltip: 'Opciones del equipo',
-                      icon: const Icon(LucideIcons.ellipsisVertical, size: 16, color: Obsidian.textMuted),
-                      padding: EdgeInsets.zero,
-                      onSelected: (action) {
-                        switch (action) {
-                          case 'pin':
-                            widget.onConnectWithPin();
-                            break;
-                          case 'edit':
-                            widget.onEdit();
-                            break;
-                          case 'delete':
-                            widget.onDelete();
-                            break;
-                        }
-                      },
-                      itemBuilder: (_) => [
-                        PopupMenuItem<String>(
-                          value: 'pin',
-                          child: Row(
-                            children: [
-                              const Icon(LucideIcons.lock, size: 14, color: Obsidian.amber),
-                              const SizedBox(width: 8),
-                              Text('Conectar con PIN', style: Obsidian.ui(size: 12)),
-                            ],
-                          ),
-                        ),
-                        PopupMenuItem<String>(
-                          value: 'edit',
-                          child: Row(
-                            children: [
-                              const Icon(LucideIcons.pencil, size: 14, color: Obsidian.cobaltLight),
-                              const SizedBox(width: 8),
-                              Text('Editar equipo', style: Obsidian.ui(size: 12)),
-                            ],
-                          ),
-                        ),
-                        const PopupMenuDivider(),
-                        PopupMenuItem<String>(
-                          value: 'delete',
-                          child: Row(
-                            children: [
-                              const Icon(LucideIcons.trash2, size: 14, color: Obsidian.dangerLight),
-                              const SizedBox(width: 8),
-                              Text('Eliminar', style: Obsidian.ui(size: 12, color: Obsidian.dangerLight)),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
+/// Fila de equipo para la vista de lista compacta con hover suave y acciones rápidas.
 class _HostListRow extends StatefulWidget {
   const _HostListRow({
     required this.host,
@@ -1203,32 +1550,33 @@ class _HostListRowState extends State<_HostListRow> {
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
-      child: Container(
-        color: _hovered ? Obsidian.a(Obsidian.elevated, 0.55) : const Color(0x00000000),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 120),
+        color: _hovered ? Obsidian.a(Obsidian.elevated, 0.52) : const Color(0x00000000),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
         child: Row(
           children: [
             Expanded(
               flex: 3,
               child: Row(
                 children: [
-                  MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: GestureDetector(
-                      onTap: widget.onToggleFavorite,
-                      child: Icon(
-                        LucideIcons.star,
-                        size: 14,
-                        color: widget.host.favorite
-                            ? const Color(0xFFFBBF24)
-                            : const Color(0xFF484F58),
-                      ),
-                    ),
+                  _CompactIconBtn(
+                    icon: LucideIcons.star,
+                    size: 13.5,
+                    dimension: 24,
+                    color: widget.host.favorite
+                        ? const Color(0xFFFBBF24)
+                        : Obsidian.textDim,
+                    hoverColor: Obsidian.amberLight,
+                    tooltip: widget.host.favorite
+                        ? 'Quitar de favoritos'
+                        : 'Marcar favorito',
+                    onTap: widget.onToggleFavorite,
                   ),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 6),
                   Container(
-                    width: 10,
-                    height: 10,
+                    width: 9,
+                    height: 9,
                     decoration: BoxDecoration(color: palette.swatch, shape: BoxShape.circle),
                   ),
                   const SizedBox(width: 10),
@@ -1238,7 +1586,7 @@ class _HostListRowState extends State<_HostListRow> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Obsidian.ui(
-                        size: 12.5,
+                        size: 13,
                         weight: FontWeight.w500,
                         color: Obsidian.textStrong,
                       ),
@@ -1260,19 +1608,16 @@ class _HostListRowState extends State<_HostListRow> {
               flex: 2,
               child: Row(
                 children: [
-                  Container(
-                    width: 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      color: widget.online ? Obsidian.emerald : const Color(0xFF484F58),
-                      shape: BoxShape.circle,
-                    ),
+                  ObsidianPulseDot(
+                    color: widget.online ? Obsidian.emerald : Obsidian.textDim,
+                    size: 6.5,
+                    animate: widget.online,
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 7),
                   Text(
                     widget.online ? 'En línea' : 'Desconectado',
                     style: Obsidian.ui(
-                      size: 11.5,
+                      size: 12,
                       weight: FontWeight.w500,
                       color: widget.online ? Obsidian.emeraldLight : Obsidian.textDim,
                     ),
@@ -1281,19 +1626,23 @@ class _HostListRowState extends State<_HostListRow> {
               ),
             ),
             SizedBox(
-              width: 80,
+              width: 82,
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                   decoration: BoxDecoration(
-                    color: Obsidian.elevated,
+                    color: Obsidian.a(Obsidian.elevated, 0.85),
                     borderRadius: BorderRadius.circular(4),
-                    border: Border.all(color: Obsidian.borderSoft),
+                    border: Border.all(color: Obsidian.border),
                   ),
                   child: Text(
                     codecShortLabel(widget.host.codec),
-                    style: Obsidian.mono(size: 10.5, color: Obsidian.textSoft),
+                    style: Obsidian.mono(
+                      size: 10.5,
+                      weight: FontWeight.w500,
+                      color: Obsidian.textSoft,
+                    ),
                   ),
                 ),
               ),
@@ -1302,56 +1651,46 @@ class _HostListRowState extends State<_HostListRow> {
               flex: 2,
               child: Text(
                 formatRelativeTime(widget.host.lastConnected),
-                style: Obsidian.ui(size: 12.5, color: Obsidian.textMuted),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Obsidian.ui(size: 12, color: Obsidian.textMuted),
               ),
             ),
             SizedBox(
-              width: 210,
+              width: 212,
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
-                  ElevatedButton.icon(
-                    onPressed: widget.onConnect,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Obsidian.cobalt,
-                      foregroundColor: Obsidian.textStrong,
-                      minimumSize: const Size(0, 28),
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                    ),
-                    icon: const Icon(LucideIcons.play, size: 12),
-                    label: Text(
-                      'Conectar',
-                      style: Obsidian.ui(size: 11.5, weight: FontWeight.w600, color: Obsidian.textStrong),
-                    ),
+                  _ListConnectBtn(onPressed: widget.onConnect),
+                  const SizedBox(width: 6),
+                  _CompactIconBtn(
+                    icon: LucideIcons.lock,
+                    size: 14,
+                    dimension: 28,
+                    color: Obsidian.textMuted,
+                    hoverColor: Obsidian.amberLight,
+                    tooltip: 'Conectar con PIN',
+                    onTap: widget.onConnectWithPin,
                   ),
-                  const SizedBox(width: 4),
-                  Tooltip(
-                    message: 'Conectar con PIN',
-                    child: IconButton(
-                      onPressed: widget.onConnectWithPin,
-                      icon: const Icon(LucideIcons.lock, size: 14, color: Obsidian.textMuted),
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints.tightFor(width: 28, height: 28),
-                    ),
+                  const SizedBox(width: 2),
+                  _CompactIconBtn(
+                    icon: LucideIcons.pencil,
+                    size: 14,
+                    dimension: 28,
+                    color: Obsidian.textMuted,
+                    hoverColor: Obsidian.cobaltLight,
+                    tooltip: 'Editar',
+                    onTap: widget.onEdit,
                   ),
-                  Tooltip(
-                    message: 'Editar',
-                    child: IconButton(
-                      onPressed: widget.onEdit,
-                      icon: const Icon(LucideIcons.pencil, size: 14, color: Obsidian.textMuted),
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints.tightFor(width: 28, height: 28),
-                    ),
-                  ),
-                  Tooltip(
-                    message: 'Eliminar',
-                    child: IconButton(
-                      onPressed: widget.onDelete,
-                      icon: const Icon(LucideIcons.trash2, size: 14, color: Obsidian.textMuted),
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints.tightFor(width: 28, height: 28),
-                    ),
+                  const SizedBox(width: 2),
+                  _CompactIconBtn(
+                    icon: LucideIcons.trash2,
+                    size: 14,
+                    dimension: 28,
+                    color: Obsidian.textMuted,
+                    hoverColor: Obsidian.dangerLight,
+                    tooltip: 'Eliminar',
+                    onTap: widget.onDelete,
                   ),
                 ],
               ),
@@ -1361,4 +1700,123 @@ class _HostListRowState extends State<_HostListRow> {
       ),
     );
   }
+}
+
+/// Botón compacto `Conectar` en cada fila de la vista de lista.
+class _ListConnectBtn extends StatefulWidget {
+  const _ListConnectBtn({required this.onPressed});
+  final VoidCallback onPressed;
+
+  @override
+  State<_ListConnectBtn> createState() => _ListConnectBtnState();
+}
+
+class _ListConnectBtnState extends State<_ListConnectBtn> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onPressed,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 110),
+          height: 28,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          decoration: BoxDecoration(
+            color: _hovered ? Obsidian.cobaltHover : Obsidian.cobalt,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(LucideIcons.play, size: 11.5, color: Obsidian.textStrong),
+              const SizedBox(width: 5),
+              Text(
+                'Conectar',
+                style: Obsidian.ui(
+                  size: 11.5,
+                  weight: FontWeight.w600,
+                  color: Obsidian.textStrong,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Pinta el borde luminoso superior sutil (1 px) coherente con `ObsidianSurface`.
+class _TopRimHairlinePainter extends CustomPainter {
+  const _TopRimHairlinePainter({required this.radius, required this.color});
+
+  final double radius;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 4 || size.height <= 4) return;
+    final inset = (radius * 0.45).clamp(2.0, size.width * 0.25);
+    final rect = Rect.fromLTWH(inset, 0.5, size.width - inset * 2, 1.0);
+    if (rect.width <= 0) return;
+    final paint = Paint()
+      ..shader = LinearGradient(
+        colors: [
+          const Color(0x00FFFFFF),
+          color,
+          color,
+          const Color(0x00FFFFFF),
+        ],
+        stops: const [0.0, 0.14, 0.86, 1.0],
+      ).createShader(rect);
+    canvas.drawRect(rect, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _TopRimHairlinePainter oldDelegate) =>
+      oldDelegate.radius != radius || oldDelegate.color != color;
+}
+
+/// Patrón de rejilla arquitectónica discreta para miniaturas sin captura previa.
+class _SubtleGridPatternPainter extends CustomPainter {
+  const _SubtleGridPatternPainter({required this.accentColor});
+
+  final Color accentColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const step = 20.0;
+    final linePaint = Paint()
+      ..color = const Color(0x0BFFFFFF)
+      ..strokeWidth = 0.75;
+
+    for (var x = step; x < size.width; x += step) {
+      canvas.drawLine(Offset(x, 0), Offset(x, size.height), linePaint);
+    }
+    for (var y = step; y < size.height; y += step) {
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), linePaint);
+    }
+
+    final glowRect = Rect.fromCircle(
+      center: Offset(size.width * 0.15, size.height * 0.15),
+      radius: size.width * 0.65,
+    );
+    final glowPaint = Paint()
+      ..shader = RadialGradient(
+        colors: [
+          Obsidian.a(accentColor, 0.12),
+          const Color(0x00000000),
+        ],
+      ).createShader(glowRect);
+    canvas.drawRect(Offset.zero & size, glowPaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _SubtleGridPatternPainter oldDelegate) =>
+      oldDelegate.accentColor != accentColor;
 }

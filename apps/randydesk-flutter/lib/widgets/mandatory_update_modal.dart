@@ -2,6 +2,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/dtos.dart';
 import '../theme/obsidian_theme.dart';
+import 'obsidian_primitives.dart';
 
 /// Pantalla bloqueante cuando existe una actualización obligatoria del cliente.
 class MandatoryUpdateModal extends StatelessWidget {
@@ -25,52 +26,50 @@ class MandatoryUpdateModal extends StatelessWidget {
     final progress = updateState.kind == 'applying' ? 1.0 : percent / 100.0;
 
     return Positioned.fill(
-      top: 42,
+      top: 40,
       child: Container(
         color: Obsidian.a(Obsidian.canvas, 0.94),
         alignment: Alignment.center,
         padding: const EdgeInsets.all(24),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 460),
-          child: Container(
+          constraints: const BoxConstraints(maxWidth: 464),
+          child: ObsidianSurface(
+            radius: 16,
+            color: Obsidian.card,
+            borderColor: Obsidian.borderStrong,
+            shadows: Obsidian.shadowFloating,
             padding: const EdgeInsets.all(28),
-            decoration: BoxDecoration(
-              color: Obsidian.card,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: Obsidian.borderStrong),
-              boxShadow: Obsidian.shadowGlass,
-            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Container(
-                  width: 56,
-                  height: 56,
+                  width: 54,
+                  height: 54,
                   decoration: BoxDecoration(
                     color: Obsidian.a(Obsidian.cobalt, 0.15),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: Obsidian.a(Obsidian.cobalt, 0.30)),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: Obsidian.a(Obsidian.cobalt, 0.34)),
                   ),
-                  child: const Icon(LucideIcons.shieldAlert, size: 28, color: Obsidian.cobalt),
+                  child: const Icon(LucideIcons.shieldAlert, size: 26, color: Obsidian.cobaltLight),
                 ),
                 const SizedBox(height: 18),
                 Text(
                   'Actualización obligatoria disponible',
                   textAlign: TextAlign.center,
-                  style: Obsidian.ui(size: 19, weight: FontWeight.w600, color: Obsidian.textStrong),
+                  style: Obsidian.ui(size: 18.5, weight: FontWeight.w600, color: Obsidian.textStrong),
                 ),
                 const SizedBox(height: 6),
                 Text(
                   'Para mantener compatibilidad con el protocolo E2E y la seguridad del sistema, es necesario actualizar RandyDesk antes de continuar.',
                   textAlign: TextAlign.center,
-                  style: Obsidian.ui(size: 13, height: 1.45, color: Obsidian.textMuted),
+                  style: Obsidian.ui(size: 13, height: 1.48, color: Obsidian.textMuted),
                 ),
                 const SizedBox(height: 18),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                   decoration: BoxDecoration(
                     color: Obsidian.canvas,
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(10),
                     border: Border.all(color: Obsidian.border),
                   ),
                   child: Row(
@@ -78,11 +77,11 @@ class MandatoryUpdateModal extends StatelessWidget {
                     children: [
                       Text('v$currentVersion', style: Obsidian.mono(size: 13, color: Obsidian.textMuted)),
                       const SizedBox(width: 12),
-                      Text('→', style: Obsidian.mono(size: 13, color: Obsidian.cobalt)),
+                      const Icon(LucideIcons.arrowRight, size: 14, color: Obsidian.cobaltLight),
                       const SizedBox(width: 12),
                       Text(
                         'v${updateState.version ?? 'nueva'}',
-                        style: Obsidian.mono(size: 13, weight: FontWeight.w600, color: Obsidian.emerald),
+                        style: Obsidian.mono(size: 13, weight: FontWeight.w700, color: Obsidian.emeraldLight),
                       ),
                     ],
                   ),
@@ -119,12 +118,19 @@ class MandatoryUpdateModal extends StatelessWidget {
                     borderRadius: BorderRadius.circular(999),
                     child: Container(
                       height: 8,
-                      color: Obsidian.canvas,
+                      decoration: BoxDecoration(
+                        color: Obsidian.canvas,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: Obsidian.border),
+                      ),
                       alignment: Alignment.centerLeft,
-                      child: FractionallySizedBox(
+                      child: AnimatedFractionallySizedBox(
+                        duration: const Duration(milliseconds: 220),
+                        curve: Curves.easeOutCubic,
                         widthFactor: progress.clamp(0.0, 1.0),
-                        child: Container(
-                          decoration: const BoxDecoration(
+                        heightFactor: 1.0,
+                        child: const DecoratedBox(
+                          decoration: BoxDecoration(
                             gradient: LinearGradient(
                               colors: [Obsidian.cobalt, Obsidian.cobaltHover],
                             ),
@@ -140,8 +146,8 @@ class MandatoryUpdateModal extends StatelessWidget {
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
                       color: Obsidian.a(Obsidian.danger, 0.10),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: Obsidian.a(Obsidian.danger, 0.30)),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Obsidian.a(Obsidian.danger, 0.32)),
                     ),
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,

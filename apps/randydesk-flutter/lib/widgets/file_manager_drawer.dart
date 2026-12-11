@@ -10,6 +10,7 @@ import '../ffi/native_platform.dart';
 import '../ffi/randydesk_bridge.dart';
 import '../models/dtos.dart';
 import '../theme/obsidian_theme.dart';
+import 'obsidian_primitives.dart';
 
 /// Formatea tamaños en `B`, `KB`, `MB`, `GB` o `TB`.
 String formatBytes(int bytes) {
@@ -49,6 +50,48 @@ String _getParentPath(String current) {
   final parent = trimmed.substring(0, sepIdx);
   if (RegExp(r'^[A-Za-z]:$').hasMatch(parent)) return '$parent\\';
   return parent;
+}
+
+class _PathCrumb {
+  const _PathCrumb({required this.label, required this.path});
+
+  final String label;
+  final String path;
+}
+
+List<_PathCrumb> _buildPathCrumbs(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return const <_PathCrumb>[];
+
+  final isWindowsDrive = RegExp(r'^[A-Za-z]:').hasMatch(trimmed);
+  final isUnc = trimmed.startsWith(r'\\');
+  final sep = isWindowsDrive || isUnc || trimmed.contains('\\') ? '\\' : '/';
+  final clean = trimmed.replaceAll(RegExp(r'[\\/]+$'), '');
+  if (clean.isEmpty) return const <_PathCrumb>[];
+
+  final parts = clean.split(RegExp(r'[\\/]+')).where((s) => s.isNotEmpty).toList();
+  final crumbs = <_PathCrumb>[];
+  var acc = '';
+  for (var i = 0; i < parts.length; i++) {
+    final seg = parts[i];
+    if (i == 0 && RegExp(r'^[A-Za-z]:$').hasMatch(seg)) {
+      acc = '$seg\\';
+      crumbs.add(_PathCrumb(label: seg.toUpperCase(), path: acc));
+    } else if (i == 0 && isUnc) {
+      acc = '\\\\$seg';
+      crumbs.add(_PathCrumb(label: seg, path: acc));
+    } else if (i == 0 && trimmed.startsWith('/')) {
+      acc = '/$seg';
+      crumbs.add(_PathCrumb(label: seg, path: acc));
+    } else if (acc.isEmpty) {
+      acc = seg;
+      crumbs.add(_PathCrumb(label: seg, path: acc));
+    } else {
+      acc = acc.endsWith(sep) ? '$acc$seg' : '$acc$sep$seg';
+      crumbs.add(_PathCrumb(label: seg, path: acc));
+    }
+  }
+  return crumbs;
 }
 
 class _TransferRecord {
@@ -249,7 +292,7 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
 
   @override
   Widget build(BuildContext context) {
-    final width = math.min(390.0, MediaQuery.sizeOf(context).width * 0.92);
+    final width = math.min(400.0, MediaQuery.sizeOf(context).width * 0.92);
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -258,22 +301,26 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
         child: SizedBox(
           width: width,
           height: double.infinity,
-          child: ClipRect(
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-              child: Container(
-                decoration: BoxDecoration(
-                  color: Obsidian.a(Obsidian.sidebar, 0.96),
-                  border: const Border(left: BorderSide(color: Obsidian.borderStrong)),
-                  boxShadow: Obsidian.shadowGlass,
-                ),
-                child: Column(
-                  children: [
-                    _buildHeader(),
-                    _buildToolbar(),
-                    Expanded(child: _buildEntryList()),
-                    _buildTransfersFooter(),
-                  ],
+          child: DecoratedBox(
+            decoration: const BoxDecoration(
+              boxShadow: Obsidian.shadowFloating,
+            ),
+            child: ClipRect(
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: Obsidian.a(Obsidian.sidebar, 0.96),
+                    border: const Border(left: BorderSide(color: Obsidian.border)),
+                  ),
+                  child: Column(
+                    children: [
+                      _buildHeader(),
+                      _buildToolbar(),
+                      Expanded(child: _buildEntryList()),
+                      _buildTransfersFooter(),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -286,8 +333,9 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
   Widget _buildHeader() {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: const BoxDecoration(
-        border: Border(bottom: BorderSide(color: Obsidian.border)),
+      decoration: BoxDecoration(
+        color: Obsidian.a(Obsidian.titlebar, 0.60),
+        border: const Border(bottom: BorderSide(color: Obsidian.border)),
       ),
       child: Row(
         children: [
@@ -295,11 +343,11 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
             width: 32,
             height: 32,
             decoration: BoxDecoration(
-              color: Obsidian.a(Obsidian.cobalt, 0.15),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Obsidian.a(Obsidian.cobalt, 0.30)),
+              color: Obsidian.a(Obsidian.cobalt, 0.16),
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(color: Obsidian.a(Obsidian.cobalt, 0.32)),
             ),
-            child: const Icon(LucideIcons.folderOpen, size: 16, color: Obsidian.cobaltLight),
+            child: const Icon(LucideIcons.folderOpen, size: 15, color: Obsidian.cobaltLight),
           ),
           const SizedBox(width: 10),
           Expanded(
@@ -312,8 +360,9 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
                   style: Obsidian.ui(size: 13.5, weight: FontWeight.w600, color: Obsidian.textStrong),
                   overflow: TextOverflow.ellipsis,
                 ),
+                const SizedBox(height: 1),
                 Text(
-                  'Remoto: ${widget.hostTitle}',
+                  widget.hostTitle,
                   style: Obsidian.ui(size: 11, color: Obsidian.textMuted),
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -323,10 +372,12 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
           IconButton(
             onPressed: widget.onClose,
             tooltip: 'Cerrar gestor de archivos',
-            icon: const Icon(LucideIcons.x, size: 16, color: Obsidian.textMuted),
+            icon: const Icon(LucideIcons.x, size: 15, color: Obsidian.textMuted),
             style: IconButton.styleFrom(
+              hoverColor: Obsidian.a(Obsidian.elevated, 0.85),
               padding: const EdgeInsets.all(6),
               minimumSize: const Size(28, 28),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
             ),
           ),
         ],
@@ -335,19 +386,23 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
   }
 
   Widget _buildToolbar() {
+    final crumbs = _buildPathCrumbs(_currentPath);
+
     return Container(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.fromLTRB(12, 11, 12, 11),
       decoration: BoxDecoration(
-        color: Obsidian.a(Obsidian.card, 0.60),
+        color: Obsidian.a(Obsidian.card, 0.65),
         border: const Border(bottom: BorderSide(color: Obsidian.border)),
       ),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
               _SquareIconBtn(
                 icon: LucideIcons.arrowUp,
                 tooltip: 'Subir un nivel',
+                disabled: _currentPath.trim().isEmpty,
                 onTap: () => _loadDir(_getParentPath(_currentPath)),
               ),
               const SizedBox(width: 6),
@@ -385,19 +440,77 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
               ),
             ],
           ),
+          const SizedBox(height: 8),
+          Container(
+            height: 28,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            decoration: BoxDecoration(
+              color: Obsidian.a(Obsidian.canvas, 0.72),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Obsidian.border),
+            ),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              reverse: true,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _BreadcrumbChip(
+                    icon: LucideIcons.hardDrive,
+                    label: 'Equipo',
+                    isCurrent: crumbs.isEmpty,
+                    onTap: crumbs.isEmpty ? null : () => _loadDir(''),
+                  ),
+                  for (var i = 0; i < crumbs.length; i++) ...[
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 2),
+                      child: Icon(
+                        LucideIcons.chevronRight,
+                        size: 11,
+                        color: Obsidian.textDim,
+                      ),
+                    ),
+                    _BreadcrumbChip(
+                      label: crumbs[i].label,
+                      isCurrent: i == crumbs.length - 1,
+                      onTap: i == crumbs.length - 1
+                          ? null
+                          : () => _loadDir(crumbs[i].path),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
           const SizedBox(height: 10),
           Row(
             children: [
-              const Icon(LucideIcons.hardDrive, size: 12, color: Obsidian.textDim),
+              const Icon(LucideIcons.layers, size: 12, color: Obsidian.textDim),
               const SizedBox(width: 6),
               Text(
-                '${_entries.length} elemento(s)',
+                '${_entries.length}',
+                style: Obsidian.mono(size: 11, weight: FontWeight.w600, color: Obsidian.textSoft),
+              ),
+              const SizedBox(width: 4),
+              Text(
+                _entries.length == 1 ? 'elemento' : 'elementos',
                 style: Obsidian.ui(size: 11, color: Obsidian.textMuted),
               ),
+              if (_loading) ...[
+                const SizedBox(width: 8),
+                const SizedBox(
+                  width: 11,
+                  height: 11,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.6,
+                    color: Obsidian.cobaltLight,
+                  ),
+                ),
+              ],
               const Spacer(),
               FilledButton.icon(
                 onPressed: _uploading ? null : _handleUpload,
-                icon: const Icon(LucideIcons.upload, size: 14),
+                icon: const Icon(LucideIcons.upload, size: 13.5),
                 label: Text(
                   _uploading ? 'Subiendo...' : 'Subir archivo',
                   style: Obsidian.ui(size: 12, weight: FontWeight.w600, color: Obsidian.textStrong),
@@ -405,8 +518,8 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
                 style: FilledButton.styleFrom(
                   backgroundColor: Obsidian.cobalt,
                   disabledBackgroundColor: Obsidian.a(Obsidian.cobalt, 0.45),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  minimumSize: const Size(0, 32),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                  minimumSize: const Size(0, 30),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                 ),
               ),
@@ -420,79 +533,71 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
   Widget _buildEntryList() {
     if (_loading && _entries.isEmpty) {
       return Center(
-        child: Text(
-          'Explorando directorio remoto...',
-          style: Obsidian.ui(size: 12.5, color: Obsidian.textMuted),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(
+              width: 22,
+              height: 22,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: Obsidian.cobalt,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'Explorando directorio remoto...',
+              style: Obsidian.ui(size: 12.5, color: Obsidian.textMuted),
+            ),
+          ],
         ),
       );
     }
     if (_entries.isEmpty) {
       return Center(
-        child: Text(
-          'Esta carpeta está vacía.',
-          style: Obsidian.ui(size: 12.5, color: Obsidian.textMuted),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: Obsidian.a(Obsidian.elevated, 0.75),
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(color: Obsidian.border),
+                ),
+                child: const Icon(LucideIcons.folderOpen, size: 17, color: Obsidian.textDim),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'Esta carpeta está vacía',
+                style: Obsidian.ui(size: 12.5, weight: FontWeight.w500, color: Obsidian.textSoft),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Sube archivos o arrástralos sobre la pantalla remota.',
+                textAlign: TextAlign.center,
+                style: Obsidian.ui(size: 11.5, color: Obsidian.textDim),
+              ),
+            ],
+          ),
         ),
       );
     }
-    return ListView.separated(
+    return ListView.builder(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
       itemCount: _entries.length,
-      separatorBuilder: (_, _) => Divider(height: 1, color: Obsidian.a(Obsidian.border, 0.6)),
       itemBuilder: (context, index) {
         final entry = _entries[index];
         final downloading = _busyPath == entry.path;
 
-        return InkWell(
-          onTap: entry.isDir ? () => _loadDir(entry.path) : null,
-          hoverColor: Obsidian.a(Obsidian.elevated, 0.55),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-            child: Row(
-              children: [
-                Icon(
-                  entry.isDir ? LucideIcons.folder : LucideIcons.file,
-                  size: 16,
-                  color: entry.isDir ? Obsidian.amber : Obsidian.cobaltLight,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        entry.name,
-                        style: Obsidian.ui(size: 12.5, weight: FontWeight.w500, color: Obsidian.text),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (!entry.isDir)
-                        Text(
-                          formatBytes(entry.size),
-                          style: Obsidian.mono(size: 10.5, color: Obsidian.textDim),
-                        ),
-                    ],
-                  ),
-                ),
-                if (!entry.isDir) ...[
-                  const SizedBox(width: 8),
-                  OutlinedButton.icon(
-                    onPressed: downloading ? null : () => _handleDownload(entry),
-                    icon: const Icon(LucideIcons.download, size: 12),
-                    label: Text(
-                      downloading ? '...' : 'Descargar',
-                      style: Obsidian.ui(size: 11, weight: FontWeight.w500, color: Obsidian.text),
-                    ),
-                    style: OutlinedButton.styleFrom(
-                      backgroundColor: Obsidian.elevated,
-                      side: const BorderSide(color: Obsidian.borderSoft),
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                      minimumSize: const Size(0, 28),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
+        return _FileEntryRow(
+          entry: entry,
+          downloading: downloading,
+          onOpenDir: entry.isDir ? () => _loadDir(entry.path) : null,
+          onDownload: entry.isDir ? null : () => _handleDownload(entry),
         );
       },
     );
@@ -500,8 +605,10 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
 
   Widget _buildTransfersFooter() {
     final active = widget.activeTransfers;
+    final hasRunning = active.any((t) => t.isActive || t.status == 'pending');
+
     return Container(
-      constraints: const BoxConstraints(maxHeight: 215),
+      constraints: const BoxConstraints(maxHeight: 225),
       decoration: BoxDecoration(
         color: Obsidian.a(Obsidian.canvas, 0.90),
         border: const Border(top: BorderSide(color: Obsidian.border)),
@@ -510,25 +617,47 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
         mainAxisSize: MainAxisSize.min,
         children: [
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            decoration: BoxDecoration(
-              border: Border(bottom: BorderSide(color: Obsidian.a(Obsidian.border, 0.8))),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+            decoration: const BoxDecoration(
+              border: Border(bottom: BorderSide(color: Obsidian.border)),
             ),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
+                if (hasRunning) ...[
+                  const ObsidianPulseDot(color: Obsidian.cobalt, size: 6.5, animate: true),
+                  const SizedBox(width: 7),
+                ],
                 Text(
-                  'TRANSFERENCIAS (LOCAL ⇄ REMOTO)',
+                  'Transferencias',
                   style: Obsidian.ui(
-                    size: 10.5,
+                    size: 11.5,
                     weight: FontWeight.w600,
-                    color: Obsidian.textMuted,
-                    letterSpacing: 0.6,
+                    color: Obsidian.textSoft,
                   ),
                 ),
+                const SizedBox(width: 6),
                 Text(
-                  active.isNotEmpty ? '${active.length} en curso' : '${_history.length}',
-                  style: Obsidian.mono(size: 10.5, color: Obsidian.textDim),
+                  'Local ⇄ Remoto',
+                  style: Obsidian.ui(size: 10.5, color: Obsidian.textDim),
+                ),
+                const Spacer(),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: hasRunning ? Obsidian.a(Obsidian.cobalt, 0.16) : Obsidian.card,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: hasRunning ? Obsidian.a(Obsidian.cobalt, 0.35) : Obsidian.border,
+                    ),
+                  ),
+                  child: Text(
+                    active.isNotEmpty ? '${active.length} en curso' : '${_history.length}',
+                    style: Obsidian.mono(
+                      size: 10,
+                      weight: FontWeight.w600,
+                      color: hasRunning ? Obsidian.cobaltLight : Obsidian.textDim,
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -547,20 +676,20 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
                 ],
                 if (active.isEmpty && _history.isEmpty)
                   Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+                    padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 10),
                     child: Text(
                       'Sin transferencias. Arrastra archivos sobre la pantalla para enviarlos.',
                       textAlign: TextAlign.center,
-                      style: Obsidian.ui(size: 11.5, color: Obsidian.textDim),
+                      style: Obsidian.ui(size: 11.5, color: Obsidian.textDim, height: 1.4),
                     ),
                   )
                 else
                   for (final rec in _history) ...[
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
                       decoration: BoxDecoration(
                         color: Obsidian.card,
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: BorderRadius.circular(9),
                         border: Border.all(color: Obsidian.border),
                       ),
                       child: Row(
@@ -585,7 +714,7 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
                                       child: Text(
                                         '${rec.direction == 'download' ? '↓ ' : '↑ '}${rec.name}',
                                         style: Obsidian.ui(
-                                          size: 11,
+                                          size: 11.5,
                                           weight: FontWeight.w500,
                                           color: Obsidian.text,
                                         ),
@@ -599,6 +728,7 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
                                     ),
                                   ],
                                 ),
+                                const SizedBox(height: 2),
                                 Text(
                                   rec.target,
                                   style: Obsidian.mono(size: 10, color: Obsidian.textMuted),
@@ -616,6 +746,202 @@ class _FileManagerDrawerState extends State<FileManagerDrawer> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _BreadcrumbChip extends StatefulWidget {
+  const _BreadcrumbChip({
+    this.icon,
+    required this.label,
+    required this.isCurrent,
+    required this.onTap,
+  });
+
+  final IconData? icon;
+  final String label;
+  final bool isCurrent;
+  final VoidCallback? onTap;
+
+  @override
+  State<_BreadcrumbChip> createState() => _BreadcrumbChipState();
+}
+
+class _BreadcrumbChipState extends State<_BreadcrumbChip> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final interactive = widget.onTap != null;
+    return MouseRegion(
+      cursor: interactive ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 110),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+          decoration: BoxDecoration(
+            color: widget.isCurrent
+                ? Obsidian.a(Obsidian.cobalt, 0.14)
+                : (_hovered && interactive ? Obsidian.a(Obsidian.elevated, 0.85) : Colors.transparent),
+            borderRadius: BorderRadius.circular(5),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (widget.icon != null) ...[
+                Icon(
+                  widget.icon,
+                  size: 11,
+                  color: widget.isCurrent ? Obsidian.cobaltLight : Obsidian.textMuted,
+                ),
+                const SizedBox(width: 4),
+              ],
+              Text(
+                widget.label,
+                style: Obsidian.ui(
+                  size: 11,
+                  weight: widget.isCurrent ? FontWeight.w600 : FontWeight.w400,
+                  color: widget.isCurrent
+                      ? Obsidian.textStrong
+                      : (_hovered && interactive ? Obsidian.text : Obsidian.textMuted),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FileEntryRow extends StatefulWidget {
+  const _FileEntryRow({
+    required this.entry,
+    required this.downloading,
+    required this.onOpenDir,
+    required this.onDownload,
+  });
+
+  final RemoteFileEntryDto entry;
+  final bool downloading;
+  final VoidCallback? onOpenDir;
+  final VoidCallback? onDownload;
+
+  @override
+  State<_FileEntryRow> createState() => _FileEntryRowState();
+}
+
+class _FileEntryRowState extends State<_FileEntryRow> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final entry = widget.entry;
+    return MouseRegion(
+      cursor: entry.isDir ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onOpenDir,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 110),
+          margin: const EdgeInsets.symmetric(vertical: 1.5),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          decoration: BoxDecoration(
+            color: _hovered ? Obsidian.a(Obsidian.elevated, 0.72) : Colors.transparent,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: _hovered ? Obsidian.border : Colors.transparent,
+            ),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 28,
+                height: 28,
+                decoration: BoxDecoration(
+                  color: entry.isDir
+                      ? Obsidian.a(Obsidian.amber, 0.12)
+                      : Obsidian.a(Obsidian.cobalt, 0.12),
+                  borderRadius: BorderRadius.circular(7),
+                  border: Border.all(
+                    color: entry.isDir
+                        ? Obsidian.a(Obsidian.amber, 0.26)
+                        : Obsidian.a(Obsidian.cobalt, 0.24),
+                  ),
+                ),
+                child: Icon(
+                  entry.isDir ? LucideIcons.folder : LucideIcons.file,
+                  size: 14,
+                  color: entry.isDir ? Obsidian.amberLight : Obsidian.cobaltLight,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      entry.name,
+                      style: Obsidian.ui(
+                        size: 12.5,
+                        weight: FontWeight.w500,
+                        color: _hovered ? Obsidian.textStrong : Obsidian.text,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (!entry.isDir) ...[
+                      const SizedBox(height: 1),
+                      Text(
+                        formatBytes(entry.size),
+                        style: Obsidian.mono(size: 10.5, color: Obsidian.textDim),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (entry.isDir)
+                Icon(
+                  LucideIcons.chevronRight,
+                  size: 14,
+                  color: _hovered ? Obsidian.textSoft : Obsidian.textDim,
+                )
+              else ...[
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  onPressed: widget.downloading ? null : widget.onDownload,
+                  icon: Icon(
+                    LucideIcons.download,
+                    size: 12,
+                    color: _hovered ? Obsidian.cobaltLight : Obsidian.textSoft,
+                  ),
+                  label: Text(
+                    widget.downloading ? '...' : 'Descargar',
+                    style: Obsidian.ui(
+                      size: 11,
+                      weight: FontWeight.w500,
+                      color: _hovered ? Obsidian.textStrong : Obsidian.textSoft,
+                    ),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    backgroundColor: _hovered ? Obsidian.elevatedHover : Obsidian.elevated,
+                    side: BorderSide(
+                      color: _hovered ? Obsidian.borderStrong : Obsidian.borderSoft,
+                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                    minimumSize: const Size(0, 26),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -653,44 +979,58 @@ class _LiveTransferTile extends StatelessWidget {
                     ? (etaText.isNotEmpty ? 'Descargando · $etaText' : 'Descargando...')
                     : (etaText.isNotEmpty ? 'Subiendo · $etaText' : 'Subiendo...');
 
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        color: Obsidian.card,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Obsidian.a(tone, 0.40)),
-      ),
+    return ObsidianSurface(
+      radius: 10,
+      color: Obsidian.card,
+      borderColor: Obsidian.a(tone, 0.40),
+      showTopHighlight: true,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
+              Icon(
+                transfer.direction == 'download'
+                    ? LucideIcons.arrowDownToLine
+                    : LucideIcons.arrowUpFromLine,
+                size: 13,
+                color: isActive ? Obsidian.cobaltLight : tone,
+              ),
+              const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  '${transfer.direction == 'download' ? '↓ ' : '↑ '}${transfer.fileName}',
-                  style: Obsidian.ui(size: 11, weight: FontWeight.w500, color: Obsidian.textStrong),
+                  transfer.fileName,
+                  style: Obsidian.ui(size: 11.5, weight: FontWeight.w500, color: Obsidian.textStrong),
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
               const SizedBox(width: 6),
               Text(
                 '${transfer.percent}% · ${formatBytes(transfer.speedBps)}/s',
-                style: Obsidian.mono(size: 10, color: Obsidian.cobaltLight),
+                style: Obsidian.mono(
+                  size: 10,
+                  weight: FontWeight.w600,
+                  color: isActive ? Obsidian.cobaltLight : tone,
+                ),
               ),
               if (isActive) ...[
                 const SizedBox(width: 4),
-                InkWell(
-                  onTap: onCancel,
-                  borderRadius: BorderRadius.circular(4),
-                  child: const Padding(
-                    padding: EdgeInsets.all(2),
-                    child: Icon(LucideIcons.x, size: 12, color: Obsidian.dangerLight),
+                Tooltip(
+                  message: 'Cancelar transferencia',
+                  child: InkWell(
+                    onTap: onCancel,
+                    borderRadius: BorderRadius.circular(5),
+                    child: const Padding(
+                      padding: EdgeInsets.all(2),
+                      child: Icon(LucideIcons.x, size: 12.5, color: Obsidian.dangerLight),
+                    ),
                   ),
                 ),
               ],
             ],
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 7),
           ClipRRect(
             borderRadius: BorderRadius.circular(999),
             child: LinearProgressIndicator(
@@ -700,7 +1040,7 @@ class _LiveTransferTile extends StatelessWidget {
               valueColor: AlwaysStoppedAnimation<Color>(tone),
             ),
           ),
-          const SizedBox(height: 5),
+          const SizedBox(height: 6),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
@@ -723,33 +1063,57 @@ class _LiveTransferTile extends StatelessWidget {
   }
 }
 
-class _SquareIconBtn extends StatelessWidget {
+class _SquareIconBtn extends StatefulWidget {
   const _SquareIconBtn({
     required this.icon,
     required this.tooltip,
     required this.onTap,
+    this.disabled = false,
   });
 
   final IconData icon;
   final String tooltip;
   final VoidCallback onTap;
+  final bool disabled;
+
+  @override
+  State<_SquareIconBtn> createState() => _SquareIconBtnState();
+}
+
+class _SquareIconBtnState extends State<_SquareIconBtn> {
+  bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
+    final activeHover = _hovered && !widget.disabled;
     return Tooltip(
-      message: tooltip,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: Container(
-          width: 32,
-          height: 32,
-          decoration: BoxDecoration(
-            color: Obsidian.elevated,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: Obsidian.borderSoft),
+      message: widget.tooltip,
+      child: MouseRegion(
+        cursor: widget.disabled ? SystemMouseCursors.basic : SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          onTap: widget.disabled ? null : widget.onTap,
+          child: Opacity(
+            opacity: widget.disabled ? 0.42 : 1.0,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 110),
+              width: 32,
+              height: 32,
+              decoration: BoxDecoration(
+                color: activeHover ? Obsidian.elevatedHover : Obsidian.elevated,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: activeHover ? Obsidian.borderStrong : Obsidian.borderSoft,
+                ),
+              ),
+              child: Icon(
+                widget.icon,
+                size: 14,
+                color: activeHover ? Obsidian.textStrong : Obsidian.textSoft,
+              ),
+            ),
           ),
-          child: Icon(icon, size: 14, color: Obsidian.textSoft),
         ),
       ),
     );

@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/dtos.dart';
 import '../theme/obsidian_theme.dart';
+import 'obsidian_primitives.dart';
 
 const List<String> _kQuickTechnicianChips = <String>[
   'Hola, estoy revisando tu equipo',
@@ -113,25 +114,41 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
       child: FocusScope(
         child: SizedBox(
           width: width,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(16),
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-              child: Container(
-                decoration: BoxDecoration(
-                  color: Obsidian.a(Obsidian.glass, 0.95),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: Obsidian.borderStrong),
-                  boxShadow: Obsidian.shadowGlass,
-                ),
-                child: Column(
-                  children: [
-                    _buildHeader(isConnected, unsupported),
-                    if (unsupported) _buildUnsupportedBanner(),
-                    Expanded(child: _buildMessages(unsupported)),
-                    _buildChips(disabled),
-                    _buildInput(disabled, unsupported),
-                  ],
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              boxShadow: Obsidian.shadowFloating,
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(16),
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: Obsidian.a(Obsidian.glass, 0.92),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: Obsidian.borderSoft),
+                  ),
+                  child: Stack(
+                    children: [
+                      const Positioned(
+                        top: 0,
+                        left: 16,
+                        right: 16,
+                        height: 1,
+                        child: ColoredBox(color: Obsidian.surfaceRim),
+                      ),
+                      Column(
+                        children: [
+                          _buildHeader(isConnected, unsupported),
+                          if (unsupported) _buildUnsupportedBanner(),
+                          Expanded(child: _buildMessages(unsupported)),
+                          _buildChips(disabled),
+                          _buildInput(disabled, unsupported),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -146,32 +163,39 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
     final Color badgeBorder;
     final Color badgeText;
     final Color? dotColor;
+    final bool dotAnimate;
     final String statusLabel;
 
     if (unsupported) {
-      badgeBg = Obsidian.a(Obsidian.amber, 0.15);
-      badgeBorder = Obsidian.a(Obsidian.amber, 0.35);
+      badgeBg = Obsidian.a(Obsidian.amber, 0.14);
+      badgeBorder = Obsidian.a(Obsidian.amber, 0.34);
       badgeText = Obsidian.amberLight;
       dotColor = null;
+      dotAnimate = false;
       statusLabel = 'Requiere v1.0.17+ en remoto';
     } else if (isConnected) {
-      badgeBg = Obsidian.a(Obsidian.emerald, 0.15);
+      badgeBg = Obsidian.a(Obsidian.emerald, 0.14);
       badgeBorder = Obsidian.a(Obsidian.emerald, 0.30);
       badgeText = Obsidian.emeraldLight;
       dotColor = Obsidian.emerald;
+      dotAnimate = true;
       statusLabel = 'En vivo';
     } else {
       badgeBg = Obsidian.elevated;
-      badgeBorder = Obsidian.borderStrong;
+      badgeBorder = Obsidian.borderSoft;
       badgeText = Obsidian.textCool;
       dotColor = widget.status == 'disconnected' ? Obsidian.danger : Obsidian.amber;
+      dotAnimate = widget.status != 'disconnected';
       statusLabel = widget.status == 'disconnected' ? 'Desconectado' : 'Conectando...';
     }
 
+    final hostName = widget.hostTitle.trim();
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: const BoxDecoration(
-        border: Border(bottom: BorderSide(color: Obsidian.border)),
+      decoration: BoxDecoration(
+        color: Obsidian.a(Obsidian.titlebar, 0.55),
+        border: const Border(bottom: BorderSide(color: Obsidian.border)),
       ),
       child: Row(
         children: [
@@ -179,9 +203,9 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
             width: 30,
             height: 30,
             decoration: BoxDecoration(
-              color: Obsidian.a(Obsidian.cobalt, 0.15),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Obsidian.a(Obsidian.cobalt, 0.30)),
+              color: Obsidian.a(Obsidian.cobalt, 0.16),
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(color: Obsidian.a(Obsidian.cobalt, 0.32)),
             ),
             child: const Icon(LucideIcons.messageSquare, size: 14, color: Obsidian.cobaltLight),
           ),
@@ -192,11 +216,11 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
-                  'Chat con remoto',
+                  hostName.isNotEmpty ? 'Chat · $hostName' : 'Chat con remoto',
                   style: Obsidian.ui(size: 13, weight: FontWeight.w600, color: Obsidian.textStrong),
                   overflow: TextOverflow.ellipsis,
                 ),
-                const SizedBox(height: 3),
+                const SizedBox(height: 4),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                   decoration: BoxDecoration(
@@ -208,16 +232,16 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       if (dotColor != null) ...[
-                        Container(
-                          width: 6,
-                          height: 6,
-                          decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
+                        ObsidianPulseDot(
+                          color: dotColor,
+                          size: 6,
+                          animate: dotAnimate,
                         ),
                         const SizedBox(width: 5),
                       ],
                       Text(
                         statusLabel,
-                        style: Obsidian.ui(size: 10, weight: FontWeight.w500, color: badgeText),
+                        style: Obsidian.ui(size: 10.5, weight: FontWeight.w500, color: badgeText),
                       ),
                     ],
                   ),
@@ -228,10 +252,12 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
           IconButton(
             onPressed: widget.onClose,
             tooltip: 'Cerrar chat',
-            icon: const Icon(LucideIcons.x, size: 16, color: Obsidian.textMuted),
+            icon: const Icon(LucideIcons.x, size: 15, color: Obsidian.textMuted),
             style: IconButton.styleFrom(
+              hoverColor: Obsidian.a(Obsidian.elevated, 0.8),
               padding: const EdgeInsets.all(6),
               minimumSize: const Size(28, 28),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
             ),
           ),
         ],
@@ -245,13 +271,21 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
       margin: const EdgeInsets.fromLTRB(12, 10, 12, 0),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
-        color: Obsidian.a(Obsidian.amber, 0.14),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Obsidian.a(Obsidian.amber, 0.40)),
+        color: Obsidian.a(Obsidian.amber, 0.12),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Obsidian.a(Obsidian.amber, 0.35)),
       ),
-      child: Text(
-        'Requiere v1.0.17+ en remoto para activar el chat en vivo.',
-        style: Obsidian.ui(size: 11, color: Obsidian.amberLight),
+      child: Row(
+        children: [
+          const Icon(LucideIcons.triangleAlert, size: 14, color: Obsidian.amberLight),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Requiere v1.0.17+ en remoto para activar el chat en vivo.',
+              style: Obsidian.ui(size: 11, color: Obsidian.amberLight, height: 1.35),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -260,32 +294,32 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
     if (widget.messages.isEmpty) {
       return Center(
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 22),
+          padding: const EdgeInsets.symmetric(horizontal: 24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Container(
-                width: 40,
-                height: 40,
+                width: 42,
+                height: 42,
                 decoration: BoxDecoration(
-                  color: const Color(0xFF1A202E),
+                  color: Obsidian.a(Obsidian.elevated, 0.85),
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(color: Obsidian.borderSoft),
                 ),
-                child: const Icon(LucideIcons.messageSquare, size: 16, color: Obsidian.cobaltLight),
+                child: const Icon(LucideIcons.messageSquare, size: 17, color: Obsidian.cobaltLight),
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 12),
               Text(
                 'Sin mensajes todavía',
-                style: Obsidian.ui(size: 12.5, weight: FontWeight.w500, color: Obsidian.textSoft),
+                style: Obsidian.ui(size: 13, weight: FontWeight.w600, color: Obsidian.textSoft),
               ),
               const SizedBox(height: 6),
               Text(
                 unsupported
                     ? 'Actualiza RandyDesk a v1.0.17+ en el equipo remoto para activar el chat en vivo.'
-                    : 'Escribe abajo o elige un mensaje rápido para comunicarte con el cliente.',
+                    : 'Escribe abajo o elige una respuesta rápida para comunicarte con el usuario.',
                 textAlign: TextAlign.center,
-                style: Obsidian.ui(size: 11.5, color: Obsidian.textMuted, height: 1.4),
+                style: Obsidian.ui(size: 11.5, color: Obsidian.textMuted, height: 1.45),
               ),
             ],
           ),
@@ -295,9 +329,9 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
 
     return ListView.separated(
       controller: _scrollCtrl,
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
       itemCount: widget.messages.length,
-      separatorBuilder: (_, _) => const SizedBox(height: 10),
+      separatorBuilder: (_, _) => const SizedBox(height: 12),
       itemBuilder: (context, index) {
         final msg = widget.messages[index];
         final time = _formatChatTime(msg.timestampUnix);
@@ -313,43 +347,38 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-                    decoration: BoxDecoration(
-                      color: msg.fromSelf
-                          ? Obsidian.a(Obsidian.cobalt, 0.16)
-                          : Obsidian.elevated,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Text(
-                      sender,
-                      style: Obsidian.ui(
-                        size: 10,
-                        weight: FontWeight.w600,
-                        color: msg.fromSelf ? Obsidian.cobaltLight : Obsidian.textCool,
-                      ),
+                  Text(
+                    sender,
+                    style: Obsidian.ui(
+                      size: 10.5,
+                      weight: FontWeight.w600,
+                      color: msg.fromSelf ? Obsidian.cobaltLight : Obsidian.textCool,
                     ),
                   ),
                   if (time.isNotEmpty) ...[
                     const SizedBox(width: 6),
-                    Text(time, style: Obsidian.mono(size: 10, color: Obsidian.textMuted)),
+                    Text(time, style: Obsidian.mono(size: 10, color: Obsidian.textDim)),
                   ],
                 ],
               ),
             ),
             const SizedBox(height: 4),
             ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 265),
+              constraints: const BoxConstraints(maxWidth: 268),
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
                 decoration: BoxDecoration(
-                  color: msg.fromSelf ? const Color(0xFF2563EB) : const Color(0xFF1A202E),
-                  border: msg.fromSelf ? null : Border.all(color: const Color(0xFF263044)),
+                  color: msg.fromSelf ? Obsidian.cobalt : Obsidian.elevated,
+                  border: Border.all(
+                    color: msg.fromSelf
+                        ? Obsidian.a(Obsidian.cobaltLight, 0.28)
+                        : Obsidian.borderSoft,
+                  ),
                   borderRadius: BorderRadius.only(
                     topLeft: const Radius.circular(14),
                     topRight: const Radius.circular(14),
-                    bottomLeft: Radius.circular(msg.fromSelf ? 14 : 4),
-                    bottomRight: Radius.circular(msg.fromSelf ? 4 : 14),
+                    bottomLeft: Radius.circular(msg.fromSelf ? 14 : 5),
+                    bottomRight: Radius.circular(msg.fromSelf ? 5 : 14),
                   ),
                 ),
                 child: SelectableText(
@@ -357,7 +386,7 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
                   style: Obsidian.ui(
                     size: 12.5,
                     color: msg.fromSelf ? Obsidian.textStrong : Obsidian.text,
-                    height: 1.35,
+                    height: 1.4,
                   ),
                 ),
               ),
@@ -371,33 +400,20 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
   Widget _buildChips(bool disabled) {
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
-      decoration: const BoxDecoration(
-        border: Border(top: BorderSide(color: Obsidian.border)),
+      padding: const EdgeInsets.fromLTRB(12, 9, 12, 7),
+      decoration: BoxDecoration(
+        color: Obsidian.a(Obsidian.titlebar, 0.35),
+        border: const Border(top: BorderSide(color: Obsidian.border)),
       ),
       child: Wrap(
         spacing: 6,
         runSpacing: 6,
         children: [
           for (final chip in _kQuickTechnicianChips)
-            InkWell(
-              onTap: disabled ? null : () => _submit(chip),
-              borderRadius: BorderRadius.circular(8),
-              child: Opacity(
-                opacity: disabled ? 0.40 : 1.0,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF161B26),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: const Color(0xFF263044)),
-                  ),
-                  child: Text(
-                    chip,
-                    style: Obsidian.ui(size: 10.5, color: Obsidian.textSoft),
-                  ),
-                ),
-              ),
+            _QuickReplyChip(
+              label: chip,
+              disabled: disabled,
+              onTap: () => _submit(chip),
             ),
         ],
       ),
@@ -405,8 +421,12 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
   }
 
   Widget _buildInput(bool disabled, bool unsupported) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
+    return Container(
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+      decoration: BoxDecoration(
+        color: Obsidian.a(Obsidian.titlebar, 0.55),
+        border: const Border(top: BorderSide(color: Obsidian.border)),
+      ),
       child: Row(
         children: [
           Expanded(
@@ -432,7 +452,7 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
                       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
                       enabledBorder: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: Obsidian.border),
+                        borderSide: const BorderSide(color: Obsidian.borderSoft),
                       ),
                       disabledBorder: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(10),
@@ -455,20 +475,36 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
               final canSend = !disabled && value.text.trim().isNotEmpty;
               return Tooltip(
                 message: 'Enviar mensaje',
-                child: InkWell(
-                  onTap: canSend ? () => _submit(_draftCtrl.text, clearDraft: true) : null,
-                  borderRadius: BorderRadius.circular(10),
-                  child: Container(
-                    width: 36,
-                    height: 36,
-                    decoration: BoxDecoration(
-                      color: canSend ? const Color(0xFF2563EB) : Obsidian.a(Obsidian.cobalt, 0.35),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Icon(
-                      LucideIcons.send,
-                      size: 15,
-                      color: canSend ? Obsidian.textStrong : Obsidian.textMuted,
+                child: MouseRegion(
+                  cursor: canSend ? SystemMouseCursors.click : SystemMouseCursors.basic,
+                  child: GestureDetector(
+                    onTap: canSend ? () => _submit(_draftCtrl.text, clearDraft: true) : null,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 120),
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: canSend ? Obsidian.cobalt : Obsidian.a(Obsidian.cobalt, 0.28),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: canSend
+                              ? Obsidian.a(Obsidian.cobaltLight, 0.35)
+                              : Obsidian.a(Obsidian.cobalt, 0.20),
+                        ),
+                        boxShadow: canSend
+                            ? const [
+                                BoxShadow(
+                                  color: Obsidian.cobaltGlow,
+                                  blurRadius: 10,
+                                ),
+                              ]
+                            : null,
+                      ),
+                      child: Icon(
+                        LucideIcons.send,
+                        size: 15,
+                        color: canSend ? Obsidian.textStrong : Obsidian.textMuted,
+                      ),
                     ),
                   ),
                 ),
@@ -476,6 +512,64 @@ class _SessionChatPanelState extends State<SessionChatPanel> {
             },
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _QuickReplyChip extends StatefulWidget {
+  const _QuickReplyChip({
+    required this.label,
+    required this.disabled,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool disabled;
+  final VoidCallback onTap;
+
+  @override
+  State<_QuickReplyChip> createState() => _QuickReplyChipState();
+}
+
+class _QuickReplyChipState extends State<_QuickReplyChip> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final activeHover = _hovered && !widget.disabled;
+    return MouseRegion(
+      cursor: widget.disabled ? SystemMouseCursors.basic : SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.disabled ? null : widget.onTap,
+        child: Opacity(
+          opacity: widget.disabled ? 0.42 : 1.0,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+            decoration: BoxDecoration(
+              color: activeHover
+                  ? Obsidian.a(Obsidian.cobalt, 0.16)
+                  : Obsidian.a(Obsidian.elevated, 0.78),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: activeHover
+                    ? Obsidian.a(Obsidian.cobalt, 0.48)
+                    : Obsidian.borderSoft,
+              ),
+            ),
+            child: Text(
+              widget.label,
+              style: Obsidian.ui(
+                size: 10.5,
+                weight: FontWeight.w500,
+                color: activeHover ? Obsidian.textStrong : Obsidian.textSoft,
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

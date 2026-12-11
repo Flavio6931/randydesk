@@ -2,8 +2,9 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/dtos.dart';
 import '../theme/obsidian_theme.dart';
+import 'obsidian_primitives.dart';
 
-/// Paletas de color disponibles al agregar/editar equipos (paridad con HostModal.tsx).
+/// Paletas de color disponibles al agregar/editar equipos.
 class HostPalette {
   const HostPalette(this.name, this.swatch, this.gradientColors);
   final String name;
@@ -12,7 +13,7 @@ class HostPalette {
 }
 
 const List<HostPalette> kHostPalettes = [
-  HostPalette('Cobalto', Color(0xFF2F81F7), [Color(0xFF17284A), Color(0xFF131C30), Color(0xFF0E131D)]),
+  HostPalette('Cobalto', Color(0xFF3B82F6), [Color(0xFF17284A), Color(0xFF131C30), Color(0xFF0E131D)]),
   HostPalette('Esmeralda', Color(0xFF10B981), [Color(0xFF0E332B), Color(0xFF102022), Color(0xFF0E131D)]),
   HostPalette('Índigo', Color(0xFF6366F1), [Color(0xFF221F4B), Color(0xFF171832), Color(0xFF0E131D)]),
   HostPalette('Ámbar', Color(0xFFF59E0B), [Color(0xFF3A2812), Color(0xFF211B16), Color(0xFF0E131D)]),
@@ -104,7 +105,7 @@ String formatNumber(int n) {
   return buf.toString();
 }
 
-/// Interruptor compacto estilo Obsidian Craft (`44x24`).
+/// Interruptor compacto estilo Obsidian Pro 2.5 (`44x24`).
 class ObsidianSwitch extends StatelessWidget {
   const ObsidianSwitch({
     super.key,
@@ -136,6 +137,9 @@ class ObsidianSwitch extends StatelessWidget {
               border: Border.all(
                 color: value ? Obsidian.cobaltHover : Obsidian.borderStrong,
               ),
+              boxShadow: value
+                  ? const [BoxShadow(color: Obsidian.cobaltGlow, blurRadius: 8)]
+                  : null,
             ),
             child: AnimatedAlign(
               duration: const Duration(milliseconds: 180),
@@ -160,7 +164,7 @@ class ObsidianSwitch extends StatelessWidget {
   }
 }
 
-/// Decoración estándar de input Obsidian (`#0B0D11`, borde `#1F2533`, focus `#2F81F7`).
+/// Decoración estándar de input Obsidian Pro 2.5 con anillo de foco Cobalt.
 InputDecoration obsidianInputDecoration({
   required String hint,
   Widget? prefixIcon,
@@ -182,7 +186,15 @@ InputDecoration obsidianInputDecoration({
     ),
     focusedBorder: OutlineInputBorder(
       borderRadius: BorderRadius.circular(8),
-      borderSide: const BorderSide(color: Obsidian.cobalt),
+      borderSide: const BorderSide(color: Obsidian.cobalt, width: 1.5),
+    ),
+    errorBorder: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(8),
+      borderSide: const BorderSide(color: Obsidian.danger),
+    ),
+    focusedErrorBorder: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(8),
+      borderSide: const BorderSide(color: Obsidian.danger, width: 1.5),
     ),
     disabledBorder: OutlineInputBorder(
       borderRadius: BorderRadius.circular(8),
@@ -191,7 +203,7 @@ InputDecoration obsidianInputDecoration({
   );
 }
 
-/// Modal para agregar o editar un equipo guardado (`HostModal.tsx`).
+/// Modal para agregar o editar un equipo guardado.
 class HostEditorDialog extends StatefulWidget {
   const HostEditorDialog({
     super.key,
@@ -275,191 +287,204 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
   Widget build(BuildContext context) {
     final isEdit = widget.editingHost != null;
     return Dialog(
-      backgroundColor: Obsidian.card,
+      backgroundColor: const Color(0x00000000),
       surfaceTintColor: const Color(0x00000000),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: const BorderSide(color: Obsidian.borderStrong),
-      ),
+      elevation: 0,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // Cabecera
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-              decoration: const BoxDecoration(
-                border: Border(bottom: BorderSide(color: Obsidian.border)),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 32,
-                    height: 32,
-                    decoration: BoxDecoration(
-                      color: Obsidian.a(Obsidian.cobalt, 0.15),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: Obsidian.a(Obsidian.cobalt, 0.30)),
+        constraints: const BoxConstraints(maxWidth: 444),
+        child: ObsidianSurface(
+          radius: 16,
+          color: Obsidian.card,
+          borderColor: Obsidian.borderStrong,
+          shadows: Obsidian.shadowFloating,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Cabecera
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+                decoration: const BoxDecoration(
+                  border: Border(bottom: BorderSide(color: Obsidian.border)),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: Obsidian.a(Obsidian.cobalt, 0.15),
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(color: Obsidian.a(Obsidian.cobalt, 0.32)),
+                      ),
+                      child: const Icon(LucideIcons.monitor, size: 16, color: Obsidian.cobaltLight),
                     ),
-                    child: const Icon(LucideIcons.monitor, size: 16, color: Obsidian.cobaltLight),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          isEdit ? 'Editar equipo' : 'Agregar equipo',
-                          style: Obsidian.ui(size: 14, weight: FontWeight.w600, color: Obsidian.textStrong),
-                        ),
-                        Text(
-                          'Guarda un acceso directo en tu panel de equipos.',
-                          style: Obsidian.ui(size: 11.5, color: Obsidian.textMuted),
-                        ),
-                      ],
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            isEdit ? 'Editar equipo' : 'Agregar equipo',
+                            style: Obsidian.ui(size: 14.5, weight: FontWeight.w600, color: Obsidian.textStrong),
+                          ),
+                          const SizedBox(height: 1),
+                          Text(
+                            'Guarda un acceso directo en tu panel de equipos.',
+                            style: Obsidian.ui(size: 11.5, color: Obsidian.textMuted),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  IconButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(LucideIcons.x, size: 16, color: Obsidian.textMuted),
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints.tightFor(width: 30, height: 30),
-                  ),
-                ],
+                    IconButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(LucideIcons.x, size: 16, color: Obsidian.textMuted),
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+                    ),
+                  ],
+                ),
               ),
-            ),
 
-            // Formulario
-            Padding(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    'Nombre del equipo',
-                    style: Obsidian.ui(size: 12, weight: FontWeight.w500, color: Obsidian.textSoft),
-                  ),
-                  const SizedBox(height: 6),
-                  TextField(
-                    controller: _nameCtrl,
-                    autofocus: true,
-                    style: Obsidian.ui(size: 13, color: Obsidian.textStrong),
-                    decoration: obsidianInputDecoration(hint: 'Ej. PC Oficina, Servidor Principal'),
-                    onSubmitted: (_) => _submit(),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    'ID de 9 dígitos o dirección IP',
-                    style: Obsidian.ui(size: 12, weight: FontWeight.w500, color: Obsidian.textSoft),
-                  ),
-                  const SizedBox(height: 6),
-                  TextField(
-                    controller: _addrCtrl,
-                    style: Obsidian.mono(size: 13, color: Obsidian.textStrong),
-                    decoration: obsidianInputDecoration(hint: 'Ej. 482 910 374 o 192.168.1.50'),
-                    onSubmitted: (_) => _submit(),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    'Color de tarjeta',
-                    style: Obsidian.ui(size: 12, weight: FontWeight.w500, color: Obsidian.textSoft),
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      for (var i = 0; i < kHostPalettes.length; i++) ...[
-                        if (i > 0) const SizedBox(width: 10),
-                        Tooltip(
-                          message: kHostPalettes[i].name,
-                          child: MouseRegion(
-                            cursor: SystemMouseCursors.click,
-                            child: GestureDetector(
-                              onTap: () => setState(() => _colorIdx = i),
-                              child: Container(
-                                width: 32,
-                                height: 32,
-                                decoration: BoxDecoration(
-                                  color: _colorIdx == i
-                                      ? kHostPalettes[i].swatch
-                                      : Obsidian.a(kHostPalettes[i].swatch, 0.78),
-                                  shape: BoxShape.circle,
-                                  border: _colorIdx == i
-                                      ? Border.all(color: Obsidian.textStrong, width: 2.2)
+              // Formulario
+              Padding(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      'Nombre del equipo',
+                      style: Obsidian.ui(size: 12, weight: FontWeight.w500, color: Obsidian.textSoft),
+                    ),
+                    const SizedBox(height: 6),
+                    TextField(
+                      controller: _nameCtrl,
+                      autofocus: true,
+                      style: Obsidian.ui(size: 13, color: Obsidian.textStrong),
+                      decoration: obsidianInputDecoration(hint: 'Ej. PC Oficina, Servidor Principal'),
+                      onSubmitted: (_) => _submit(),
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'ID de 9 dígitos o dirección IP',
+                      style: Obsidian.ui(size: 12, weight: FontWeight.w500, color: Obsidian.textSoft),
+                    ),
+                    const SizedBox(height: 6),
+                    TextField(
+                      controller: _addrCtrl,
+                      style: Obsidian.mono(size: 13, color: Obsidian.textStrong),
+                      decoration: obsidianInputDecoration(hint: 'Ej. 482 910 374 o 192.168.1.50'),
+                      onSubmitted: (_) => _submit(),
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Color de tarjeta',
+                      style: Obsidian.ui(size: 12, weight: FontWeight.w500, color: Obsidian.textSoft),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        for (var i = 0; i < kHostPalettes.length; i++) ...[
+                          if (i > 0) const SizedBox(width: 10),
+                          Tooltip(
+                            message: kHostPalettes[i].name,
+                            child: MouseRegion(
+                              cursor: SystemMouseCursors.click,
+                              child: GestureDetector(
+                                onTap: () => setState(() => _colorIdx = i),
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 120),
+                                  width: 32,
+                                  height: 32,
+                                  decoration: BoxDecoration(
+                                    color: _colorIdx == i
+                                        ? kHostPalettes[i].swatch
+                                        : Obsidian.a(kHostPalettes[i].swatch, 0.78),
+                                    shape: BoxShape.circle,
+                                    border: _colorIdx == i
+                                        ? Border.all(color: Obsidian.textStrong, width: 2.2)
+                                        : Border.all(color: Obsidian.borderSoft),
+                                    boxShadow: _colorIdx == i
+                                        ? [
+                                            BoxShadow(
+                                              color: Obsidian.a(kHostPalettes[i].swatch, 0.45),
+                                              blurRadius: 10,
+                                            ),
+                                          ]
+                                        : null,
+                                  ),
+                                  child: _colorIdx == i
+                                      ? const Icon(LucideIcons.check, size: 15, color: Obsidian.textStrong)
                                       : null,
                                 ),
-                                child: _colorIdx == i
-                                    ? const Icon(LucideIcons.check, size: 16, color: Obsidian.textStrong)
-                                    : null,
                               ),
                             ),
                           ),
-                        ),
+                        ],
                       ],
-                    ],
-                  ),
-                  if (_error != null) ...[
-                    const SizedBox(height: 12),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: Obsidian.a(Obsidian.danger, 0.10),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: Obsidian.a(Obsidian.danger, 0.30)),
-                      ),
-                      child: Text(
-                        _error!,
-                        style: Obsidian.ui(size: 12, color: Obsidian.dangerLight),
-                      ),
                     ),
-                  ],
-                  const SizedBox(height: 18),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      TextButton(
-                        onPressed: _saving ? null : () => Navigator.of(context).pop(),
-                        style: TextButton.styleFrom(
-                          backgroundColor: Obsidian.elevated,
-                          foregroundColor: Obsidian.textSoft,
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8),
-                            side: const BorderSide(color: Obsidian.border),
-                          ),
-                        ),
-                        child: Text('Cancelar', style: Obsidian.ui(size: 12.5, weight: FontWeight.w500)),
-                      ),
-                      const SizedBox(width: 8),
-                      ElevatedButton(
-                        onPressed: _saving ? null : _submit,
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Obsidian.cobalt,
-                          foregroundColor: Obsidian.textStrong,
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                    if (_error != null) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: Obsidian.a(Obsidian.danger, 0.10),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Obsidian.a(Obsidian.danger, 0.32)),
                         ),
                         child: Text(
-                          _saving
-                              ? 'Guardando...'
-                              : (isEdit ? 'Guardar cambios' : 'Guardar equipo'),
-                          style: Obsidian.ui(size: 12.5, weight: FontWeight.w600, color: Obsidian.textStrong),
+                          _error!,
+                          style: Obsidian.ui(size: 12, color: Obsidian.dangerLight),
                         ),
                       ),
                     ],
-                  ),
-                ],
+                    const SizedBox(height: 18),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        TextButton(
+                          onPressed: _saving ? null : () => Navigator.of(context).pop(),
+                          style: TextButton.styleFrom(
+                            backgroundColor: Obsidian.elevated,
+                            foregroundColor: Obsidian.textSoft,
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              side: const BorderSide(color: Obsidian.borderSoft),
+                            ),
+                          ),
+                          child: Text('Cancelar', style: Obsidian.ui(size: 12.5, weight: FontWeight.w500)),
+                        ),
+                        const SizedBox(width: 8),
+                        ElevatedButton(
+                          onPressed: _saving ? null : _submit,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Obsidian.cobalt,
+                            foregroundColor: Obsidian.textStrong,
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          ),
+                          child: Text(
+                            _saving
+                                ? 'Guardando...'
+                                : (isEdit ? 'Guardar cambios' : 'Guardar equipo'),
+                            style: Obsidian.ui(size: 12.5, weight: FontWeight.w600, color: Obsidian.textStrong),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-/// Modal para ingresar contraseña / PIN opcional al iniciar sesión (`PasswordModal.tsx`).
+/// Modal para ingresar contraseña / PIN opcional al iniciar sesión.
 class PasswordConnectDialog extends StatefulWidget {
   const PasswordConnectDialog({
     super.key,
@@ -487,127 +512,131 @@ class _PasswordConnectDialogState extends State<PasswordConnectDialog> {
   @override
   Widget build(BuildContext context) {
     return Dialog(
-      backgroundColor: Obsidian.card,
+      backgroundColor: const Color(0x00000000),
       surfaceTintColor: const Color(0x00000000),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: const BorderSide(color: Obsidian.borderStrong),
-      ),
+      elevation: 0,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 400),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-              decoration: const BoxDecoration(
-                border: Border(bottom: BorderSide(color: Obsidian.border)),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 32,
-                    height: 32,
-                    decoration: BoxDecoration(
-                      color: Obsidian.a(Obsidian.amber, 0.15),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: Obsidian.a(Obsidian.amber, 0.30)),
+        constraints: const BoxConstraints(maxWidth: 408),
+        child: ObsidianSurface(
+          radius: 16,
+          color: Obsidian.card,
+          borderColor: Obsidian.borderStrong,
+          shadows: Obsidian.shadowFloating,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+                decoration: const BoxDecoration(
+                  border: Border(bottom: BorderSide(color: Obsidian.border)),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: Obsidian.a(Obsidian.amber, 0.15),
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(color: Obsidian.a(Obsidian.amber, 0.32)),
+                      ),
+                      child: const Icon(LucideIcons.lock, size: 16, color: Obsidian.amberLight),
                     ),
-                    child: const Icon(LucideIcons.lock, size: 16, color: Obsidian.amberLight),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Conectar con contraseña',
-                          style: Obsidian.ui(size: 14, weight: FontWeight.w600, color: Obsidian.textStrong),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Conectar con contraseña',
+                            style: Obsidian.ui(size: 14.5, weight: FontWeight.w600, color: Obsidian.textStrong),
+                          ),
+                          const SizedBox(height: 1),
+                          Text(
+                            '${widget.hostTitle} · ${formatHostAddress(widget.hostAddress)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Obsidian.mono(size: 11.5, color: Obsidian.textMuted),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(LucideIcons.x, size: 16, color: Obsidian.textMuted),
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      'Contraseña o PIN del anfitrión',
+                      style: Obsidian.ui(size: 12, weight: FontWeight.w500, color: Obsidian.textSoft),
+                    ),
+                    const SizedBox(height: 6),
+                    TextField(
+                      controller: _pwdCtrl,
+                      autofocus: true,
+                      obscureText: !_showPassword,
+                      style: Obsidian.ui(size: 13, color: Obsidian.textStrong),
+                      decoration: obsidianInputDecoration(
+                        hint: 'Déjalo vacío si el equipo no requiere PIN',
+                        suffixIcon: IconButton(
+                          onPressed: () => setState(() => _showPassword = !_showPassword),
+                          icon: Icon(
+                            _showPassword ? LucideIcons.eyeOff : LucideIcons.eye,
+                            size: 16,
+                            color: Obsidian.textDim,
+                          ),
                         ),
-                        Text(
-                          '${widget.hostTitle} · ${formatHostAddress(widget.hostAddress)}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Obsidian.ui(size: 11.5, color: Obsidian.textMuted),
+                      ),
+                      onSubmitted: (_) => Navigator.of(context).pop(_pwdCtrl.text),
+                    ),
+                    const SizedBox(height: 18),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        TextButton(
+                          onPressed: () => Navigator.of(context).pop(),
+                          style: TextButton.styleFrom(
+                            backgroundColor: Obsidian.elevated,
+                            foregroundColor: Obsidian.textSoft,
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              side: const BorderSide(color: Obsidian.borderSoft),
+                            ),
+                          ),
+                          child: Text('Cancelar', style: Obsidian.ui(size: 12.5, weight: FontWeight.w500)),
+                        ),
+                        const SizedBox(width: 8),
+                        ElevatedButton(
+                          onPressed: () => Navigator.of(context).pop(_pwdCtrl.text),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Obsidian.cobalt,
+                            foregroundColor: Obsidian.textStrong,
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          ),
+                          child: Text(
+                            'Conectar ahora',
+                            style: Obsidian.ui(size: 12.5, weight: FontWeight.w600, color: Obsidian.textStrong),
+                          ),
                         ),
                       ],
                     ),
-                  ),
-                  IconButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(LucideIcons.x, size: 16, color: Obsidian.textMuted),
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints.tightFor(width: 30, height: 30),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    'Contraseña o PIN del anfitrión',
-                    style: Obsidian.ui(size: 12, weight: FontWeight.w500, color: Obsidian.textSoft),
-                  ),
-                  const SizedBox(height: 6),
-                  TextField(
-                    controller: _pwdCtrl,
-                    autofocus: true,
-                    obscureText: !_showPassword,
-                    style: Obsidian.ui(size: 13, color: Obsidian.textStrong),
-                    decoration: obsidianInputDecoration(
-                      hint: 'Déjalo vacío si el equipo no requiere PIN',
-                      suffixIcon: IconButton(
-                        onPressed: () => setState(() => _showPassword = !_showPassword),
-                        icon: Icon(
-                          _showPassword ? LucideIcons.eyeOff : LucideIcons.eye,
-                          size: 16,
-                          color: Obsidian.textDim,
-                        ),
-                      ),
-                    ),
-                    onSubmitted: (_) => Navigator.of(context).pop(_pwdCtrl.text),
-                  ),
-                  const SizedBox(height: 18),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      TextButton(
-                        onPressed: () => Navigator.of(context).pop(),
-                        style: TextButton.styleFrom(
-                          backgroundColor: Obsidian.elevated,
-                          foregroundColor: Obsidian.textSoft,
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8),
-                            side: const BorderSide(color: Obsidian.border),
-                          ),
-                        ),
-                        child: Text('Cancelar', style: Obsidian.ui(size: 12.5, weight: FontWeight.w500)),
-                      ),
-                      const SizedBox(width: 8),
-                      ElevatedButton(
-                        onPressed: () => Navigator.of(context).pop(_pwdCtrl.text),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Obsidian.cobalt,
-                          foregroundColor: Obsidian.textStrong,
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                        ),
-                        child: Text(
-                          'Conectar ahora',
-                          style: Obsidian.ui(size: 12.5, weight: FontWeight.w600, color: Obsidian.textStrong),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

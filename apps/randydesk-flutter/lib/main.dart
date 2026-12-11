@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'ffi/native_platform.dart';
 import 'ffi/randydesk_bridge.dart';
@@ -12,6 +13,7 @@ import 'views/settings_view.dart';
 import 'widgets/host_chat_widget.dart';
 import 'widgets/host_modals.dart';
 import 'widgets/mandatory_update_modal.dart';
+import 'widgets/quick_connect_palette.dart';
 import 'widgets/sidebar.dart';
 import 'widgets/titlebar.dart';
 import 'widgets/toast_overlay.dart';
@@ -88,6 +90,7 @@ class _RandyDeskShellState extends State<RandyDeskShell> {
 
   bool _systemNoticeDismissed = false;
   bool _systemNoticeBusy = false;
+  bool _quickConnectOpen = false;
 
   bool _isMaximized = false;
   bool _isFullscreen = false;
@@ -679,6 +682,43 @@ class _RandyDeskShellState extends State<RandyDeskShell> {
     widget.nativePlatform.setFullscreen(fs).catchError((_) {});
   }
 
+  Future<void> _openQuickConnectPalette() async {
+    if (!mounted ||
+        _activeTab != 'home' ||
+        _quickConnectOpen ||
+        (_updateState?.mandatory ?? false)) {
+      return;
+    }
+    _quickConnectOpen = true;
+    try {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: true,
+        barrierColor: Obsidian.a(const Color(0xFF000000), 0.72),
+        builder: (_) => QuickConnectPalette(
+          hosts: _hosts,
+          presence: _presence,
+          onConnect: ({
+            required String address,
+            required String title,
+            required String codec,
+            required int quality,
+            required int fps,
+          }) =>
+              _connect(
+            address: address,
+            title: title,
+            codec: codec,
+            quality: quality,
+            fps: fps,
+          ),
+        ),
+      );
+    } finally {
+      _quickConnectOpen = false;
+    }
+  }
+
   Future<void> _openHostModal({HostItemDto? editingHost, String initialAddress = ''}) async {
     await showDialog<void>(
       context: context,
@@ -844,181 +884,212 @@ class _RandyDeskShellState extends State<RandyDeskShell> {
             ? 'Iniciar servicio SYSTEM'
             : 'Activar servicio SYSTEM');
 
-    return Scaffold(
-      backgroundColor: Obsidian.canvas,
-      body: Stack(
-        children: [
-          Column(
-            children: [
-              if (!_isFullscreen)
-                TitleBar(
-                  activeTab: _activeTab,
-                  sessions: _sessions,
-                  identity: _identity,
-                  minimizeToTray: _settings?.minimizeToTray ?? false,
-                  isMaximized: _isMaximized,
-                  onSelectHome: () => setState(() => _activeTab = 'home'),
-                  onSelectSession: (sid) => setState(() => _activeTab = sid),
-                  onCloseSession: _closeSession,
-                  onClickRolePill: () => setState(() {
-                    _activeTab = 'home';
-                    _activeSection = NavSection.access;
-                  }),
-                  onHideToTray: () => widget.nativePlatform.hideToTray().catchError((_) {}),
-                  onStartDrag: () => widget.nativePlatform.startDrag().catchError((_) {}),
-                  onMinimize: () => widget.nativePlatform.minimize().catchError((_) {}),
-                  onToggleMaximize: () => widget.nativePlatform.toggleMaximize().then((v) {
-                    if (mounted) setState(() => _isMaximized = v);
-                  }).catchError((_) {}),
-                  onRequestClose: _handleCloseRequested,
-                ),
+    final allowQuickConnectShortcut =
+        _activeTab == 'home' && !(_updateState?.mandatory ?? false) && !_quickConnectOpen;
 
-              Expanded(
-                child: IndexedStack(
-                  index: _activeTab == 'home'
-                      ? 0
-                      : (_sessions.indexWhere((s) => s.sessionId == _activeTab) + 1)
-                          .clamp(0, _sessions.length),
-                  children: [
-                    // 0: Inicio (Sidebar + Hosts/Access/Settings)
-                    Row(
-                      children: [
-                        Sidebar(
-                          activeSection: _activeSection,
-                          onSelectSection: (sec) {
-                            setState(() => _activeSection = sec);
-                            _restartAccessPolling();
-                            if (sec == NavSection.access && (_identity?.hasSavedKey ?? false)) {
-                              _refreshIdentity(notifyTransition: true);
-                            }
-                          },
-                          hostInfo: _hostInfo,
-                          installStatus: _installStatus,
-                          settings: _settings,
-                          identity: _identity,
-                          updateState: _updateState,
-                          onCopyId: _copyLocalId,
-                          copiedId: _copiedId,
-                          onCheckUpdate: _checkUpdate,
-                          onApplyUpdate: _applyUpdate,
-                        ),
-                        Expanded(
-                          child: switch (_activeSection) {
-                            NavSection.hosts => HostsView(
-                                hosts: _hosts,
-                                presence: _presence,
-                                onConnect: ({
-                                  required String address,
-                                  required String title,
-                                  required String codec,
-                                  required int quality,
-                                  required int fps,
-                                }) =>
-                                    _connect(
-                                  address: address,
-                                  title: title,
-                                  codec: codec,
-                                  quality: quality,
-                                  fps: fps,
-                                ),
-                                onConnectWithPassword: ({
-                                  required String address,
-                                  required String title,
-                                  required String codec,
-                                  required int quality,
-                                  required int fps,
-                                }) =>
-                                    _openPasswordModal(
-                                  address: address,
-                                  title: title,
-                                  codec: codec,
-                                  quality: quality,
-                                  fps: fps,
-                                ),
-                                onOpenAddModal: (prefill) =>
-                                    _openHostModal(initialAddress: prefill),
-                                onOpenEditModal: (host) => _openHostModal(editingHost: host),
-                                onDeleteHost: _deleteHost,
-                                onToggleFavorite: _toggleFavorite,
-                                showLocalSystemBanner: showLocalSystemBanner,
-                                localSystemActionLabel: localSystemActionLabel,
-                                localSystemBusy: _systemNoticeBusy,
-                                onLocalSystemAction: _handleLocalSystemAction,
-                                onDismissLocalSystemBanner: () =>
-                                    setState(() => _systemNoticeDismissed = true),
-                              ),
-                            NavSection.access => AccessView(
-                                bridge: widget.bridge,
-                                identity: _identity,
-                                minimizeToTray: _settings?.minimizeToTray ?? false,
-                                onIdentityChange: _handleIdentityChange,
-                                onRefreshIdentity: () => _refreshIdentity(notifyTransition: false),
-                                onToggleMinimizeToTray: _toggleMinimizeToTray,
-                                onHideToTray: () =>
-                                    widget.nativePlatform.hideToTray().catchError((_) {}),
-                                onToast: _addToast,
-                              ),
-                            NavSection.settings => SettingsView(
-                                bridge: widget.bridge,
-                                hostInfo: _hostInfo,
-                                installStatus: _installStatus,
-                                settings: _settings,
-                                isSenior: _identity?.isSenior ?? false,
-                                minimizeToTray: _settings?.minimizeToTray ?? false,
-                                onToggleMinimizeToTray: _toggleMinimizeToTray,
-                                onHideToTray: () =>
-                                    widget.nativePlatform.hideToTray().catchError((_) {}),
-                                onRefreshAll: _refreshAll,
-                                onToast: _addToast,
-                              ),
-                          },
-                        ),
-                      ],
+    return CallbackShortcuts(
+      bindings: allowQuickConnectShortcut
+          ? <ShortcutActivator, VoidCallback>{
+              const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+                  _openQuickConnectPalette,
+            }
+          : const <ShortcutActivator, VoidCallback>{},
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          backgroundColor: Obsidian.canvas,
+          body: Stack(
+            children: [
+              Column(
+                children: [
+                  if (!_isFullscreen)
+                    TitleBar(
+                      activeTab: _activeTab,
+                      sessions: _sessions,
+                      identity: _identity,
+                      minimizeToTray: _settings?.minimizeToTray ?? false,
+                      isMaximized: _isMaximized,
+                      onSelectHome: () => setState(() => _activeTab = 'home'),
+                      onSelectSession: (sid) => setState(() => _activeTab = sid),
+                      onCloseSession: _closeSession,
+                      onClickRolePill: () => setState(() {
+                        _activeTab = 'home';
+                        _activeSection = NavSection.access;
+                      }),
+                      onHideToTray: () => widget.nativePlatform.hideToTray().catchError((_) {}),
+                      onStartDrag: () => widget.nativePlatform.startDrag().catchError((_) {}),
+                      onMinimize: () => widget.nativePlatform.minimize().catchError((_) {}),
+                      onToggleMaximize: () => widget.nativePlatform.toggleMaximize().then((v) {
+                        if (mounted) setState(() => _isMaximized = v);
+                      }).catchError((_) {}),
+                      onRequestClose: _handleCloseRequested,
                     ),
 
-                    // 1..N: Sesiones remotas mantenidas vivas (preservan textura RGBA al cambiar de pestaña)
-                    for (final tab in _sessions)
-                      SessionView(
-                        key: ValueKey(tab.sessionId),
-                        tab: tab,
-                        bridge: widget.bridge,
-                        nativePlatform: widget.nativePlatform,
-                        onToast: _addToast,
-                        onCloseSession: _closeSession,
-                        onReconnectWithPassword: _reconnectWithPassword,
-                        onFullscreenChanged: _setFullscreen,
-                        onUpdateTab: _updateTab,
-                      ),
-                  ],
-                ),
+                  Expanded(
+                    child: IndexedStack(
+                      index: _activeTab == 'home'
+                          ? 0
+                          : (_sessions.indexWhere((s) => s.sessionId == _activeTab) + 1)
+                              .clamp(0, _sessions.length),
+                      children: [
+                        // 0: Inicio (Sidebar + Hosts/Access/Settings)
+                        Row(
+                          children: [
+                            Sidebar(
+                              activeSection: _activeSection,
+                              onSelectSection: (sec) {
+                                setState(() => _activeSection = sec);
+                                _restartAccessPolling();
+                                if (sec == NavSection.access && (_identity?.hasSavedKey ?? false)) {
+                                  _refreshIdentity(notifyTransition: true);
+                                }
+                              },
+                              hostInfo: _hostInfo,
+                              installStatus: _installStatus,
+                              settings: _settings,
+                              identity: _identity,
+                              updateState: _updateState,
+                              onCopyId: _copyLocalId,
+                              copiedId: _copiedId,
+                              onCheckUpdate: _checkUpdate,
+                              onApplyUpdate: _applyUpdate,
+                            ),
+                            Expanded(
+                              child: AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 140),
+                                switchInCurve: Curves.easeOutCubic,
+                                switchOutCurve: Curves.easeInCubic,
+                                layoutBuilder: (currentChild, previousChildren) => Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    ...previousChildren,
+                                    ?currentChild,
+                                  ],
+                                ),
+                                child: switch (_activeSection) {
+                                  NavSection.hosts => HostsView(
+                                      key: const ValueKey(NavSection.hosts),
+                                      hosts: _hosts,
+                                      presence: _presence,
+                                      onConnect: ({
+                                        required String address,
+                                        required String title,
+                                        required String codec,
+                                        required int quality,
+                                        required int fps,
+                                      }) =>
+                                          _connect(
+                                        address: address,
+                                        title: title,
+                                        codec: codec,
+                                        quality: quality,
+                                        fps: fps,
+                                      ),
+                                      onConnectWithPassword: ({
+                                        required String address,
+                                        required String title,
+                                        required String codec,
+                                        required int quality,
+                                        required int fps,
+                                      }) =>
+                                          _openPasswordModal(
+                                        address: address,
+                                        title: title,
+                                        codec: codec,
+                                        quality: quality,
+                                        fps: fps,
+                                      ),
+                                      onOpenAddModal: (prefill) =>
+                                          _openHostModal(initialAddress: prefill),
+                                      onOpenEditModal: (host) => _openHostModal(editingHost: host),
+                                      onDeleteHost: _deleteHost,
+                                      onToggleFavorite: _toggleFavorite,
+                                      onOpenQuickConnect: _openQuickConnectPalette,
+                                      showLocalSystemBanner: showLocalSystemBanner,
+                                      localSystemActionLabel: localSystemActionLabel,
+                                      localSystemBusy: _systemNoticeBusy,
+                                      onLocalSystemAction: _handleLocalSystemAction,
+                                      onDismissLocalSystemBanner: () =>
+                                          setState(() => _systemNoticeDismissed = true),
+                                    ),
+                                  NavSection.access => AccessView(
+                                      key: const ValueKey(NavSection.access),
+                                      bridge: widget.bridge,
+                                      identity: _identity,
+                                      minimizeToTray: _settings?.minimizeToTray ?? false,
+                                      onIdentityChange: _handleIdentityChange,
+                                      onRefreshIdentity: () =>
+                                          _refreshIdentity(notifyTransition: false),
+                                      onToggleMinimizeToTray: _toggleMinimizeToTray,
+                                      onHideToTray: () =>
+                                          widget.nativePlatform.hideToTray().catchError((_) {}),
+                                      onToast: _addToast,
+                                    ),
+                                  NavSection.settings => SettingsView(
+                                      key: const ValueKey(NavSection.settings),
+                                      bridge: widget.bridge,
+                                      hostInfo: _hostInfo,
+                                      installStatus: _installStatus,
+                                      settings: _settings,
+                                      isSenior: _identity?.isSenior ?? false,
+                                      minimizeToTray: _settings?.minimizeToTray ?? false,
+                                      onToggleMinimizeToTray: _toggleMinimizeToTray,
+                                      onHideToTray: () =>
+                                          widget.nativePlatform.hideToTray().catchError((_) {}),
+                                      onRefreshAll: _refreshAll,
+                                      onToast: _addToast,
+                                    ),
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+
+                        // 1..N: Sesiones remotas mantenidas vivas (preservan textura GPU/RGBA al cambiar de pestaña)
+                        for (final tab in _sessions)
+                          SessionView(
+                            key: ValueKey(tab.sessionId),
+                            tab: tab,
+                            bridge: widget.bridge,
+                            nativePlatform: widget.nativePlatform,
+                            onToast: _addToast,
+                            onCloseSession: _closeSession,
+                            onReconnectWithPassword: _reconnectWithPassword,
+                            onFullscreenChanged: _setFullscreen,
+                            onUpdateTab: _updateTab,
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
+
+              // Chat flotante de soporte (equipo local)
+              if (_activeTab == 'home' && (_hostChatMessages.isNotEmpty || _hostChatOpen))
+                HostChatWidget(
+                  messages: _hostChatMessages,
+                  open: _hostChatOpen,
+                  unreadCount: _unreadHostChatCount,
+                  activeClients: _hostInfo?.activeClients ?? 0,
+                  onToggleOpen: _toggleHostChatOpen,
+                  onSendReply: _sendHostChatReply,
+                  onClearHistory: _clearHostChat,
+                ),
+
+              // Actualización obligatoria bloqueante
+              if (_updateState?.mandatory ?? false)
+                MandatoryUpdateModal(
+                  updateState: _updateState!,
+                  currentVersion: _settings?.version ?? '2.0.3',
+                  onApply: _applyUpdate,
+                  onRetryCheck: _checkUpdate,
+                ),
+
+              // Notificaciones flotantes
+              ToastOverlay(toasts: _toasts, onDismiss: _dismissToast),
             ],
           ),
-
-          // Chat flotante de soporte (equipo local)
-          if (_activeTab == 'home' && (_hostChatMessages.isNotEmpty || _hostChatOpen))
-            HostChatWidget(
-              messages: _hostChatMessages,
-              open: _hostChatOpen,
-              unreadCount: _unreadHostChatCount,
-              activeClients: _hostInfo?.activeClients ?? 0,
-              onToggleOpen: _toggleHostChatOpen,
-              onSendReply: _sendHostChatReply,
-              onClearHistory: _clearHostChat,
-            ),
-
-          // Actualización obligatoria bloqueante
-          if (_updateState?.mandatory ?? false)
-            MandatoryUpdateModal(
-              updateState: _updateState!,
-              currentVersion: _settings?.version ?? '1.0.0',
-              onApply: _applyUpdate,
-              onRetryCheck: _checkUpdate,
-            ),
-
-          // Notificaciones flotantes
-          ToastOverlay(toasts: _toasts, onDismiss: _dismissToast),
-        ],
+        ),
       ),
     );
   }

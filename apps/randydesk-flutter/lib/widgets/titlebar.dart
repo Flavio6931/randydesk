@@ -2,8 +2,9 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/dtos.dart';
 import '../theme/obsidian_theme.dart';
+import 'obsidian_primitives.dart';
 
-/// Barra de título personalizada sin bordes (42px) con pestañas de sesión, rol y controles nativos.
+/// Barra de título personalizada Obsidian Pro 2.5 (`40px`) con pestañas de sesión, rol y controles nativos.
 class TitleBar extends StatelessWidget {
   const TitleBar({
     super.key,
@@ -44,7 +45,7 @@ class TitleBar extends StatelessWidget {
         _roleBadgeStyle(identity);
 
     return Container(
-      height: 42,
+      height: 40,
       decoration: const BoxDecoration(
         color: Obsidian.titlebar,
         border: Border(bottom: BorderSide(color: Obsidian.border)),
@@ -61,8 +62,8 @@ class TitleBar extends StatelessWidget {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const PortalRLogo(size: 20),
-                  const SizedBox(width: 10),
+                  const PortalRLogo(size: 19),
+                  const SizedBox(width: 9),
                   Text(
                     'RandyDesk',
                     style: Obsidian.ui(
@@ -77,7 +78,15 @@ class TitleBar extends StatelessWidget {
             ),
           ),
 
-          // Pestañas integradas: Inicio + Sesiones activas
+          // Separador sutil marca -> pestañas
+          Container(
+            width: 1,
+            height: 18,
+            color: Obsidian.border,
+          ),
+          const SizedBox(width: 6),
+
+          // Pestañas tipo navegador: Inicio + Sesiones activas
           Expanded(
             child: Row(
               children: [
@@ -87,7 +96,7 @@ class TitleBar extends StatelessWidget {
                   ),
                   child: SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
                     child: Row(
                       children: [
                         _HomeTab(active: activeTab == 'home', onTap: onSelectHome),
@@ -111,80 +120,53 @@ class TitleBar extends StatelessWidget {
                     behavior: HitTestBehavior.opaque,
                     onPanStart: (_) => onStartDrag(),
                     onDoubleTap: onToggleMaximize,
-                    child: const SizedBox(height: 42),
+                    child: const SizedBox(height: 40),
                   ),
                 ),
               ],
             ),
           ),
 
-          // Píldora de rol clicable
-          Tooltip(
-            message: 'Gestionar clave y permisos de acceso',
-            child: MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: GestureDetector(
-                onTap: onClickRolePill,
-                child: Container(
-                  height: 26,
-                  margin: const EdgeInsets.only(right: 8),
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  decoration: BoxDecoration(
-                    color: roleBg,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: roleBorder),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(roleIcon, size: 12, color: roleFg),
-                      const SizedBox(width: 6),
-                      Text(
-                        roleLabel,
-                        style: Obsidian.ui(
-                          size: 11,
-                          weight: FontWeight.w600,
-                          color: roleFg,
-                          letterSpacing: 0.4,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
+          // Píldora de rol refinada (sentence case)
+          _RolePillButton(
+            label: roleLabel,
+            bg: roleBg,
+            fg: roleFg,
+            border: roleBorder,
+            icon: roleIcon,
+            onTap: onClickRolePill,
           ),
 
           // Controles de ventana nativos Windows
           _WindowControlBtn(
-            width: 40,
+            width: 38,
             tooltip: 'Enviar a la bandeja del sistema (ícono R)',
             hoverColor: Obsidian.elevated,
             hoverIconColor: Obsidian.cobaltLight,
             onTap: onHideToTray,
             icon: LucideIcons.arrowDownToLine,
-            iconSize: 14,
+            iconSize: 13.5,
           ),
           _WindowControlBtn(
-            width: 44,
+            width: 42,
             tooltip: 'Minimizar',
             hoverColor: Obsidian.elevated,
             hoverIconColor: Obsidian.textStrong,
             onTap: onMinimize,
             icon: LucideIcons.minus,
-            iconSize: 14,
+            iconSize: 13.5,
           ),
           _WindowControlBtn(
-            width: 44,
+            width: 42,
             tooltip: isMaximized ? 'Restaurar' : 'Maximizar',
             hoverColor: Obsidian.elevated,
             hoverIconColor: Obsidian.textStrong,
             onTap: onToggleMaximize,
             icon: isMaximized ? LucideIcons.copy : LucideIcons.square,
-            iconSize: 12,
+            iconSize: 11.5,
           ),
           _WindowControlBtn(
-            width: 46,
+            width: 44,
             tooltip: minimizeToTray
                 ? 'Ocultar en bandeja (R → Salir para cerrar)'
                 : 'Cerrar RandyDesk',
@@ -192,7 +174,7 @@ class TitleBar extends StatelessWidget {
             hoverIconColor: Obsidian.textStrong,
             onTap: onRequestClose,
             icon: LucideIcons.x,
-            iconSize: 16,
+            iconSize: 15,
           ),
         ],
       ),
@@ -204,35 +186,103 @@ class TitleBar extends StatelessWidget {
       final revoked = id?.revoked ?? false;
       return revoked
           ? (
-              'REVOCADA',
-              Obsidian.a(Obsidian.danger, 0.15),
+              'Revocada',
+              Obsidian.a(Obsidian.danger, 0.14),
               Obsidian.dangerLight,
-              Obsidian.a(Obsidian.danger, 0.35),
+              Obsidian.a(Obsidian.danger, 0.34),
               LucideIcons.keyRound,
             )
           : (
-              'SIN CLAVE',
+              'Sin clave',
               Obsidian.elevated,
               Obsidian.textCool,
-              Obsidian.border,
+              Obsidian.borderSoft,
               LucideIcons.keyRound,
             );
     }
     if (id.role == 'senior') {
       return (
-        'SENIOR',
+        'Senior',
         Obsidian.a(Obsidian.cobalt, 0.15),
         Obsidian.cobaltLight,
-        Obsidian.a(Obsidian.cobalt, 0.35),
+        Obsidian.a(Obsidian.cobalt, 0.36),
         LucideIcons.shieldCheck,
       );
     }
     return (
-      'JUNIOR',
-      Obsidian.a(Obsidian.emerald, 0.15),
+      'Junior',
+      Obsidian.a(Obsidian.emerald, 0.14),
       Obsidian.emeraldLight,
-      Obsidian.a(Obsidian.emerald, 0.35),
+      Obsidian.a(Obsidian.emerald, 0.34),
       LucideIcons.shield,
+    );
+  }
+}
+
+class _RolePillButton extends StatefulWidget {
+  const _RolePillButton({
+    required this.label,
+    required this.bg,
+    required this.fg,
+    required this.border,
+    required this.icon,
+    required this.onTap,
+  });
+
+  final String label;
+  final Color bg;
+  final Color fg;
+  final Color border;
+  final IconData icon;
+  final VoidCallback onTap;
+
+  @override
+  State<_RolePillButton> createState() => _RolePillButtonState();
+}
+
+class _RolePillButtonState extends State<_RolePillButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: 'Gestionar clave y permisos de acceso',
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            height: 24,
+            margin: const EdgeInsets.only(right: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 9),
+            decoration: BoxDecoration(
+              color: _hovered ? Obsidian.a(widget.fg, 0.16) : widget.bg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: _hovered ? Obsidian.a(widget.fg, 0.50) : widget.border,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(widget.icon, size: 11.5, color: widget.fg),
+                const SizedBox(width: 5),
+                Text(
+                  widget.label,
+                  style: Obsidian.ui(
+                    size: 11.5,
+                    weight: FontWeight.w600,
+                    color: widget.fg,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -257,39 +307,62 @@ class _HomeTabState extends State<_HomeTab> {
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
         onTap: widget.onTap,
-        child: Container(
-          height: 30,
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          decoration: BoxDecoration(
-            color: widget.active
-                ? Obsidian.elevated
-                : (_hovered ? Obsidian.card : const Color(0x00000000)),
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(
-              color: widget.active ? Obsidian.borderStrong : const Color(0x00000000),
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                LucideIcons.house,
-                size: 14,
-                color: widget.active || _hovered ? Obsidian.textStrong : Obsidian.textMuted,
-              ),
-              const SizedBox(width: 6),
-              Text(
-                'Inicio',
-                style: Obsidian.ui(
-                  size: 12,
-                  weight: FontWeight.w500,
+        child: Stack(
+          alignment: Alignment.bottomCenter,
+          children: [
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 120),
+              height: 30,
+              padding: const EdgeInsets.symmetric(horizontal: 11),
+              decoration: BoxDecoration(
+                color: widget.active
+                    ? Obsidian.elevated
+                    : (_hovered ? Obsidian.card : const Color(0x00000000)),
+                borderRadius: BorderRadius.circular(7),
+                border: Border.all(
                   color: widget.active
-                      ? Obsidian.textStrong
-                      : (_hovered ? Obsidian.text : Obsidian.textMuted),
+                      ? Obsidian.borderSoft
+                      : (_hovered ? Obsidian.border : const Color(0x00000000)),
                 ),
               ),
-            ],
-          ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    LucideIcons.house,
+                    size: 13.5,
+                    color: widget.active
+                        ? Obsidian.cobaltLight
+                        : (_hovered ? Obsidian.textStrong : Obsidian.textMuted),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    'Inicio',
+                    style: Obsidian.ui(
+                      size: 12,
+                      weight: widget.active ? FontWeight.w600 : FontWeight.w500,
+                      color: widget.active
+                          ? Obsidian.textStrong
+                          : (_hovered ? Obsidian.text : Obsidian.textMuted),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (widget.active)
+              Positioned(
+                bottom: 0,
+                left: 10,
+                right: 10,
+                child: Container(
+                  height: 2,
+                  decoration: BoxDecoration(
+                    color: Obsidian.cobalt,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );
@@ -315,6 +388,7 @@ class _SessionTabChip extends StatefulWidget {
 
 class _SessionTabChipState extends State<_SessionTabChip> {
   bool _hovered = false;
+  bool _closeHovered = false;
 
   @override
   Widget build(BuildContext context) {
@@ -324,6 +398,7 @@ class _SessionTabChipState extends State<_SessionTabChip> {
         : status == 'disconnected'
             ? Obsidian.danger
             : Obsidian.amber;
+    final animateDot = status == 'connected' || status == 'connecting';
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -332,56 +407,92 @@ class _SessionTabChipState extends State<_SessionTabChip> {
       child: GestureDetector(
         onTap: widget.onSelect,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 200),
-          child: Container(
-            height: 30,
-            padding: const EdgeInsets.only(left: 10, right: 6),
-            decoration: BoxDecoration(
-              color: widget.active
-                  ? Obsidian.elevated
-                  : Obsidian.a(Obsidian.card, _hovered ? 1.0 : 0.65),
-              borderRadius: BorderRadius.circular(6),
-              border: Border.all(
-                color: widget.active
-                    ? Obsidian.a(Obsidian.cobalt, 0.45)
-                    : Obsidian.a(Obsidian.border, 0.85),
+          constraints: const BoxConstraints(maxWidth: 204),
+          child: Stack(
+            alignment: Alignment.bottomCenter,
+            children: [
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                height: 30,
+                padding: const EdgeInsets.only(left: 10, right: 6),
+                decoration: BoxDecoration(
+                  color: widget.active
+                      ? Obsidian.elevated
+                      : Obsidian.a(Obsidian.card, _hovered ? 0.96 : 0.60),
+                  borderRadius: BorderRadius.circular(7),
+                  border: Border.all(
+                    color: widget.active
+                        ? Obsidian.a(Obsidian.cobalt, 0.42)
+                        : (_hovered ? Obsidian.borderSoft : Obsidian.a(Obsidian.border, 0.85)),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ObsidianPulseDot(
+                      color: dotColor,
+                      size: 7,
+                      animate: animateDot,
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        widget.session.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Obsidian.ui(
+                          size: 12,
+                          weight: widget.active ? FontWeight.w600 : FontWeight.w500,
+                          color: widget.active
+                              ? Obsidian.textStrong
+                              : (_hovered ? Obsidian.text : Obsidian.textMuted),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: 'Cerrar sesión',
+                      child: MouseRegion(
+                        cursor: SystemMouseCursors.click,
+                        onEnter: (_) => setState(() => _closeHovered = true),
+                        onExit: (_) => setState(() => _closeHovered = false),
+                        child: GestureDetector(
+                          onTap: widget.onClose,
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 100),
+                            padding: const EdgeInsets.all(3),
+                            decoration: BoxDecoration(
+                              color: _closeHovered
+                                  ? Obsidian.a(Obsidian.danger, 0.18)
+                                  : const Color(0x00000000),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Icon(
+                              LucideIcons.x,
+                              size: 11.5,
+                              color: _closeHovered ? Obsidian.dangerLight : Obsidian.textDim,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 8,
-                  height: 8,
-                  decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
-                ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    widget.session.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Obsidian.ui(
-                      size: 12,
-                      weight: FontWeight.w500,
-                      color: widget.active ? Obsidian.textStrong : Obsidian.textMuted,
+              if (widget.active)
+                Positioned(
+                  bottom: 0,
+                  left: 10,
+                  right: 10,
+                  child: Container(
+                    height: 2,
+                    decoration: BoxDecoration(
+                      color: Obsidian.cobalt,
+                      borderRadius: BorderRadius.circular(999),
                     ),
                   ),
                 ),
-                const SizedBox(width: 6),
-                Tooltip(
-                  message: 'Cerrar sesión',
-                  child: GestureDetector(
-                    onTap: widget.onClose,
-                    child: Container(
-                      padding: const EdgeInsets.all(2),
-                      decoration: BoxDecoration(borderRadius: BorderRadius.circular(4)),
-                      child: const Icon(LucideIcons.x, size: 12, color: Obsidian.textDim),
-                    ),
-                  ),
-                ),
-              ],
-            ),
+            ],
           ),
         ),
       ),
@@ -425,9 +536,10 @@ class _WindowControlBtnState extends State<_WindowControlBtn> {
         onExit: (_) => setState(() => _hovered = false),
         child: GestureDetector(
           onTap: widget.onTap,
-          child: Container(
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 110),
             width: widget.width,
-            height: 42,
+            height: 40,
             color: _hovered ? widget.hoverColor : const Color(0x00000000),
             alignment: Alignment.center,
             child: Icon(
@@ -442,7 +554,7 @@ class _WindowControlBtnState extends State<_WindowControlBtn> {
   }
 }
 
-/// Vector Portal R de RandyDesk (idéntico al SVG de TitleBar.tsx).
+/// Vector Portal R de RandyDesk.
 class PortalRLogo extends StatelessWidget {
   const PortalRLogo({super.key, this.size = 20});
   final double size;
@@ -468,7 +580,7 @@ class _PortalRPainter extends CustomPainter {
       ..shader = const LinearGradient(
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
-        colors: [Color(0xFF3B8CFF), Color(0xFF1D4ED8)],
+        colors: [Color(0xFF4F94FF), Color(0xFF1D4ED8)],
       ).createShader(Rect.fromLTWH(0, 0, size.width, size.height));
     canvas.drawRRect(rect, bgPaint);
 
