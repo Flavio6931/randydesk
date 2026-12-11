@@ -1,0 +1,23 @@
+[package]
+name = "randydesk-iced"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "randydesk-iced"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+iced = { version = "0.14", features = ["tokio", "wgpu", "image", "svg", "advanced", "canvas"] }
+randydesk-core = { path = "../randydesk-core" }
+randydesk-host = { path = "../randydesk-host" }
+randydesk-proto = { path = "../randydesk-proto" }
+rfd = "0.18"
+rustls.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tray-icon.workspace = true
+windows.workspace = true

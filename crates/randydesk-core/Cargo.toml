@@ -1,0 +1,28 @@
+[package]
+name = "randydesk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arboard.workspace = true
+directories.workspace = true
+futures-util.workspace = true
+jpeg-encoder.workspace = true
+lz4_flex.workspace = true
+openh264.workspace = true
+quinn.workspace = true
+randydesk-host = { path = "../randydesk-host" }
+randydesk-proto = { path = "../randydesk-proto" }
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+windows.workspace = true
+zune-jpeg.workspace = true

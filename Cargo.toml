@@ -3,20 +3,27 @@ resolver = "2"
 members = [
     "crates/randydesk-proto",
     "crates/randydesk-host",
+    "crates/randydesk-core",
     "crates/randydesk-client",
     "crates/randydesk-relay",
     "crates/randydesk-tauri",
+    "crates/randydesk-iced",
+    "crates/randydesk-ffi",
+    "crates/randydesk-bundle",
 ]
 # `randydesk-client` (egui legado) y `randydesk-tauri` producen ambos `RandyDesk.exe`: el release por defecto solo compila Tauri.
 default-members = [
     "crates/randydesk-proto",
     "crates/randydesk-host",
+    "crates/randydesk-core",
     "crates/randydesk-relay",
     "crates/randydesk-tauri",
+    "crates/randydesk-iced",
+    "crates/randydesk-ffi",
 ]
 
 [workspace.package]
-version = "1.0.19"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 
@@ -78,6 +85,7 @@ windows = { version = "0.58", features = [
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_Variant",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

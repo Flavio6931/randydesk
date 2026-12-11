@@ -1,0 +1,26 @@
+[package]
+name = "randydesk-bundle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "RandyDesk"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+flate2 = "1"
+randydesk-core = { path = "../randydesk-core" }
+randydesk-host = { path = "../randydesk-host" }
+sha2.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows.workspace = true
+
+[build-dependencies]
+anyhow = "1"
+flate2 = "1"
+sha2 = "0.10"
+winresource = "0.1"

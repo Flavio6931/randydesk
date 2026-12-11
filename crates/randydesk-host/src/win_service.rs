@@ -69,6 +69,14 @@ const REMOTE_ELEV_COOLDOWN: Duration = Duration::from_secs(15);
 /// solo puede iniciar, detener y consultar el servicio bajo demanda (sin permiso de modificar ni borrar).
 const ON_DEMAND_SERVICE_SDDL: &str =
     "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLORC;;;IU)";
+/// Archivos hermanos de ejecución requeridos por el cliente Flutter + Rust FFI.
+pub const FLUTTER_RUNTIME_SIBLING_FILES: &[&str] = &[
+    "flutter_windows.dll",
+    "librandydesk.dll",
+    "native_assets.json",
+];
+/// Subdirectorio de assets y AOT compilado del cliente Flutter.
+pub const FLUTTER_RUNTIME_DATA_DIR: &str = "data";
 
 static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SERVICE_STATUS_HANDLE_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -425,13 +433,22 @@ pub(crate) fn should_allow_remote_elevation_request(
     true
 }
 
-/// Compara dos rutas Windows de forma insensible a mayúsculas, barras y prefijo `\\?\`.
-pub(crate) fn paths_equal_ci(a: &Path, b: &Path) -> bool {
+/// Compara dos rutas Windows de forma insensible a mayúsculas, barras, prefijo `\\?\` y barra final.
+pub fn paths_equal_ci(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {
-        p.to_string_lossy()
+        let s = p
+            .to_string_lossy()
             .trim_start_matches(r"\\?\")
             .replace('/', "\\")
-            .to_lowercase()
+            .to_lowercase();
+        let trimmed = s.trim_end_matches('\\');
+        if trimmed.is_empty() && !s.is_empty() {
+            "\\".to_string()
+        } else if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            format!("{trimmed}\\")
+        } else {
+            trimmed.to_string()
+        }
     };
     norm(a) == norm(b)
 }
@@ -537,9 +554,10 @@ pub fn install_service_now(host_id: Option<&str>, source_dir: Option<&Path>) -> 
         .with_context(|| format!("no se pudo crear {}", install_dir.display()))?;
     let target_exe = installed_exe_path();
     let current_exe = std::env::current_exe()?;
-    if current_exe != target_exe {
-        copy_with_retry(&current_exe, &target_exe)?;
+    if !paths_equal_ci(&current_exe, &target_exe) {
+        replace_file_with_retries(&current_exe, &target_exe)?;
     }
+    copy_runtime_bundle_siblings(&current_exe, install_dir)?;
 
     let pd = program_data_dir();
     fs::create_dir_all(&pd).with_context(|| format!("no se pudo crear {}", pd.display()))?;
@@ -825,23 +843,128 @@ fn wait_service_stopped(svc: SC_HANDLE, timeout: Duration) {
     }
 }
 
-fn copy_with_retry(src: &Path, dst: &Path) -> Result<()> {
+/// Copia o reemplaza `src` hacia `dst` tolerando bloqueos transitorios en Windows mediante respaldo `.old`.
+pub fn replace_file_with_retries(src: &Path, dst: &Path) -> Result<()> {
+    if paths_equal_ci(src, dst) {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("no se pudo crear {}", parent.display()))?;
+        }
+    }
+
+    let mut backup = dst.as_os_str().to_os_string();
+    backup.push(".old");
+    let backup_path = PathBuf::from(backup);
     let mut last_err = None;
-    for _ in 0..10 {
+
+    for _ in 0..25 {
+        if backup_path.exists() {
+            let _ = fs::remove_file(&backup_path);
+        }
+        if dst.exists() {
+            if let Err(err) = fs::rename(dst, &backup_path) {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        }
         match fs::copy(src, dst) {
-            Ok(_) => return Ok(()),
+            Ok(_) => {
+                let _ = fs::remove_file(&backup_path);
+                return Ok(());
+            }
             Err(err) => {
                 last_err = Some(err);
-                std::thread::sleep(Duration::from_millis(250));
+                if backup_path.exists() && !dst.exists() {
+                    let _ = fs::rename(&backup_path, dst);
+                }
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
     }
+
     Err(anyhow!(
         "no se pudo copiar {} hacia {}: {:?}",
         src.display(),
         dst.display(),
         last_err
     ))
+}
+
+/// Indica si el directorio padre de `src_exe` contiene librerías de runtime Flutter / Rust FFI.
+pub fn has_flutter_runtime_siblings(src_exe: &Path) -> bool {
+    let Some(src_dir) = src_exe.parent() else {
+        return false;
+    };
+    if src_dir.as_os_str().is_empty() {
+        return false;
+    }
+    src_dir.join("flutter_windows.dll").is_file() || src_dir.join("librandydesk.dll").is_file()
+}
+
+/// Copia los archivos hermanos del bundle Flutter (`flutter_windows.dll`, `librandydesk.dll`,
+/// `native_assets.json` y `data\`) desde el directorio de `src_exe` hacia `dst_dir`.
+/// Es un no-op limpio para ejecutables únicos (Tauri/Iced) sin runtime Flutter al lado.
+pub fn copy_runtime_bundle_siblings(src_exe: &Path, dst_dir: &Path) -> Result<()> {
+    let Some(src_dir) = src_exe.parent() else {
+        return Ok(());
+    };
+    if src_dir.as_os_str().is_empty() || !has_flutter_runtime_siblings(src_exe) {
+        return Ok(());
+    }
+    if paths_equal_ci(src_dir, dst_dir) {
+        return Ok(());
+    }
+    if dst_dir.exists() {
+        if let (Ok(src_canon), Ok(dst_canon)) =
+            (fs::canonicalize(src_dir), fs::canonicalize(dst_dir))
+        {
+            if src_canon == dst_canon {
+                return Ok(());
+            }
+        }
+    }
+
+    fs::create_dir_all(dst_dir)
+        .with_context(|| format!("no se pudo crear {}", dst_dir.display()))?;
+
+    for name in FLUTTER_RUNTIME_SIBLING_FILES {
+        let src_file = src_dir.join(name);
+        if src_file.is_file() {
+            replace_file_with_retries(&src_file, &dst_dir.join(name))?;
+        }
+    }
+
+    let src_data = src_dir.join(FLUTTER_RUNTIME_DATA_DIR);
+    if src_data.is_dir() {
+        copy_dir_recursive_with_retries(&src_data, &dst_dir.join(FLUTTER_RUNTIME_DATA_DIR))?;
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive_with_retries(src_dir: &Path, dst_dir: &Path) -> Result<()> {
+    fs::create_dir_all(dst_dir)
+        .with_context(|| format!("no se pudo crear {}", dst_dir.display()))?;
+    for entry in
+        fs::read_dir(src_dir).with_context(|| format!("no se pudo leer {}", src_dir.display()))?
+    {
+        let entry =
+            entry.with_context(|| format!("error iterando directorio {}", src_dir.display()))?;
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("no se pudo leer tipo de {}", entry.path().display()))?;
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive_with_retries(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            replace_file_with_retries(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
 }
 
 fn enable_software_sas_policy() -> Result<()> {
@@ -1358,5 +1481,154 @@ mod tests {
             Path::new(r"C:\Users\Flavio\Downloads\RandyDesk.exe"),
             Path::new(r"C:\Program Files\RandyDesk\RandyDesk.exe")
         ));
+        assert!(paths_equal_ci(
+            Path::new(r"C:\Program Files\RandyDesk\"),
+            Path::new(r"c:/program files/randydesk")
+        ));
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "randydesk_win_service_test_{label}_{}_{}",
+                std::process::id(),
+                unique
+            ));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn copy_runtime_bundle_siblings_copies_flutter_tree_and_replaces_existing() {
+        let root = TempDirGuard::new("flutter_bundle");
+        let src_dir = root.0.join("src_bundle");
+        let dst_dir = root.0.join("dst_install");
+        fs::create_dir_all(src_dir.join("data").join("flutter_assets").join("assets"))
+            .expect("create nested assets dir");
+
+        let src_exe = src_dir.join("RandyDesk.exe");
+        fs::write(&src_exe, b"exe-bytes").expect("write src exe");
+        fs::write(src_dir.join("flutter_windows.dll"), b"flutter-dll-v2")
+            .expect("write flutter dll");
+        fs::write(src_dir.join("librandydesk.dll"), b"ffi-dll-v2").expect("write ffi dll");
+        fs::write(src_dir.join("native_assets.json"), b"{\"format-version\":[1,0,0]}")
+            .expect("write native assets");
+        fs::write(src_dir.join("data").join("app.so"), b"aot-v2").expect("write app.so");
+        fs::write(src_dir.join("data").join("icudtl.dat"), b"icu-v2").expect("write icudtl");
+        fs::write(
+            src_dir
+                .join("data")
+                .join("flutter_assets")
+                .join("AssetManifest.bin"),
+            b"manifest-v2",
+        )
+        .expect("write AssetManifest");
+        fs::write(
+            src_dir
+                .join("data")
+                .join("flutter_assets")
+                .join("assets")
+                .join("icon.ico"),
+            b"ico-v2",
+        )
+        .expect("write icon");
+
+        // Pre-populate destination to verify replace_file_with_retries updates existing files cleanly.
+        fs::create_dir_all(dst_dir.join("data")).expect("create existing dst");
+        fs::write(dst_dir.join("flutter_windows.dll"), b"old-flutter").expect("seed old dll");
+        fs::write(dst_dir.join("data").join("app.so"), b"old-aot").expect("seed old app.so");
+
+        copy_runtime_bundle_siblings(&src_exe, &dst_dir).expect("copy bundle siblings");
+
+        assert_eq!(
+            fs::read(dst_dir.join("flutter_windows.dll")).unwrap(),
+            b"flutter-dll-v2"
+        );
+        assert_eq!(
+            fs::read(dst_dir.join("librandydesk.dll")).unwrap(),
+            b"ffi-dll-v2"
+        );
+        assert_eq!(
+            fs::read(dst_dir.join("native_assets.json")).unwrap(),
+            b"{\"format-version\":[1,0,0]}"
+        );
+        assert_eq!(
+            fs::read(dst_dir.join("data").join("app.so")).unwrap(),
+            b"aot-v2"
+        );
+        assert_eq!(
+            fs::read(dst_dir.join("data").join("icudtl.dat")).unwrap(),
+            b"icu-v2"
+        );
+        assert_eq!(
+            fs::read(
+                dst_dir
+                    .join("data")
+                    .join("flutter_assets")
+                    .join("AssetManifest.bin")
+            )
+            .unwrap(),
+            b"manifest-v2"
+        );
+        assert_eq!(
+            fs::read(
+                dst_dir
+                    .join("data")
+                    .join("flutter_assets")
+                    .join("assets")
+                    .join("icon.ico")
+            )
+            .unwrap(),
+            b"ico-v2"
+        );
+        assert!(!dst_dir.join("flutter_windows.dll.old").exists());
+        assert!(!dst_dir.join("data").join("app.so.old").exists());
+    }
+
+    #[test]
+    fn copy_runtime_bundle_siblings_is_noop_for_single_exe_and_same_dir() {
+        let root = TempDirGuard::new("single_exe");
+        let single_dir = root.0.join("single");
+        let dst_dir = root.0.join("dst_never_created");
+        fs::create_dir_all(&single_dir).expect("create single dir");
+
+        let single_exe = single_dir.join("RandyDesk.exe");
+        fs::write(&single_exe, b"tauri-single-exe").expect("write single exe");
+        fs::write(single_dir.join("notes.txt"), b"unrelated").expect("write unrelated");
+
+        copy_runtime_bundle_siblings(&single_exe, &dst_dir).expect("single-exe noop");
+        assert!(!dst_dir.exists(), "single-exe must not create dst_dir");
+
+        // Same-directory invocation on a Flutter bundle must also be a safe no-op.
+        let flutter_dir = root.0.join("in_place");
+        fs::create_dir_all(flutter_dir.join("data")).expect("create in-place dir");
+        let in_place_exe = flutter_dir.join("RandyDesk.exe");
+        fs::write(&in_place_exe, b"exe").unwrap();
+        fs::write(flutter_dir.join("flutter_windows.dll"), b"keep-me").unwrap();
+        fs::write(flutter_dir.join("librandydesk.dll"), b"keep-ffi").unwrap();
+        fs::write(flutter_dir.join("data").join("app.so"), b"keep-aot").unwrap();
+
+        copy_runtime_bundle_siblings(&in_place_exe, &flutter_dir).expect("same-dir noop");
+        assert_eq!(
+            fs::read(flutter_dir.join("flutter_windows.dll")).unwrap(),
+            b"keep-me"
+        );
+        assert_eq!(
+            fs::read(flutter_dir.join("data").join("app.so")).unwrap(),
+            b"keep-aot"
+        );
     }
 }

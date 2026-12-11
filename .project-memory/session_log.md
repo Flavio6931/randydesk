@@ -641,3 +641,61 @@
   - `cargo test --workspace` (**2 pasadas completas consecutivas**): **163/163 passed** (`randydesk-client`: 28, `randydesk-host`: 60 + 3 `quic_loopback`, `randydesk-proto`: 19, `relay_e2e`: 2, `randydesk-tauri`: 51).
   - `cargo build -p randydesk-tauri --release`: OK (`21,686,784` bytes / `20.68 MB`, SHA-256 `e60ee76359e9c45255236eeedfc29d8f9a37e90d3c6639a8e450903afa52984a`, manifiesto `RandyDesk.exe.sha256` UTF-8 sin BOM `80` bytes).
 - **Próximos pasos:** Probar en vivo con el Junior (`Fernando - Junior`): pulsar *Revocar* y luego *Reactivar* confirmando que no requiere nueva clave y que su insignia se actualiza automáticamente en pocos segundos (o al instante al enfocar/pulsar *Actualizar*).
+
+---
+
+## 2026-12-10 — Migración Nativa Rust + Iced 0.14 (`randydesk-core` + `randydesk-iced`, 0 WebView2)
+- **Objetivo:** Eliminar por completo los 6 procesos de Microsoft Edge WebView2 (`~114–191 MB` RAM) conservando el diseño **Obsidian Craft 2.0** y el 100% de las funciones de RandyDesk.
+- **Arquitectura implementada:**
+  - `crates/randydesk-core`: motor compartido desacoplado de Tauri (`FrameSink`/`NativeFrameSink` sin empaquetado binario IPC por tile, `HostChatListener`, `PasteNoticeSink`, `single_instance` Win32 + `render_portal_r_rgba`, `actions.rs` con operaciones y pruebas unitarias compartidas). `randydesk-tauri` permanece intacto como respaldo seguro hasta confirmar QA visual.
+  - `crates/randydesk-iced`: cliente nativo en **Iced 0.14** (`iced::daemon`, `wgpu`, `rfd 0.18`, `tray-icon 0.19`):
+    - Tema **Obsidian Craft 2.0** (`theme.rs`, `icons.rs`, `format.rs`).
+    - Bandeja Win32 en hilo dedicado (`tray.rs`, 0% CPU): al ocultar sin sesiones salientes abiertas destruye la ventana GPU (`window::close`) manteniendo el proceso en segundo plano (~12–18 MB) y recrea la ventana al hacer clic o recibir un chat remoto.
+    - Canvas GPU nativo (`remote_canvas.rs`): shader WGSL + textura `wgpu` persistente con autoajuste sRGB/lineal, coalescing `O(1)` de notificaciones de cuadros (`frame_notify_flags`), escalado `Fit`/`Native`, cursor remoto y rueda Win32 natural.
+    - Todas las vistas y overlays: `TitleBar`, `Sidebar`, `HostsView` (`HostModal`, `PasswordModal`, aviso local `SYSTEM`), `AccessView` (login dual, refresco en vivo, Panel Senior con consumo Cloudflare UTC y `PRINCIPAL · PROTEGIDO`), `SettingsView`, `SessionView` (barra flotante, popovers, banner UIPI, Drag & Drop, `FileManagerDrawer` con ETA/cancelar y Chat técnico `340px`), `HostChatWidget`, `ToastContainer` y `MandatoryUpdateScreen`.
+- **Verificación ejecutada:**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings**.
+  - `cargo test --workspace`: **219/219 OK** (`randydesk-client`: 28, `randydesk-core`: 51, `randydesk-host`: 60 + 3 `quic_loopback`, `randydesk-iced`: 5, `randydesk-proto`: 19, `relay_e2e`: 2, `randydesk-tauri`: 51).
+  - `cargo build -p randydesk-iced --release`: OK (`target\release\randydesk-iced.exe`, `28,771,840` bytes / `27.44 MB`).
+- **Pendiente de verificación en vivo (usuario):** cerrar instancia actual `RandyDesk.exe` desde la bandeja, abrir `target\release\randydesk-iced.exe`, inspeccionar UI, sesión remota, bandeja y consumo real de RAM en el Administrador de tareas antes de promocionarlo como `RandyDesk.exe` oficial (`v2.0.0` / `v1.0.20`).
+
+
+## 2026-12-11 — Pulido visual Obsidian Craft 2.0 en `randydesk-iced`
+- **Resumen técnico:**
+  - `crates/randydesk-iced/src/theme.rs` & `icons.rs`: pesos tipográficos reales (`FONT_MEDIUM`, `FONT_SEMIBOLD`, `FONT_BOLD`, `FONT_MONO_BOLD`), `input_ghost` transparente, `segment_box`, `card_top_accent_bar`, `preview_bottom_scrim`, `btn_overlay_icon`, `btn_card_surface`, `scrollable_dark` + `slim_vertical()`, `menu_dark`, `slider_obsidian` y nuevos iconos Lucide (`more_vertical`, `clock`).
+  - `crates/randydesk-iced/src/views/{hosts,sidebar,titlebar,access,settings,session,overlays}.rs` & `app.rs`/`state_ui.rs`: tarjetas limpias en cuadrícula `responsive` (2 cols estándar / 3 cols `>= 1140 px`) con miniaturas `border_radius`, scrim inferior, badges flotantes (`• En línea`/`• Desconectado` y `★`), clic directo para conectar y menú discreto `⋮` (`Con PIN`, `Editar`, `Eliminar`); Command Bar y buscador sin doble borde; divisores `1 px` entre TitleBar/Sidebar/contenido; resplandor cobalto en `ESTE EQUIPO`; redimensionamiento nativo de bordes/esquina en ventana sin bordes (`East`/`West`/`South`/`SouthEast`).
+- **Verificación ejecutada:**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings.
+  - `cargo test --workspace`: **219/219** tests aprobados.
+  - `cargo build -p randydesk-iced --release`: compilado (`27.48 MB`) y actualizado en `C:\Users\Flavio\Desktop\RandyDesk-Iced.exe`.
+- **Próximos pasos:** Revisión visual en vivo por el usuario y decisión de promoción a binario oficial `RandyDesk.exe` (`v2.0.0` / `v1.0.20`).
+
+
+## 2026-12-11 — Migración a arquitectura RustDesk: Flutter (Dart AOT) + C++ Win32 + `librandydesk.dll` (Rust FFI)
+- **Resumen técnico:**
+  - **Entorno:** Flutter `3.50.3` (Dart `3.14.3`) instalado en `C:\src\flutter` (`windows-desktop` activo). `pubspec.yaml` 100% puro Dart (cero plugins C++ externos, cero symlinks/Developer Mode).
+  - **`crates/randydesk-ffi` (`librandydesk.dll`, `11.42 MiB`):** 12 símbolos C ABI panic-safe (`crates/randydesk-ffi/include/randydesk_ffi.h`), 11 flags CLI tempranos (`cli.rs`), 54 comandos JSON sobre `randydesk-core::actions` (`dispatch.rs`), ruta rápida RGBA/entrada sin JSON (`session_bridge.rs`) y 6 tests unitarios.
+  - **`apps/randydesk-flutter/windows/runner/`:** runner C++ Win32 nativo (`main.cpp` con dispatch CLI temprano e instancia única antes de crear ventana/bandeja, `rgba_texture_registrar.{h,cpp}` sobre `FlutterDesktopTextureRegistrar` con callback directo desde Rust, `native_platform.{h,cpp}` con ventana frameless/Aero Snap, bandeja `Shell_NotifyIconW` en español, `WM_DROPFILES` con coords DIP y filtros UIPI, `GetOpenFileNameW`/`GetSaveFileNameW` en hilo aparte).
+  - **`apps/randydesk-flutter/lib/`:** UI completa **Obsidian Craft 2.0** 100% en español (`TitleBar`, `Sidebar`, `HostsView` + modales, `AccessView` con Panel Senior + cuotas Cloudflare, `SettingsView`, `HostChatWidget`, `MandatoryUpdateModal`, `ToastOverlay`, `SessionView` con `Texture` externa 60 FPS, `keymap_flutter.dart`, `FileManagerDrawer` y `SessionChatPanel`).
+- **Auditoría y verificación ejecutada:**
+  - Auditoría independiente (`fl-qa`) detectó y resolvió bug de instancia duplicada/apagado en `main.cpp`/`main.dart` y resolución de `librandydesk.dll` junto a `Platform.resolvedExecutable`.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings.
+  - `cargo test --workspace`: **225/225** passed.
+  - `flutter analyze`: **No issues found!** · `flutter test`: **1/1** passed.
+  - `flutter build windows --release`: bundle final en `apps/randydesk-flutter/build/windows/x64/runner/Release/` (**42.07 MiB**, 23 archivos, 4 binarios); smoke tests CLI Release (`--probe-drop-target 500 500` → exit `0`, `--recycle-file C:\Windows\win.ini` → exit `1`) OK.
+- **Próximos pasos:** Prueba visual en vivo por el usuario, confirmación para borrar carpeta accidental `..\randydesk-flutter`, y decisión de adaptar instalador/updater para paquete Flutter oficial (`v2.0.0`).
+
+
+## 2026-12-11 — RandyDesk v2.0.0: Empaquetador SFX `randydesk-bundle`, Instalador Flutter-aware y Release oficial (0 WebView2)
+- **Resumen técnico:**
+  - `Cargo.toml` (+ `Cargo.lock`) & `apps/randydesk-flutter/pubspec.yaml`: incremento de versión `[workspace.package].version` a `"2.0.0"` y `2.0.0+1`; agregado `"crates/randydesk-bundle"` a `members` (excluido de `default-members` para evitar colisión de `RandyDesk.exe` en `cargo build --release`).
+  - `crates/randydesk-host/src/win_service.rs` & `crates/randydesk-core/src/installer.rs`: soporte completo para el runtime Flutter (`copy_runtime_bundle_siblings`, `replace_file_with_retries`, staging de desinstalación en `%TEMP%\RandyDesk_uninstaller\` con limpieza determinista y borrado de `data\` y DLLs en `--uninstall-app-worker`), manteniendo compatibilidad 100% con binarios únicos (Tauri/Iced).
+  - `crates/randydesk-bundle` (`Cargo.toml`, `build.rs`, `src/bundle_format.rs`, `src/main.rs`): formato determinista `RDBDL001` comprimido con zlib (`flate2`) + SHA-256 en memoria + validación anti-Zip-Slip + reemplazo atómico vía `.rdnew` (sin residuos). **Modo A (`--apply-update`)** 100% compatible con `v1.0.19` (`--target`, `--wait-pid`, `--reinstall-service`, `--no-launch`), actualiza `DisplayVersion` en Registro si existe y relanza des-elevado vía token shell de `explorer.exe` con `--cleanup-file`; **Modo B (portátil)** extrae en `%LOCALAPPDATA%\RandyDesk\runtime\v2.0.0-<hash12>\` con `.bundle_ok` y reenvía flags CLI síncronos o GUI.
+- **Verificación ejecutada:**
+  - `cargo build -p randydesk-ffi --release`: `target\release\librandydesk.dll` (`12,002,304` bytes).
+  - `apps/randydesk-flutter`: `flutter analyze` (**0 issues**), `flutter test` (**1/1 passed**), `flutter build windows --release` (`23` archivos, `librandydesk.dll` `12,002,304` bytes).
+  - `cargo build -p randydesk-bundle --release --target-dir target\release-sfx`: SFX `RandyDesk.exe` (`20,086,272` bytes / `19.16 MiB`, SHA-256 `5af08fe7b666978697b5a1081dfd3f249563f9e171910148201daed561fb5f77`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings**.
+  - `cargo test --workspace`: **239/239** passed (`randydesk-bundle`: 9, `randydesk-client`: 28, `randydesk-core`: 54, `randydesk-ffi`: 6, `randydesk-host`: 62 + 3 `quic_loopback`, `randydesk-iced`: 5, `randydesk-proto`: 19, `randydesk-relay`: 2 `relay_e2e`, `randydesk-tauri`: 51).
+  - Simulación real E2E `v1.0.19` -> `v2.0.0` en `%TEMP%\rd_v2_release_sim`: `--apply-update --no-launch` (exit `0`, 23 archivos, 0 `.rdnew`), `--probe-drop-target 500 500` (exit `0`, `DIR:...`), `--recycle-file C:\Windows\win.ini` (exit `1`), modo portátil SFX `--probe-drop-target 500 500` (exit `0`) y verificación de versión `2.0.0` en SFX, Flutter EXE (`2.0.0+1`) y `librandydesk.dll`.
+- **Próximos pasos:** Validar actualización en vivo `v1.0.19` -> `v2.0.0` en los equipos Senior y Junior y probar sesión remota completa sin procesos WebView2.
