@@ -1,8 +1,11 @@
 #include "rgba_texture_registrar.h"
 
+#include <dxgi.h>
 #include <flutter/standard_method_codec.h>
 #include <flutter_plugin_registrar.h>
+#include <flutter_windows.h>
 
+#include <new>
 #include <utility>
 
 namespace {
@@ -112,6 +115,26 @@ RgbaTextureRegistrar::RgbaTextureRegistrar(flutter::FlutterEngine* engine) {
   if (plugin_registrar) {
     texture_registrar_ =
         FlutterDesktopRegistrarGetTextureRegistrar(plugin_registrar);
+
+    // Consultar el adaptador DXGI exacto del motor Flutter (ANGLE/D3D11) para
+    // alinear el dispositivo GPU compartido de `librandydesk.dll` por LUID.
+    IDXGIAdapter* adapter = nullptr;
+    if (FlutterDesktopPluginRegistrarGetGraphicsAdapter(plugin_registrar,
+                                                        &adapter) &&
+        adapter != nullptr) {
+      DXGI_ADAPTER_DESC desc{};
+      if (SUCCEEDED(adapter->GetDesc(&desc))) {
+        const uint64_t luid_bits =
+            (static_cast<uint64_t>(
+                 static_cast<uint32_t>(desc.AdapterLuid.HighPart))
+             << 32) |
+            static_cast<uint64_t>(
+                static_cast<uint32_t>(desc.AdapterLuid.LowPart));
+        adapter_luid_ = static_cast<int64_t>(luid_bits);
+        has_adapter_luid_ = true;
+      }
+      adapter->Release();
+    }
   }
 
   {
@@ -205,6 +228,36 @@ void RgbaTextureRegistrar::EnsureLibraryLoadedLocked() {
         ::GetProcAddress(dll_module_,
                          "randydesk_session_register_frame_callback"));
   }
+  if (!set_adapter_luid_fn_) {
+    set_adapter_luid_fn_ = reinterpret_cast<SetGraphicsAdapterLuidFn>(
+        ::GetProcAddress(dll_module_,
+                         "randydesk_set_graphics_adapter_luid"));
+  }
+  if (!gpu_surface_supported_fn_) {
+    gpu_surface_supported_fn_ = reinterpret_cast<GpuSurfaceSupportedFn>(
+        ::GetProcAddress(dll_module_, "randydesk_gpu_surface_supported"));
+  }
+  if (!acquire_gpu_surface_fn_) {
+    acquire_gpu_surface_fn_ = reinterpret_cast<AcquireGpuSurfaceFn>(
+        ::GetProcAddress(dll_module_,
+                         "randydesk_session_acquire_gpu_surface"));
+  }
+  if (!release_gpu_surface_fn_) {
+    release_gpu_surface_fn_ = reinterpret_cast<ReleaseGpuSurfaceFn>(
+        ::GetProcAddress(dll_module_, "randydesk_release_gpu_surface"));
+  }
+  if (!gpu_surface_probed_) {
+    gpu_surface_probed_ = true;
+    if (has_adapter_luid_ && set_adapter_luid_fn_) {
+      set_adapter_luid_fn_(adapter_luid_);
+    }
+    if (gpu_surface_supported_fn_ && acquire_gpu_surface_fn_ &&
+        release_gpu_surface_fn_) {
+      gpu_surface_enabled_ = (gpu_surface_supported_fn_() == 1);
+    } else {
+      gpu_surface_enabled_ = false;
+    }
+  }
   if (!frame_cb_registered_ && register_frame_cb_fn_) {
     register_frame_cb_fn_(&RgbaTextureRegistrar::OnRustFrameAvailable);
     frame_cb_registered_ = true;
@@ -269,21 +322,57 @@ int64_t RgbaTextureRegistrar::RegisterSessionTexture(
     if (!existing->second->copy_rgba && copy_rgba_fn_) {
       existing->second->copy_rgba = copy_rgba_fn_;
     }
+    if (!existing->second->acquire_gpu_surface && acquire_gpu_surface_fn_) {
+      existing->second->acquire_gpu_surface = acquire_gpu_surface_fn_;
+    }
+    if (!existing->second->release_gpu_surface && release_gpu_surface_fn_) {
+      existing->second->release_gpu_surface = release_gpu_surface_fn_;
+    }
     return existing->second->texture_id;
   }
 
   auto entry = std::make_shared<SessionTexture>();
   entry->session_id = session_id;
   entry->copy_rgba = copy_rgba_fn_;
+  entry->acquire_gpu_surface = acquire_gpu_surface_fn_;
+  entry->release_gpu_surface = release_gpu_surface_fn_;
+
+  const bool use_gpu = gpu_surface_enabled_ &&
+                       entry->acquire_gpu_surface != nullptr &&
+                       entry->release_gpu_surface != nullptr;
+  entry->uses_gpu_surface = use_gpu;
 
   FlutterDesktopTextureInfo info{};
-  info.type = kFlutterDesktopPixelBufferTexture;
-  info.pixel_buffer_config.callback = &RgbaTextureRegistrar::OnCopyPixelBuffer;
-  info.pixel_buffer_config.user_data = entry.get();
+  if (use_gpu) {
+    info.type = kFlutterDesktopGpuSurfaceTexture;
+    info.gpu_surface_config.struct_size =
+        sizeof(FlutterDesktopGpuSurfaceTextureConfig);
+    info.gpu_surface_config.type =
+        kFlutterDesktopGpuSurfaceTypeDxgiSharedHandle;
+    info.gpu_surface_config.callback =
+        &RgbaTextureRegistrar::OnObtainGpuSurface;
+    info.gpu_surface_config.user_data = entry.get();
+  } else {
+    info.type = kFlutterDesktopPixelBufferTexture;
+    info.pixel_buffer_config.callback =
+        &RgbaTextureRegistrar::OnCopyPixelBuffer;
+    info.pixel_buffer_config.user_data = entry.get();
+  }
 
-  const int64_t texture_id =
+  int64_t texture_id =
       FlutterDesktopTextureRegistrarRegisterExternalTexture(texture_registrar_,
                                                             &info);
+  if (texture_id < 0 && use_gpu) {
+    // Fallback automático al camino CPU RGBA8 si Flutter rechaza GPU surface.
+    entry->uses_gpu_surface = false;
+    FlutterDesktopTextureInfo fallback_info{};
+    fallback_info.type = kFlutterDesktopPixelBufferTexture;
+    fallback_info.pixel_buffer_config.callback =
+        &RgbaTextureRegistrar::OnCopyPixelBuffer;
+    fallback_info.pixel_buffer_config.user_data = entry.get();
+    texture_id = FlutterDesktopTextureRegistrarRegisterExternalTexture(
+        texture_registrar_, &fallback_info);
+  }
   if (texture_id < 0) {
     return -1;
   }
@@ -428,6 +517,83 @@ const FlutterDesktopPixelBuffer* RgbaTextureRegistrar::OnCopyPixelBuffer(
   }
 
   return nullptr;
+}
+
+// static
+const FlutterDesktopGpuSurfaceDescriptor*
+RgbaTextureRegistrar::OnObtainGpuSurface(size_t /*width*/,
+                                         size_t /*height*/,
+                                         void* user_data) {
+  auto* entry = static_cast<SessionTexture*>(user_data);
+  if (!entry || !entry->active.load(std::memory_order_acquire) ||
+      !entry->acquire_gpu_surface || !entry->release_gpu_surface) {
+    return nullptr;
+  }
+
+  std::lock_guard<std::mutex> lock(entry->buffer_mutex);
+  if (!entry->active.load(std::memory_order_acquire)) {
+    return nullptr;
+  }
+
+  void* handle = nullptr;
+  uint32_t frame_w = 0;
+  uint32_t frame_h = 0;
+  uint64_t seq = entry->last_seq;
+  void* release_token = nullptr;
+
+  const int32_t rc = entry->acquire_gpu_surface(
+      entry->session_id.c_str(), &handle, &frame_w, &frame_h, &seq,
+      &release_token);
+
+  const bool valid_frame =
+      (rc == 1 || rc == 2) && handle != nullptr && frame_w > 0 && frame_h > 0 &&
+      frame_w <= kMaxTextureDimension && frame_h <= kMaxTextureDimension;
+  if (!valid_frame) {
+    if (release_token != nullptr) {
+      entry->release_gpu_surface(release_token);
+    }
+    return nullptr;
+  }
+
+  GpuSurfaceReleaseContext* release_ctx = nullptr;
+  if (release_token != nullptr) {
+    release_ctx = new (std::nothrow) GpuSurfaceReleaseContext{
+        entry->release_gpu_surface, release_token};
+    if (!release_ctx) {
+      entry->release_gpu_surface(release_token);
+      return nullptr;
+    }
+  }
+
+  entry->width = frame_w;
+  entry->height = frame_h;
+  entry->last_seq = seq;
+
+  entry->gpu_descriptor = {};
+  entry->gpu_descriptor.struct_size =
+      sizeof(FlutterDesktopGpuSurfaceDescriptor);
+  entry->gpu_descriptor.handle = handle;
+  entry->gpu_descriptor.width = static_cast<size_t>(frame_w);
+  entry->gpu_descriptor.height = static_cast<size_t>(frame_h);
+  entry->gpu_descriptor.visible_width = static_cast<size_t>(frame_w);
+  entry->gpu_descriptor.visible_height = static_cast<size_t>(frame_h);
+  entry->gpu_descriptor.format = kFlutterDesktopPixelFormatBGRA8888;
+  entry->gpu_descriptor.release_callback =
+      release_ctx ? &RgbaTextureRegistrar::OnReleaseGpuSurface : nullptr;
+  entry->gpu_descriptor.release_context = release_ctx;
+  return &entry->gpu_descriptor;
+}
+
+// static
+void RgbaTextureRegistrar::OnReleaseGpuSurface(void* release_context) {
+  auto* ctx = static_cast<GpuSurfaceReleaseContext*>(release_context);
+  if (!ctx) {
+    return;
+  }
+  if (ctx->release_fn && ctx->release_token) {
+    ctx->release_fn(ctx->release_token);
+  }
+  delete ctx;
 }
 
 // static

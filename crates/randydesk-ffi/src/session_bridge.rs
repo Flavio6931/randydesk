@@ -2,13 +2,14 @@
 
 use randydesk_core::actions::{self, PasteNoticeSink};
 use randydesk_core::config::{display_address, normalize_address};
+use randydesk_core::h264_hw_dec::SharedDxgiSlot;
 use randydesk_core::keymap::map_js_mouse_button;
 use randydesk_core::session::{parse_codec, SessionCmd};
 use randydesk_core::state::AppState;
 use randydesk_core::NativeFrameSink;
 use randydesk_proto::{InputEvent, StreamSettings, STABLE_TARGET_FPS};
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{c_void, CString};
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -351,6 +352,127 @@ impl SessionBridge {
             out_height,
             out_seq,
         )
+    }
+
+    /// Adquiere la última superficie GPU DXGI de `session_id` reiniciando el coalescing antes de leer `shared`.
+    ///
+    /// # Safety
+    /// Todos los punteros de salida deben ser válidos, alineados y no nulos conforme al contrato C de
+    /// `randydesk_session_acquire_gpu_surface`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn acquire_gpu_surface_for_session(
+        &self,
+        state: &AppState,
+        session_id: &str,
+        out_handle: *mut *mut c_void,
+        out_width: *mut u32,
+        out_height: *mut u32,
+        out_seq: *mut u64,
+        out_release_token: *mut *mut c_void,
+    ) -> i32 {
+        if out_handle.is_null()
+            || out_width.is_null()
+            || out_height.is_null()
+            || out_seq.is_null()
+            || out_release_token.is_null()
+        {
+            return -1;
+        }
+        *out_handle = std::ptr::null_mut();
+        *out_release_token = std::ptr::null_mut();
+
+        // Limpiar coalescing ANTES de leer `shared` evita perder un cuadro que llegue durante el lock.
+        if let Ok(map) = self.slots.lock() {
+            if let Some(slot) = map.get(session_id) {
+                slot.notify_pending.store(false, Ordering::Release);
+                let _ = (&slot.last_notify_ms, &slot.sid_cstr);
+            }
+        }
+
+        let Some(shared) = state.sessions.shared_state(session_id) else {
+            return 0;
+        };
+        let (slot_opt, seq) = {
+            let Ok(guard) = shared.lock() else {
+                return -1;
+            };
+            (
+                guard.last_gpu_surface.as_ref().map(Arc::clone),
+                guard.gpu_surface_seq,
+            )
+        };
+
+        acquire_gpu_surface_slot(
+            slot_opt,
+            seq,
+            out_handle,
+            out_width,
+            out_height,
+            out_seq,
+            out_release_token,
+        )
+    }
+}
+
+/// Rellena los punteros de salida para una superficie GPU DXGI reteniendo un clon `Arc` en `*out_release_token`.
+///
+/// Retorno: `1` (nueva secuencia, `*out_seq` actualizado), `2` (misma secuencia válida para redibujado),
+/// `0` (sin superficie disponible), `-1` (argumentos inválidos).
+///
+/// # Safety
+/// Todos los punteros de salida deben ser no nulos, válidos y alineados; cuando retorna `1` o `2`,
+/// el invocador DEBE pasar `*out_release_token` a `release_gpu_surface_token` exactamente una vez.
+pub(crate) unsafe fn acquire_gpu_surface_slot(
+    slot_opt: Option<Arc<SharedDxgiSlot>>,
+    seq: u64,
+    out_handle: *mut *mut c_void,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_seq: *mut u64,
+    out_release_token: *mut *mut c_void,
+) -> i32 {
+    if out_handle.is_null()
+        || out_width.is_null()
+        || out_height.is_null()
+        || out_seq.is_null()
+        || out_release_token.is_null()
+    {
+        return -1;
+    }
+    *out_handle = std::ptr::null_mut();
+    *out_release_token = std::ptr::null_mut();
+
+    let Some(slot_arc) = slot_opt else {
+        return 0;
+    };
+    let handle = slot_arc.shared_handle();
+    let width = slot_arc.width();
+    let height = slot_arc.height();
+    if seq == 0 || handle.is_null() || width == 0 || height == 0 {
+        return 0;
+    }
+
+    *out_handle = handle;
+    *out_width = width;
+    *out_height = height;
+    *out_release_token = Arc::into_raw(slot_arc) as *mut c_void;
+
+    if *out_seq == seq {
+        2
+    } else {
+        *out_seq = seq;
+        1
+    }
+}
+
+/// Libera el `Arc<SharedDxgiSlot>` empaquetado previamente mediante `Arc::into_raw`.
+///
+/// # Safety
+/// `release_token` debe ser nulo o provenir de una llamada exitosa (`1` o `2`) a
+/// `acquire_gpu_surface_slot` / `randydesk_session_acquire_gpu_surface` y no haberse liberado antes.
+pub(crate) unsafe fn release_gpu_surface_token(release_token: *mut c_void) {
+    if !release_token.is_null() {
+        drop(Arc::from_raw(release_token as *const SharedDxgiSlot));
     }
 }
 

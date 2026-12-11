@@ -20,9 +20,11 @@
 // (reutilizando el módulo si ya se encuentra cargado en el proceso).
 HMODULE LoadRandyDeskDllFromExeDir();
 
-// Registra texturas externas RGBA8 de Flutter respaldadas por `librandydesk.dll`
-// y expone el MethodChannel `"randydesk/texture"` para registrar/desregistrar
-// sesiones de video remoto con notificación directa desde el hilo decodificador.
+// Registra texturas externas de Flutter respaldadas por `librandydesk.dll`
+// (DXGI Shared Handle zero-copy en GPU con fallback automático a PixelBuffer
+// RGBA8 en CPU) y expone el MethodChannel `"randydesk/texture"` para
+// registrar/desregistrar sesiones de video remoto con notificación directa
+// desde el hilo decodificador.
 class RgbaTextureRegistrar {
  public:
   explicit RgbaTextureRegistrar(flutter::FlutterEngine* engine);
@@ -44,20 +46,40 @@ class RgbaTextureRegistrar {
                                  uint64_t* out_seq);
   using FrameAvailableCallback = void (*)(const char* session_id);
   using RegisterFrameCallbackFn = void (*)(FrameAvailableCallback cb);
+  using SetGraphicsAdapterLuidFn = void (*)(int64_t luid);
+  using GpuSurfaceSupportedFn = int32_t (*)();
+  using AcquireGpuSurfaceFn = int32_t (*)(const char* session_id,
+                                          void** out_handle,
+                                          uint32_t* out_width,
+                                          uint32_t* out_height,
+                                          uint64_t* out_seq,
+                                          void** out_release_token);
+  using ReleaseGpuSurfaceFn = void (*)(void* release_token);
+
+  // Contexto autónomo en heap para liberar un token DXGI de Rust incluso si
+  // `RgbaTextureRegistrar` o `SessionTexture` ya fueron destruidos.
+  struct GpuSurfaceReleaseContext {
+    ReleaseGpuSurfaceFn release_fn = nullptr;
+    void* release_token = nullptr;
+  };
 
   struct SessionTexture {
     std::string session_id;
     int64_t texture_id = -1;
     CopyRgbaFn copy_rgba = nullptr;
+    AcquireGpuSurfaceFn acquire_gpu_surface = nullptr;
+    ReleaseGpuSurfaceFn release_gpu_surface = nullptr;
+    bool uses_gpu_surface = false;
     std::atomic<bool> active{true};
 
-    // Protege `rgba_buffer`, `pixel_buffer` y dimensiones en el hilo raster.
+    // Protege `rgba_buffer`, `pixel_buffer`, `gpu_descriptor` y dimensiones en el hilo raster.
     std::mutex buffer_mutex;
     std::vector<uint8_t> rgba_buffer;
     uint32_t width = 0;
     uint32_t height = 0;
     uint64_t last_seq = 0;
     FlutterDesktopPixelBuffer pixel_buffer{};
+    FlutterDesktopGpuSurfaceDescriptor gpu_descriptor{};
   };
 
   void EnsureLibraryLoadedLocked();
@@ -72,6 +94,11 @@ class RgbaTextureRegistrar {
   static const FlutterDesktopPixelBuffer* OnCopyPixelBuffer(size_t width,
                                                             size_t height,
                                                             void* user_data);
+  static const FlutterDesktopGpuSurfaceDescriptor* OnObtainGpuSurface(
+      size_t width,
+      size_t height,
+      void* user_data);
+  static void OnReleaseGpuSurface(void* release_context);
   static void OnTextureUnregistered(void* user_data);
   static void OnRustFrameAvailable(const char* session_id);
 
@@ -81,6 +108,14 @@ class RgbaTextureRegistrar {
   HMODULE dll_module_ = nullptr;
   CopyRgbaFn copy_rgba_fn_ = nullptr;
   RegisterFrameCallbackFn register_frame_cb_fn_ = nullptr;
+  SetGraphicsAdapterLuidFn set_adapter_luid_fn_ = nullptr;
+  GpuSurfaceSupportedFn gpu_surface_supported_fn_ = nullptr;
+  AcquireGpuSurfaceFn acquire_gpu_surface_fn_ = nullptr;
+  ReleaseGpuSurfaceFn release_gpu_surface_fn_ = nullptr;
+  bool has_adapter_luid_ = false;
+  int64_t adapter_luid_ = 0;
+  bool gpu_surface_probed_ = false;
+  bool gpu_surface_enabled_ = false;
   bool frame_cb_registered_ = false;
   bool shutdown_done_ = false;
 

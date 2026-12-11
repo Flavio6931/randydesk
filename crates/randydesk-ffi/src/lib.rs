@@ -13,7 +13,7 @@ use randydesk_host::chat::ChatEntry;
 use serde::Serialize;
 use session_bridge::{FrameNotifyCallback, SessionBridge};
 use std::collections::VecDeque;
-use std::ffi::{CStr, CString};
+use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
@@ -342,6 +342,81 @@ pub unsafe extern "C" fn randydesk_session_copy_rgba(
         )
     }))
     .unwrap_or(-1)
+}
+
+/// Configura el `AdapterLuid` empaquetado (`(HighPart << 32) | LowPart`) del adaptador gráfico de Flutter.
+#[no_mangle]
+pub extern "C" fn randydesk_set_graphics_adapter_luid(luid: i64) {
+    let _ = catch_unwind(|| {
+        randydesk_core::h264_hw_dec::set_graphics_adapter_luid(luid);
+    });
+}
+
+/// Indica si el adaptador gráfico configurado soporta texturas compartidas DXGI (`1` = sí, `0` = no).
+#[no_mangle]
+pub extern "C" fn randydesk_gpu_surface_supported() -> i32 {
+    catch_unwind(|| i32::from(randydesk_core::h264_hw_dec::is_gpu_surface_supported())).unwrap_or(0)
+}
+
+/// Adquiere la última superficie GPU DXGI compartida de `session_id` sin copiar píxeles a CPU.
+///
+/// # Safety
+/// `session_id` debe ser una cadena C válida; todos los punteros de salida (`out_handle`,
+/// `out_width`, `out_height`, `out_seq`, `out_release_token`) deben ser punteros válidos no nulos.
+/// Cuando el retorno es `1` o `2`, `*out_release_token` debe liberarse con `randydesk_release_gpu_surface`.
+#[no_mangle]
+pub unsafe extern "C" fn randydesk_session_acquire_gpu_surface(
+    session_id: *const c_char,
+    out_handle: *mut *mut c_void,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_seq: *mut u64,
+    out_release_token: *mut *mut c_void,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(sid) = read_c_str(session_id) else {
+            return -1;
+        };
+        if out_handle.is_null()
+            || out_width.is_null()
+            || out_height.is_null()
+            || out_seq.is_null()
+            || out_release_token.is_null()
+        {
+            return -1;
+        }
+        *out_handle = std::ptr::null_mut();
+        *out_release_token = std::ptr::null_mut();
+
+        let Some(ctx) = current_context() else {
+            return 0;
+        };
+        ctx.bridge.acquire_gpu_surface_for_session(
+            &ctx.state,
+            sid,
+            out_handle,
+            out_width,
+            out_height,
+            out_seq,
+            out_release_token,
+        )
+    }))
+    .unwrap_or(-1)
+}
+
+/// Libera un token devuelto por `randydesk_session_acquire_gpu_surface` (`NULL` es no-op seguro).
+///
+/// # Safety
+/// `release_token` debe ser nulo o haber sido devuelto por `randydesk_session_acquire_gpu_surface`
+/// y no haberse liberado previamente.
+#[no_mangle]
+pub unsafe extern "C" fn randydesk_release_gpu_surface(release_token: *mut c_void) {
+    if release_token.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        session_bridge::release_gpu_surface_token(release_token);
+    }));
 }
 
 /// Inyecta movimiento de ratón con coordenadas normalizadas `[0.0, 1.0]`.
@@ -774,5 +849,142 @@ mod tests {
             overflowed.iter().any(|e| matches!(e, FfiEvent::ForceExit)),
             "ForceExit nunca debe perderse por saturación de eventos"
         );
+    }
+
+    #[test]
+    fn gpu_surface_ffi_contract_and_release_token_lifecycle() {
+        unsafe {
+            // Configurar LUID y consultar soporte sin pánico (valor estrictamente 0 o 1).
+            let prev_luid = randydesk_core::h264_hw_dec::graphics_adapter_luid();
+            randydesk_set_graphics_adapter_luid(0);
+            assert_eq!(randydesk_core::h264_hw_dec::graphics_adapter_luid(), 0);
+            let supported = randydesk_gpu_surface_supported();
+            assert!(supported == 0 || supported == 1);
+
+            // Liberar token nulo debe ser no-op seguro.
+            randydesk_release_gpu_surface(ptr::null_mut());
+
+            let sid = CString::new("sess-inexistente").unwrap();
+            let mut handle: *mut c_void = ptr::null_mut();
+            let mut w = 0u32;
+            let mut h = 0u32;
+            let mut seq = 0u64;
+            let mut token: *mut c_void = ptr::null_mut();
+
+            // Punteros nulos -> -1
+            assert_eq!(
+                randydesk_session_acquire_gpu_surface(
+                    ptr::null(),
+                    &mut handle,
+                    &mut w,
+                    &mut h,
+                    &mut seq,
+                    &mut token
+                ),
+                -1
+            );
+            assert_eq!(
+                randydesk_session_acquire_gpu_surface(
+                    sid.as_ptr(),
+                    ptr::null_mut(),
+                    &mut w,
+                    &mut h,
+                    &mut seq,
+                    &mut token
+                ),
+                -1
+            );
+            assert_eq!(
+                randydesk_session_acquire_gpu_surface(
+                    sid.as_ptr(),
+                    &mut handle,
+                    &mut w,
+                    &mut h,
+                    &mut seq,
+                    ptr::null_mut()
+                ),
+                -1
+            );
+
+            // Sesión inexistente / sin runtime -> 0
+            assert_eq!(
+                randydesk_session_acquire_gpu_surface(
+                    sid.as_ptr(),
+                    &mut handle,
+                    &mut w,
+                    &mut h,
+                    &mut seq,
+                    &mut token
+                ),
+                0
+            );
+            assert!(handle.is_null());
+            assert!(token.is_null());
+
+            // Contrato exacto de secuencias (1 = nuevo, 2 = mismo cuadro válido) y conteo de Arc.
+            if let Some(mut publisher) = randydesk_core::h264_hw_dec::GpuFramePublisher::try_new(0)
+            {
+                let rgba = vec![255u8; 8 * 8 * 4];
+                let slot = publisher
+                    .upload_rgba(8, 8, &rgba)
+                    .expect("upload_rgba 8x8 para prueba FFI");
+                let baseline_refs = Arc::strong_count(&slot);
+
+                // Sin slot -> 0
+                assert_eq!(
+                    session_bridge::acquire_gpu_surface_slot(
+                        None,
+                        1,
+                        &mut handle,
+                        &mut w,
+                        &mut h,
+                        &mut seq,
+                        &mut token
+                    ),
+                    0
+                );
+
+                // Primera adquisición (seq=5 != 0) -> 1 y strong_count + 1
+                assert_eq!(
+                    session_bridge::acquire_gpu_surface_slot(
+                        Some(Arc::clone(&slot)),
+                        5,
+                        &mut handle,
+                        &mut w,
+                        &mut h,
+                        &mut seq,
+                        &mut token
+                    ),
+                    1
+                );
+                assert!(!handle.is_null());
+                assert_eq!((w, h, seq), (8, 8, 5));
+                assert!(!token.is_null());
+                assert_eq!(Arc::strong_count(&slot), baseline_refs + 1);
+                randydesk_release_gpu_surface(token);
+                assert_eq!(Arc::strong_count(&slot), baseline_refs);
+
+                // Misma secuencia (seq=5 == 5) -> 2 para redibujado Flutter y strong_count + 1
+                assert_eq!(
+                    session_bridge::acquire_gpu_surface_slot(
+                        Some(Arc::clone(&slot)),
+                        5,
+                        &mut handle,
+                        &mut w,
+                        &mut h,
+                        &mut seq,
+                        &mut token
+                    ),
+                    2
+                );
+                assert!(!handle.is_null());
+                assert!(!token.is_null());
+                assert_eq!(Arc::strong_count(&slot), baseline_refs + 1);
+                randydesk_release_gpu_surface(token);
+                assert_eq!(Arc::strong_count(&slot), baseline_refs);
+            }
+
+            randydesk_set_graphics_adapter_luid(prev_luid);
+        }
     }
 }

@@ -169,6 +169,58 @@ RANDYDESK_API int32_t randydesk_session_copy_rgba(
     uint32_t* out_height,
     uint64_t* out_seq);
 
+/* =========================================================================
+ * Ruta GPU zero-copy: Textura compartida DXGI (Media Foundation DXVA/D3D11)
+ * ========================================================================= */
+
+/**
+ * Configura el `AdapterLuid` empaquetado (`(HighPart << 32) | LowPart`) del adaptador
+ * DXGI utilizado por Flutter ANGLE para compartir superficies en la misma GPU.
+ */
+RANDYDESK_API void randydesk_set_graphics_adapter_luid(int64_t luid);
+
+/**
+ * Comprueba si el adaptador configurado soporta texturas BGRA8 compartidas por handle DXGI
+ * clásico (`D3D11_RESOURCE_MISC_SHARED`).
+ *
+ * Retorno:
+ *   1 : soportado (activar `kFlutterDesktopGpuSurfaceTexture`).
+ *   0 : no soportado (usar fallback `kFlutterDesktopPixelBufferTexture`).
+ */
+RANDYDESK_API int32_t randydesk_gpu_surface_supported(void);
+
+/**
+ * Adquiere la última superficie GPU DXGI compartida de `session_id` sin copiar píxeles a CPU.
+ *
+ * @param session_id        ID de sesión UTF-8 (p. ej. "sess-1").
+ * @param out_handle        [out] Handle DXGI clásico (`HANDLE`) de la textura BGRA8.
+ * @param out_width         [out] Ancho en píxeles de la superficie.
+ * @param out_height        [out] Alto en píxeles de la superficie.
+ * @param out_seq           [in,out] Última secuencia GPU observada por Flutter.
+ * @param out_release_token [out] Token opaco (AddRef) que DEBE liberarse con
+ *                          `randydesk_release_gpu_surface` siempre que el retorno sea `1` o `2`.
+ *
+ * Retorno:
+ *   1  : nueva superficie GPU adquirida (`*out_seq` actualizado).
+ *   2  : misma superficie GPU válida para redibujado de Flutter (`*out_seq` sin cambios;
+ *        `*out_release_token` sigue debiendo liberarse con `randydesk_release_gpu_surface`).
+ *   0  : sesión inexistente o aún sin superficie GPU disponible.
+ *  -1  : argumentos inválidos o error interno.
+ */
+RANDYDESK_API int32_t randydesk_session_acquire_gpu_surface(
+    const char* session_id,
+    void** out_handle,
+    uint32_t* out_width,
+    uint32_t* out_height,
+    uint64_t* out_seq,
+    void** out_release_token);
+
+/**
+ * Libera el token de retención devuelto por `randydesk_session_acquire_gpu_surface`.
+ * Es seguro pasar `NULL` (no-op).
+ */
+RANDYDESK_API void randydesk_release_gpu_surface(void* release_token);
+
 /**
  * Envía movimiento de ratón con coordenadas normalizadas `[0.0, 1.0]`.
  * Retorna `0` en éxito o `-1` en error/argumentos inválidos.

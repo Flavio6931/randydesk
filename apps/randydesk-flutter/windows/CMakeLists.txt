@@ -1,5 +1,8 @@
 # Project-level configuration.
 cmake_minimum_required(VERSION 3.14)
+if(POLICY CMP0091)
+  cmake_policy(SET CMP0091 NEW)
+endif()
 project(randydesk_flutter LANGUAGES CXX)
 
 # The name of the executable created for the application. Change this to change
@@ -9,6 +12,25 @@ set(BINARY_NAME "RandyDesk")
 # Explicitly opt in to modern CMake behaviors to avoid warnings with recent
 # versions of CMake.
 cmake_policy(VERSION 3.14...3.25)
+
+# Enlazar el CRT de MSVC de forma estática (/MT en Release/Profile, /MTd en Debug)
+# en todos los targets (flutter_wrapper_*, RandyDesk) para eliminar la dependencia
+# externa de MSVCP140.dll, VCRUNTIME140.dll y VCRUNTIME140_1.dll sin LNK2038.
+if(POLICY CMP0091)
+  cmake_policy(SET CMP0091 NEW)
+endif()
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+foreach(flag_var
+    CMAKE_CXX_FLAGS
+    CMAKE_CXX_FLAGS_DEBUG
+    CMAKE_CXX_FLAGS_RELEASE
+    CMAKE_CXX_FLAGS_MINSIZEREL
+    CMAKE_CXX_FLAGS_RELWITHDEBINFO
+    CMAKE_CXX_FLAGS_PROFILE)
+  if(DEFINED ${flag_var})
+    string(REGEX REPLACE "(^| )[/-]MDd?( |$)" "\\1" ${flag_var} "${${flag_var}}")
+  endif()
+endforeach()
 
 # Define build configuration option.
 get_property(IS_MULTICONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)

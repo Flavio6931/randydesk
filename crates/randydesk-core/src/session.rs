@@ -9,6 +9,7 @@ use crate::decoder::{
 use crate::file_transfer::{
     FileTransferProgressDto, RemoteFileEntryDto, SessionFileBridge, TransferTracker,
 };
+use crate::h264_hw_dec::{is_gpu_surface_supported, SharedDxgiSlot};
 use anyhow::{anyhow, Context, Result};
 use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
 use randydesk_host::chat::{now_unix_secs, sanitize_chat_text, MAX_CHAT_HISTORY};
@@ -355,6 +356,8 @@ pub struct SharedSessionState {
     pub last_frame_w: u32,
     pub last_frame_h: u32,
     pub frame_seq: u64,
+    pub last_gpu_surface: Option<Arc<SharedDxgiSlot>>,
+    pub gpu_surface_seq: u64,
     pub last_thumb_save: Instant,
     pub last_frame_at: Option<Instant>,
     pub transfer_tracker: TransferTracker,
@@ -387,6 +390,8 @@ impl SharedSessionState {
             last_frame_w: 0,
             last_frame_h: 0,
             frame_seq: 0,
+            last_gpu_surface: None,
+            gpu_surface_seq: 0,
             last_thumb_save: Instant::now() - Duration::from_secs(40),
             last_frame_at: None,
             transfer_tracker: TransferTracker::new(),
@@ -982,6 +987,7 @@ pub(crate) enum SessionExit {
 }
 
 fn save_session_thumbnail(address: &str, shared: &Arc<Mutex<SharedSessionState>>) {
+    let mut gpu_fallback: Option<Arc<SharedDxgiSlot>> = None;
     let snapshot = shared.lock().ok().and_then(|g| {
         if g.last_frame_w > 0 && g.last_frame_h > 0 && !g.last_frame_rgba.is_empty() {
             Some((
@@ -990,11 +996,16 @@ fn save_session_thumbnail(address: &str, shared: &Arc<Mutex<SharedSessionState>>
                 g.last_frame_h as usize,
             ))
         } else {
+            gpu_fallback = g.last_gpu_surface.as_ref().map(Arc::clone);
             None
         }
     });
     if let Some((rgba, w, h)) = snapshot {
         let _ = save_host_thumbnail(address, &rgba, w, h);
+    } else if let Some(slot) = gpu_fallback {
+        if let Some(rgba) = slot.readback_rgba_oneshot() {
+            let _ = save_host_thumbnail(address, &rgba, slot.width() as usize, slot.height() as usize);
+        }
     }
 }
 
@@ -1125,7 +1136,9 @@ pub(crate) fn record_recent_host(
     let _ = save_hosts(&hosts);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_decoded_frame(
+    frame_decoder: &mut FrameDecoder,
     shared: &Arc<Mutex<SharedSessionState>>,
     on_frame: &dyn FrameSink,
     original_address: &str,
@@ -1137,6 +1150,8 @@ pub(crate) fn apply_decoded_frame(
     let fh = update.height;
     let mut thumb_to_save: Option<(Vec<u8>, usize, usize)> = None;
     let mut next_seq = 0u64;
+    let try_gpu_upload =
+        !on_frame.wants_raw_packets() && !update.tiles.is_empty() && is_gpu_surface_supported();
 
     if let Ok(mut guard) = shared.lock() {
         guard.width = fw;
@@ -1163,6 +1178,13 @@ pub(crate) fn apply_decoded_frame(
                     guard.last_frame_rgba[dst_off..dst_off + tw * 4]
                         .copy_from_slice(&tile.rgba[src_off..src_off + tw * 4]);
                 }
+            }
+        }
+
+        if try_gpu_upload && !guard.last_frame_rgba.is_empty() {
+            if let Some(slot) = frame_decoder.upload_rgba_to_gpu(fw, fh, &guard.last_frame_rgba) {
+                guard.last_gpu_surface = Some(slot);
+                guard.gpu_surface_seq = guard.gpu_surface_seq.saturating_add(1);
             }
         }
 
@@ -1266,9 +1288,94 @@ pub(crate) fn handle_video_frame(
         }
     }
 
+    // Ruta GPU zero-copy para cliente nativo Flutter (H.264 Media Foundation DXVA -> DXGI shared).
+    if !on_frame.wants_raw_packets() && frame_decoder.hw_h264_enabled() && is_gpu_surface_supported()
+    {
+        if let HostMsg::VideoFrame {
+            width,
+            height,
+            tiles,
+            ..
+        } = msg
+        {
+            if *width > 0
+                && *height > 0
+                && tiles.len() == 1
+                && tiles[0].codec == CodecKind::H264
+                && tiles[0].x == 0
+                && tiles[0].y == 0
+                && !tiles[0].data.is_empty()
+            {
+                match frame_decoder.decode_h264_gpu(&tiles[0].data, *width, *height) {
+                    Ok(Some(slot)) => {
+                        let slot_w = slot.width();
+                        let slot_h = slot.height();
+                        count_unique_frame(
+                            incoming_frame_id,
+                            last_counted_frame_id,
+                            frames_in_window,
+                        );
+
+                        let need_thumb = shared
+                            .lock()
+                            .map(|g| g.last_thumb_save.elapsed() >= Duration::from_secs(30))
+                            .unwrap_or(false);
+                        let thumb_rgba = if need_thumb {
+                            frame_decoder.readback_gpu_rgba(&slot)
+                        } else {
+                            None
+                        };
+
+                        let mut next_seq = 0u64;
+                        let mut thumb_to_save: Option<(Vec<u8>, usize, usize)> = None;
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.width = slot_w;
+                            guard.height = slot_h;
+                            guard.last_gpu_surface = Some(slot);
+                            guard.gpu_surface_seq = guard.gpu_surface_seq.saturating_add(1);
+                            guard.frame_seq = guard.frame_seq.saturating_add(1);
+                            next_seq = guard.frame_seq;
+
+                            if let Some(rgba) = thumb_rgba {
+                                guard.last_frame_w = slot_w;
+                                guard.last_frame_h = slot_h;
+                                guard.last_frame_rgba = rgba.clone();
+                                guard.last_thumb_save = Instant::now();
+                                thumb_to_save = Some((rgba, slot_w as usize, slot_h as usize));
+                            }
+
+                            update_fps_window(&mut guard, frames_in_window, stat_window_start);
+                        }
+
+                        on_frame.on_framebuffer_updated(slot_w, slot_h, next_seq);
+
+                        if let Some((rgba, w, h)) = thumb_to_save {
+                            let addr = normalize_address(original_address);
+                            std::thread::spawn(move || {
+                                let _ = save_host_thumbnail(&addr, &rgba, w, h);
+                            });
+                        }
+                        return Ok(());
+                    }
+                    Ok(None) => {
+                        // MFT esperando primer IDR completo para emitir salida DXVA.
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        warn!(
+                            "Decodificador H.264 GPU Media Foundation desactivado ({err:#}); usando fallback OpenH264 CPU"
+                        );
+                        frame_decoder.disable_hw_h264();
+                    }
+                }
+            }
+        }
+    }
+
     let update = frame_decoder.decode(msg)?;
     count_unique_frame(incoming_frame_id, last_counted_frame_id, frames_in_window);
     apply_decoded_frame(
+        frame_decoder,
         shared,
         on_frame,
         original_address,
@@ -2511,5 +2618,125 @@ mod tests {
             SessionCmd::Input(InputEvent::Key { vk: 0x56, down: true, .. }) => {}
             _ => panic!("KeyV debe salir estrictamente después de ClipboardSet"),
         }
+    }
+
+    #[test]
+    fn handle_video_frame_publishes_gpu_surface_across_h264_and_lz4_switch() {
+        use crate::NativeFrameSink;
+        use openh264::encoder::{Encoder as OpenH264Encoder, EncoderConfig};
+        use openh264::formats::{RgbSliceU8, YUVBuffer};
+        use randydesk_proto::EncodedTile;
+
+        let shared = Arc::new(Mutex::new(SharedSessionState::connecting("GPU-Test".into())));
+        let mut decoder = FrameDecoder::new();
+        let passthrough = AtomicBool::new(false);
+        let notify_count = Arc::new(AtomicU64::new(0));
+        let notify_ref = Arc::clone(&notify_count);
+        let sink = NativeFrameSink::new(move |_w, _h, _seq| {
+            notify_ref.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let w = 160u32;
+        let h = 120u32;
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for _ in 0..(w * h) {
+            rgb.extend_from_slice(&[20u8, 190, 60]);
+        }
+        let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (w as usize, h as usize)));
+        let mut enc = OpenH264Encoder::with_api_config(
+            openh264::OpenH264API::from_source(),
+            EncoderConfig::new(),
+        )
+        .expect("OpenH264 encoder");
+
+        let mut frames_in_window = 0u32;
+        let mut stat_window = Instant::now();
+        let mut last_id = None;
+        let session_start = Instant::now();
+
+        for i in 1..=3u64 {
+            let annexb = enc.encode(&yuv).expect("encode H264").to_vec();
+            let msg = HostMsg::VideoFrame {
+                frame_id: i,
+                width: w,
+                height: h,
+                full_refresh: i == 1,
+                tiles: vec![EncodedTile {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                    codec: CodecKind::H264,
+                    data: annexb,
+                }],
+            };
+            handle_video_frame(
+                &msg,
+                &mut decoder,
+                &passthrough,
+                &shared,
+                &sink,
+                "127.0.0.1:21118",
+                session_start,
+                &mut frames_in_window,
+                &mut stat_window,
+                &mut last_id,
+            )
+            .expect("handle_video_frame H264");
+        }
+
+        let seq_after_h264 = {
+            let g = shared.lock().expect("shared");
+            assert!(g.frame_seq >= 1, "debe haber decodificado al menos un frame H.264");
+            if is_gpu_surface_supported() {
+                let slot = g
+                    .last_gpu_surface
+                    .as_ref()
+                    .expect("debe haber publicado SharedDxgiSlot tras H.264");
+                assert_eq!((slot.width(), slot.height()), (w, h));
+                assert!(g.gpu_surface_seq >= 1);
+            }
+            g.gpu_surface_seq
+        };
+
+        // Cambiar a LZ4 en caliente: debe actualizar también la superficie GPU compartida sin parpadeo.
+        let raw_lz4 = vec![128u8; (w * h * 4) as usize];
+        let lz4_msg = HostMsg::VideoFrame {
+            frame_id: 10,
+            width: w,
+            height: h,
+            full_refresh: true,
+            tiles: vec![EncodedTile {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+                codec: CodecKind::Lz4Rgba,
+                data: lz4_flex::compress_prepend_size(&raw_lz4),
+            }],
+        };
+        handle_video_frame(
+            &lz4_msg,
+            &mut decoder,
+            &passthrough,
+            &shared,
+            &sink,
+            "127.0.0.1:21118",
+            session_start,
+            &mut frames_in_window,
+            &mut stat_window,
+            &mut last_id,
+        )
+        .expect("handle_video_frame LZ4");
+
+        let g = shared.lock().expect("shared");
+        if is_gpu_surface_supported() {
+            assert!(
+                g.gpu_surface_seq > seq_after_h264,
+                "LZ4 debe avanzar gpu_surface_seq sobre la misma superficie compartida"
+            );
+            assert!(g.last_gpu_surface.is_some());
+        }
+        assert!(notify_count.load(Ordering::Relaxed) >= 2);
     }
 }

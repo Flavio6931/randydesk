@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-bundle"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1437,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-ffi"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "randydesk-core",
@@ -1480,7 +1480,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-host"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-proto"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "bincode",
  "chacha20poly1305",
@@ -1523,7 +1523,7 @@ dependencies = [
 
 [[package]]
 name = "randydesk-relay"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "clap",

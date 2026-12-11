@@ -10,6 +10,7 @@ pub mod audio;
 pub mod config;
 pub mod decoder;
 pub mod file_transfer;
+pub mod h264_hw_dec;
 pub mod host_chat;
 pub mod host_service;
 pub mod installer;

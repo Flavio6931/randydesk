@@ -1,10 +1,16 @@
-//! Decodificación incremental de bloques JPEG/LZ4 y stream H.264 (OpenH264) + empaquetado binario IPC.
+//! Decodificación incremental de bloques JPEG/LZ4 y stream H.264 (GPU Media Foundation DXVA/D3D11
+//! con fallback automático a OpenH264 CPU) + empaquetado binario IPC.
 
+use crate::h264_hw_dec::{
+    graphics_adapter_luid, is_gpu_surface_supported, GpuFramePublisher, MfH264Decoder,
+    SharedDxgiSlot,
+};
 use anyhow::{anyhow, Context, Result};
 use openh264::decoder::Decoder as OpenH264Decoder;
 use openh264::formats::YUVSource;
 use openh264::nal_units;
 use randydesk_proto::{CodecKind, EncodedTile, HostMsg};
+use std::sync::Arc;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
@@ -27,9 +33,17 @@ pub struct FrameUpdate {
     pub tiles: Vec<DecodedTilePatch>,
 }
 
-/// Decodificador con estado de sesión que soporta JPEG, LZ4 y H.264 inter-frame.
+/// Decodificador con estado de sesión que soporta JPEG, LZ4, H.264 GPU (Media Foundation DXVA)
+/// y fallback H.264 CPU (OpenH264) compartiendo la misma superficie DXGI con Flutter ANGLE.
+///
+/// Orden de `Drop`: `hw_h264` se declara ANTES de `gpu_publisher` para liberar el MFT y su
+/// `IMFDXGIDeviceManager` antes de destruir el dispositivo D3D11 del publicador.
 pub struct FrameDecoder {
     h264: Option<OpenH264Decoder>,
+    hw_h264: Option<MfH264Decoder>,
+    hw_h264_disabled: bool,
+    gpu_publisher: Option<GpuFramePublisher>,
+    gpu_publisher_attempted: bool,
 }
 
 impl Default for FrameDecoder {
@@ -39,12 +53,89 @@ impl Default for FrameDecoder {
 }
 
 impl FrameDecoder {
-    /// Crea un decodificador nuevo inicializando OpenH264 bajo demanda.
+    /// Crea un decodificador nuevo inicializando GPU/OpenH264 bajo demanda.
     pub fn new() -> Self {
-        Self { h264: None }
+        Self {
+            h264: None,
+            hw_h264: None,
+            hw_h264_disabled: false,
+            gpu_publisher: None,
+            gpu_publisher_attempted: false,
+        }
     }
 
-    /// Decodifica cualquier `HostMsg::VideoFrame` (JPEG, LZ4 o H.264 Annex-B).
+    /// Indica si todavía está habilitado intentar la ruta H.264 GPU Media Foundation en esta sesión.
+    pub fn hw_h264_enabled(&self) -> bool {
+        !self.hw_h264_disabled
+    }
+
+    /// Desactiva permanentemente el decodificador H.264 HW en esta sesión y libera sus recursos COM/MFT.
+    pub fn disable_hw_h264(&mut self) {
+        self.hw_h264 = None;
+        self.hw_h264_disabled = true;
+    }
+
+    /// Inicializa bajo demanda el `GpuFramePublisher` sobre el adaptador DXGI actual de Flutter.
+    fn ensure_gpu_publisher(&mut self) -> Option<&mut GpuFramePublisher> {
+        if !self.gpu_publisher_attempted {
+            self.gpu_publisher_attempted = true;
+            if is_gpu_surface_supported() {
+                self.gpu_publisher = GpuFramePublisher::try_new(graphics_adapter_luid());
+            }
+        }
+        self.gpu_publisher.as_mut()
+    }
+
+    /// Decodifica un cuadro H.264 Annex-B completo 100% en VRAM (`NV12 -> BGRA8` DXGI compartido).
+    /// Devuelve `Ok(None)` mientras el MFT acumula cuadros previos al primer IDR.
+    pub fn decode_h264_gpu(
+        &mut self,
+        annexb: &[u8],
+        expected_w: u32,
+        expected_h: u32,
+    ) -> Result<Option<Arc<SharedDxgiSlot>>> {
+        if self.hw_h264_disabled {
+            return Err(anyhow!("decodificador H.264 GPU desactivado en esta sesión"));
+        }
+        if self.ensure_gpu_publisher().is_none() {
+            return Err(anyhow!("GpuFramePublisher no disponible en este adaptador"));
+        }
+        let publisher = self
+            .gpu_publisher
+            .as_mut()
+            .expect("gpu_publisher inicializado");
+        if !publisher.supports_video_processor() {
+            return Err(anyhow!("ID3D11VideoProcessor no disponible en este dispositivo"));
+        }
+        if self.hw_h264.is_none() {
+            let dec = MfH264Decoder::try_new(publisher.device(), expected_w, expected_h)?;
+            self.hw_h264 = Some(dec);
+        }
+        let hw = self.hw_h264.as_mut().expect("MfH264Decoder inicializado");
+        hw.decode_annexb(publisher, annexb, expected_w, expected_h)
+    }
+
+    /// Sube un framebuffer RGBA8 decodificado en CPU (JPEG, LZ4 o fallback OpenH264) al slot
+    /// ping-pong compartido para evitar parpadeos al alternar códecs en vivo.
+    pub fn upload_rgba_to_gpu(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<Arc<SharedDxgiSlot>> {
+        self.ensure_gpu_publisher()?.upload_rgba(width, height, rgba)
+    }
+
+    /// Lee puntualmente los píxeles RGBA de un `SharedDxgiSlot` para refrescar miniaturas cada ~30s.
+    pub fn readback_gpu_rgba(&mut self, slot: &SharedDxgiSlot) -> Option<Vec<u8>> {
+        if let Some(publisher) = self.gpu_publisher.as_mut() {
+            publisher.readback_rgba(slot)
+        } else {
+            slot.readback_rgba_oneshot()
+        }
+    }
+
+    /// Decodifica cualquier `HostMsg::VideoFrame` (JPEG, LZ4 o H.264 Annex-B) en CPU.
     pub fn decode(&mut self, msg: &HostMsg) -> Result<FrameUpdate> {
         decode_frame_with(msg, Some(&mut self.h264))
     }
