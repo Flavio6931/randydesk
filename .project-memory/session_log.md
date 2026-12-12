@@ -802,3 +802,17 @@
   - **Auditoría REA (`inspect_pe_imports`, `ev_3d40970d...`):** `RandyDesk.exe` (`138ce75d...`) con **0** `MSVCP140`/`VCRUNTIME140` y **`flutter_windows.dll` (29 fns) en `delay_load`**.
   - **Empaquetado SFX y Smoke Test síncrono:** `target\release-sfx\release\RandyDesk.exe` (`21,641,728` bytes / `20.64 MiB`, SHA-256 `d5e50d880c419e2f89a6a418be6267c84699d650de0bdf089afbffeb6435343f`); smoke test `--apply-update --target <dir>\RandyDesk.exe --no-launch` OK (`ExitCode 0`, `28` archivos, `2.0.6+7`, hashes EXE/DLL exactos).
 - **Próximos pasos:** Validar visualmente tras auto-actualizar a `v2.0.6` que el campo de ID remoto bloquea letras al escribir/pegar y sigue permitiendo IDs `XXX XXX XXX` e IPv4 locales.
+d
+
+
+## 2026-12-12 — Limpieza Estructural, Dependencias Muertas y Caché Debug
+- **Resumen técnico:**
+  - Eliminados archivos basura y duplicados: `apps/randydesk-flutter/.idea/`, `apps/randydesk-flutter/randydesk_flutter.iml`, plantilla vacía `apps/randydesk-flutter/README.md` y duplicado exacto `apps/randydesk-flutter/assets/icon.ico` (mismo SHA-256 que `windows/runner/resources/app_icon.ico`).
+  - `apps/randydesk-flutter/pubspec.yaml` (+ `pubspec.lock`): eliminados `cupertino_icons` (0 referencias), entrada `assets/icon.ico` y comentarios de plantilla.
+  - `crates/randydesk-core/Cargo.toml`: eliminada dependencia directa sin uso `arboard.workspace = true`.
+  - `crates/randydesk-bundle/build.rs`: simplificado `find_portal_r_icon` a la única ruta real `apps/randydesk-flutter/windows/runner/resources/app_icon.ico`.
+  - Caché `target/debug` y `target/tmp` purgada (`target/`: `23.3 GB` → `3.7 GB`; `8.5 GB` tras re-verificar tests en limpio = **~14.8 GB** ahorrados netos manteniendo cachés Release intactas).
+- **Verificación ejecutada:**
+  - `apps/randydesk-flutter`: `flutter pub get` (`- cupertino_icons 1.0.9`), `flutter analyze` (**No issues found!**), `flutter test` (**2/2 passed**).
+  - Rust: `cargo clippy --workspace --all-targets -- -D warnings` (**0 warnings**), `cargo test --workspace` (**160/160 passed**).
+- **Próximos pasos:** Commit/push opcional de la limpieza a `main` cuando el usuario lo indique (no requiere subir versión ni publicar Release).

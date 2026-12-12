@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-arboard.workspace = true
 directories.workspace = true
 futures-util.workspace = true
 jpeg-encoder.workspace = true

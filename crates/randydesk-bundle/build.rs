@@ -76,11 +76,8 @@ fn run() -> Result<()> {
 }
 
 fn find_portal_r_icon(manifest_dir: &Path) -> Option<PathBuf> {
-    let candidates = [
-        manifest_dir.join("../../apps/randydesk-flutter/windows/runner/resources/app_icon.ico"),
-        manifest_dir.join("../../apps/randydesk-flutter/assets/icon.ico"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
+    let icon = manifest_dir.join("../../apps/randydesk-flutter/windows/runner/resources/app_icon.ico");
+    icon.is_file().then_some(icon)
 }
 
 fn embed_windows_icon_and_metadata() -> Result<()> {
