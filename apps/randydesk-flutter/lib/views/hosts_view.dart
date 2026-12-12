@@ -313,6 +313,7 @@ class _HostsViewState extends State<HostsView> {
                           child: TextField(
                             controller: _quickAddrCtrl,
                             focusNode: _quickAddrFocus,
+                            inputFormatters: const [RemoteIdInputFormatter()],
                             cursorColor: Obsidian.cobaltLight,
                             style: Obsidian.mono(
                               size: 13.5,

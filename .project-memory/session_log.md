@@ -772,3 +772,18 @@
   - **Auditoría REA (`inspect_pe_imports`):** `RandyDesk.exe` (`ae61546d...`) con **0** `MSVCP140`/`VCRUNTIME140` y **`flutter_windows.dll` (29 fns) en `delay_load`**.
   - **Empaquetado SFX y Smoke Test síncrono:** `target\release-sfx\release\RandyDesk.exe` (`21,641,728` bytes / `20.64 MiB`, SHA-256 `897caa97746d27b919ce9fbf360aced5dd6369896231d6f4a809846d885d16bb`); smoke test `--apply-update --no-launch` OK (`ExitCode 0`, `28` archivos, `2.0.4+5`, hashes EXE/DLL exactos).
 - **Próximos pasos:** Validar visualmente en vivo tras auto-actualizar a `v2.0.4` en sesión remota (modo ventana, modo oculto y pantalla completa).
+
+
+
+## 2026-12-12 — RandyDesk v2.0.5: Formateo Automático de ID Remoto `XXX XXX XXX` en Vivo
+- **Resumen técnico:**
+  - `Cargo.toml` (+ `Cargo.lock`) y `apps/randydesk-flutter/pubspec.yaml`: bump a `2.0.5` (`2.0.5+6`).
+  - `apps/randydesk-flutter/lib/widgets/host_modals.dart` y `apps/randydesk-flutter/lib/views/hosts_view.dart`: añadido `RemoteIdInputFormatter` en la barra **Control remoto** y modal **Agregar / Editar equipo** (agrupación en vivo cada 3 dígitos hasta 9 dígitos, preservación de cursor, borrado natural con `Backspace` sobre espacios e integridad intacta para IPs/puertos/hostnames).
+  - `apps/randydesk-flutter/test/widget_test.dart`: agregada prueba unitaria para `RemoteIdInputFormatter` (grupos 3-3-3, pegado con espacios, tope 9 dígitos, Backspace e IPs/hostnames).
+- **Verificación ejecutada:**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings**, 0 errores.
+  - `cargo test --workspace`: **160/160 passed**.
+  - `apps/randydesk-flutter`: `flutter analyze` (**No issues found!**), `flutter test` (**2/2 passed**), `flutter build windows --release` (`28` archivos, `6` fuentes `.ttf`, `420,864` bytes).
+  - **Auditoría REA (`inspect_pe_imports`):** `RandyDesk.exe` (`1416749d...`) con **0** `MSVCP140`/`VCRUNTIME140` y **`flutter_windows.dll` (29 fns) en `delay_load`**.
+  - **Empaquetado SFX y Smoke Test síncrono:** `target\release-sfx\release\RandyDesk.exe` (`21,641,728` bytes / `20.64 MiB`, SHA-256 `50c6233602d6e4bcf7412f5bf9a9c16017d9368aae78a4163ca53759abfa7c5b`); smoke test `--apply-update --no-launch` OK (`ExitCode 0`, `28` archivos, `2.0.5+6`, hashes EXE/DLL exactos).
+- **Próximos pasos:** Validar visualmente tras auto-actualizar a `v2.0.5` el formateo en vivo `XXX XXX XXX` al escribir/pegar IDs remotos y conexión con espacios.

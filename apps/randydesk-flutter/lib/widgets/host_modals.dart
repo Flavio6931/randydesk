@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/dtos.dart';
@@ -43,6 +44,85 @@ String normalizeHostAddress(String raw) {
     return digits;
   }
   return trimmed;
+}
+
+/// Formatea en vivo un ID numérico en bloques de 3 dígitos (`832 618 306`) sin
+/// interferir con direcciones IP (`192.168.1.25`), puertos ni nombres de host.
+class RemoteIdInputFormatter extends TextInputFormatter {
+  const RemoteIdInputFormatter();
+
+  static final RegExp _digitsAndSpaces = RegExp(r'^[0-9\s]+$');
+
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    final text = newValue.text;
+    if (text.isEmpty) return newValue;
+
+    // Si contiene puntos, letras, dos puntos (IP/puerto/hostname), dejar intacto.
+    if (!_digitsAndSpaces.hasMatch(text)) {
+      return newValue;
+    }
+
+    // Si el usuario borró exactamente un espacio auto-insertado con Backspace,
+    // elimina también el dígito previo para que el borrado sea fluido.
+    var raw = text;
+    var cursor = newValue.selection.extentOffset.clamp(0, raw.length);
+    if (oldValue.text.length == text.length + 1 &&
+        oldValue.selection.isCollapsed &&
+        newValue.selection.isCollapsed &&
+        oldValue.selection.extentOffset > 0 &&
+        oldValue.selection.extentOffset <= oldValue.text.length &&
+        oldValue.text[oldValue.selection.extentOffset - 1] == ' ' &&
+        cursor > 0) {
+      raw = raw.substring(0, cursor - 1) + raw.substring(cursor);
+      cursor -= 1;
+    }
+
+    // Contar cuántos dígitos había antes del cursor para preservar su posición.
+    var digitsBeforeCursor = 0;
+    for (var i = 0; i < cursor && i < raw.length; i++) {
+      final cu = raw.codeUnitAt(i);
+      if (cu >= 0x30 && cu <= 0x39) {
+        digitsBeforeCursor++;
+      }
+    }
+
+    final digitsOnly = raw.replaceAll(RegExp(r'\s+'), '');
+    if (digitsOnly.isEmpty) {
+      return const TextEditingValue(
+        text: '',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+    }
+
+    // Los IDs de RandyDesk tienen 9 dígitos; si exceden 9 se limita limpiamente.
+    final clamped = digitsOnly.length > 9 ? digitsOnly.substring(0, 9) : digitsOnly;
+    final targetDigitsBeforeCursor = digitsBeforeCursor.clamp(0, clamped.length);
+
+    final buf = StringBuffer();
+    var mappedCursor = 0;
+    for (var i = 0; i < clamped.length; i++) {
+      if (i > 0 && i % 3 == 0) {
+        buf.write(' ');
+      }
+      buf.write(clamped[i]);
+      if (i + 1 == targetDigitsBeforeCursor) {
+        mappedCursor = buf.length;
+      }
+    }
+    if (targetDigitsBeforeCursor == 0) {
+      mappedCursor = 0;
+    }
+
+    final formatted = buf.toString();
+    return TextEditingValue(
+      text: formatted,
+      selection: TextSelection.collapsed(offset: mappedCursor.clamp(0, formatted.length)),
+    );
+  }
 }
 
 /// Etiqueta corta de códec.
@@ -372,6 +452,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                     const SizedBox(height: 6),
                     TextField(
                       controller: _addrCtrl,
+                      inputFormatters: const [RemoteIdInputFormatter()],
                       style: Obsidian.mono(size: 13, color: Obsidian.textStrong),
                       decoration: obsidianInputDecoration(hint: 'Ej. 482 910 374 o 192.168.1.50'),
                       onSubmitted: (_) => _submit(),
