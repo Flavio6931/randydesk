@@ -758,3 +758,17 @@
   - **Auditoría REA (`rea inspect-pe-imports`, `ev_ebb8a1c09867c2686ef71ae7b786722d7a4a0dac1024d4d5cadaac5d46f14226`):** `RandyDesk.exe` con 7 DLLs inmediatas del SO (162 fns), **0** `MSVCP140`/`VCRUNTIME140` y **`flutter_windows.dll` (29 fns) en `delay_imports`**.
   - **Empaquetado SFX y Smoke Test síncrono:** `target\release-sfx\release\RandyDesk.exe` (`21,637,632` bytes / `20.64 MiB`, SHA-256 `1cfbccbd8ad3eed2fa6e52c68074f3743e2a1b8914cd590f6438944d0693c9fb`, `RandyDesk.exe.sha256` UTF-8 sin BOM); smoke test `--apply-update --target ... --no-launch` en `%TEMP%\rd_v203_smoke` (`ExitCode 0`, `ProductVersion 2.0.3+4`, `29` archivos, `0` `.rdnew`, `6` fuentes, hashes EXE/DLL 100% exactos, directorio temporal eliminado).
 - **Próximos pasos:** Validar en vivo tras auto-actualizar a `v2.0.3` la experiencia visual **Obsidian Pro 2.5**, paleta `Ctrl+K`, cuadrícula 3×2, HUD *Glass Pill* y decodificación GPU H.264 DXVA/D3D11 zero-copy.
+
+
+
+## 2026-12-12 — RandyDesk v2.0.4: Barra de Sesión Remota Compacta de 32px encima del Lienzo (cero obstrucción)
+- **Resumen técnico:**
+  - `Cargo.toml` (+ `Cargo.lock`) y `apps/randydesk-flutter/pubspec.yaml`: bump a `2.0.4` (`2.0.4+5`).
+  - `apps/randydesk-flutter/lib/views/session_view.dart`: sustituida la píldora flotante que tapaba las pestañas de Chrome y cortaba el botón `Desconectar` por una barra delgada fija de `32 px` encima del lienzo remoto (`Column` -> `_buildDockedBar` + `Expanded(Stack)`), eliminando el ID duplicado y pasando a iconos compactos con tooltips (`Monitores`, `Calidad/Pantalla`, `Bloquear PC`, `Audio`, `Archivos`, `Chat` con badge numérico, `Acciones`, `Pantalla completa`, `Desconectar` y `Ocultar barra`). `Adaptativa / 1:1` movido al popover de Calidad y `Win/Alt+Tab` + `Solo lectura` al popover de Acciones. En modo oculto o pantalla completa se muestra una lengüeta superior mínima (`12–16 px`) que en pantalla completa despliega el HUD *Glass Pill* al acercar el mouse y se auto-oculta al retirarlo (`520 ms`).
+- **Verificación ejecutada:**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings**, 0 errores.
+  - `cargo test --workspace`: **160/160 passed**.
+  - `apps/randydesk-flutter`: `flutter analyze` (**No issues found!**), `flutter test` (**1/1 passed**), `flutter clean` (caché VS 2022 -> VS 2026) + `flutter build windows --release` (`28` archivos, `6` fuentes `.ttf`, `420,864` bytes).
+  - **Auditoría REA (`inspect_pe_imports`):** `RandyDesk.exe` (`ae61546d...`) con **0** `MSVCP140`/`VCRUNTIME140` y **`flutter_windows.dll` (29 fns) en `delay_load`**.
+  - **Empaquetado SFX y Smoke Test síncrono:** `target\release-sfx\release\RandyDesk.exe` (`21,641,728` bytes / `20.64 MiB`, SHA-256 `897caa97746d27b919ce9fbf360aced5dd6369896231d6f4a809846d885d16bb`); smoke test `--apply-update --no-launch` OK (`ExitCode 0`, `28` archivos, `2.0.4+5`, hashes EXE/DLL exactos).
+- **Próximos pasos:** Validar visualmente en vivo tras auto-actualizar a `v2.0.4` en sesión remota (modo ventana, modo oculto y pantalla completa).

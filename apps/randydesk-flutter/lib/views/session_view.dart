@@ -68,9 +68,11 @@ class _SessionViewState extends State<SessionView> {
   int _lastSeenChatId = 0;
   bool _windowFocused = true;
   bool _lastPushedKeyCapture = false;
+  bool _fullscreenHudVisible = false;
 
   Timer? _pollTimer;
   Timer? _installCooldownTimer;
+  Timer? _fullscreenHudHideTimer;
   StreamSubscription<bool>? _focusSub;
 
   @override
@@ -121,6 +123,7 @@ class _SessionViewState extends State<SessionView> {
   void dispose() {
     _pollTimer?.cancel();
     _installCooldownTimer?.cancel();
+    _fullscreenHudHideTimer?.cancel();
     _focusSub?.cancel();
     _pinCtrl.dispose();
     if (_lastPushedKeyCapture) {
@@ -193,8 +196,32 @@ class _SessionViewState extends State<SessionView> {
   }
 
   void _setPopover(_SessionPopover next) {
-    setState(() => _activePopover = next);
+    setState(() {
+      _activePopover = next;
+      if (next != _SessionPopover.none && widget.tab.fullscreen) {
+        _fullscreenHudVisible = true;
+        _fullscreenHudHideTimer?.cancel();
+      }
+    });
     _syncSystemKeyboardCapture();
+  }
+
+  void _showFullscreenHud() {
+    _fullscreenHudHideTimer?.cancel();
+    if (!_fullscreenHudVisible) {
+      setState(() => _fullscreenHudVisible = true);
+    }
+  }
+
+  void _scheduleHideFullscreenHud() {
+    _fullscreenHudHideTimer?.cancel();
+    if (_activePopover != _SessionPopover.none) return;
+    _fullscreenHudHideTimer = Timer(const Duration(milliseconds: 520), () {
+      if (!mounted || _activePopover != _SessionPopover.none) return;
+      if (_fullscreenHudVisible) {
+        setState(() => _fullscreenHudVisible = false);
+      }
+    });
   }
 
   Future<void> _pushVideoSettings({
@@ -304,6 +331,11 @@ class _SessionViewState extends State<SessionView> {
 
   void _handleToggleFullscreen() {
     final next = !widget.tab.fullscreen;
+    _fullscreenHudHideTimer?.cancel();
+    setState(() {
+      _fullscreenHudVisible = false;
+      _activePopover = _SessionPopover.none;
+    });
     widget.onUpdateTab(widget.tab.sessionId, (t) => t.copyWith(fullscreen: next));
     widget.onFullscreenChanged(next);
   }
@@ -378,120 +410,296 @@ class _SessionViewState extends State<SessionView> {
     final transfers = state?.transfers ?? const <FileTransferProgressDto>[];
     final hasActiveTransfers = transfers.any((t) => t.isActive || t.status == 'pending');
 
+    final showDockedBar = !tab.fullscreen && tab.barExpanded;
+    final showFullscreenOverlay =
+        tab.fullscreen && (_fullscreenHudVisible || _activePopover != _SessionPopover.none);
+
     return Container(
       color: const Color(0xFF07090D),
-      child: Stack(
-        fit: StackFit.expand,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // 1. Lienzo remoto GPU (textura externa nativamente sincronizada)
-          RemoteCanvasWidget(
-            sessionId: tab.sessionId,
-            bridge: widget.bridge,
-            nativePlatform: widget.nativePlatform,
-            isConnected: isConnected,
-            remoteWidth: state?.width ?? 0,
-            remoteHeight: state?.height ?? 0,
-            cursorCss: state?.cursor ?? 'default',
-            zoomFit: tab.zoomFit,
-            viewOnly: tab.viewOnly,
-            canCaptureKeyboard: canCaptureCanvasKeyboard,
-            fileDrawerOpen: tab.fileDrawerOpen,
-            remoteBrowseDir: _remoteBrowseDir,
-            onToast: widget.onToast,
-            onCanvasInteract: () {
-              if (_activePopover != _SessionPopover.none) {
-                _setPopover(_SessionPopover.none);
-              }
-            },
+          // 0. Barra delgada fija de 32px ENCIMA del lienzo (cero invasión sobre el remoto)
+          if (showDockedBar) _buildDockedBar(tab, state),
+
+          // Área del lienzo remoto + overlays (100% libre de barra encima en modo normal)
+          Expanded(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                // 1. Lienzo remoto GPU (textura externa nativamente sincronizada)
+                RemoteCanvasWidget(
+                  sessionId: tab.sessionId,
+                  bridge: widget.bridge,
+                  nativePlatform: widget.nativePlatform,
+                  isConnected: isConnected,
+                  remoteWidth: state?.width ?? 0,
+                  remoteHeight: state?.height ?? 0,
+                  cursorCss: state?.cursor ?? 'default',
+                  zoomFit: tab.zoomFit,
+                  viewOnly: tab.viewOnly,
+                  canCaptureKeyboard: canCaptureCanvasKeyboard,
+                  fileDrawerOpen: tab.fileDrawerOpen,
+                  remoteBrowseDir: _remoteBrowseDir,
+                  onToast: widget.onToast,
+                  onCanvasInteract: () {
+                    if (_activePopover != _SessionPopover.none) {
+                      _setPopover(_SessionPopover.none);
+                    }
+                  },
+                ),
+
+                // 2. Overlay de conexión / PIN / desconexión cuando status != 'connected'
+                if (!isConnected) _buildStatusOverlay(tab, state),
+
+                // 3. Backdrop invisible para cerrar popovers al hacer clic fuera
+                if (_activePopover != _SessionPopover.none)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTap: () => _setPopover(_SessionPopover.none),
+                    ),
+                  ),
+
+                // 4a. Pestaña diminuta de rescate cuando la barra está oculta en modo ventana
+                if (!tab.fullscreen && !tab.barExpanded)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: Center(child: _buildCollapsedPullTab(tab)),
+                  ),
+
+                // 4b. Modo pantalla completa: zona sensible superior + HUD auto-ocultable
+                if (tab.fullscreen)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: MouseRegion(
+                      onEnter: (_) => _showFullscreenHud(),
+                      onExit: (_) => _scheduleHideFullscreenHud(),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (!showFullscreenOverlay)
+                            Center(child: _buildFullscreenPullHandle(tab))
+                          else
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6, left: 12, right: 12),
+                              child: Center(child: _buildFullscreenGlassBar(tab, state)),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                // 4c. Popovers (Calidad / Acciones / Monitores) + banner UIPI
+                if (_activePopover != _SessionPopover.none ||
+                    (isConnected &&
+                        (state?.remoteUipiBlocked ?? false) &&
+                        !tab.uipiBannerDismissed))
+                  Positioned(
+                    top: showFullscreenOverlay ? 46 : 8,
+                    left: 12,
+                    right: 12,
+                    child: Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_activePopover != _SessionPopover.none)
+                            _buildActivePopover(tab, state),
+                          if (isConnected &&
+                              (state?.remoteUipiBlocked ?? false) &&
+                              !tab.uipiBannerDismissed) ...[
+                            if (_activePopover != _SessionPopover.none) const SizedBox(height: 8),
+                            _buildUipiBanner(tab),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+
+                // 5. Píldora flotante inferior derecha de transferencias activas (cuando el cajón está cerrado)
+                if (!tab.fileDrawerOpen && hasActiveTransfers)
+                  Positioned(
+                    bottom: 16,
+                    right: tab.chatOpen ? 364 : 16,
+                    child: _buildFloatingTransfersOverlay(transfers),
+                  ),
+
+                // 6. Panel lateral flotante de chat técnico (340 px)
+                if (tab.chatOpen)
+                  Positioned(
+                    top: showFullscreenOverlay ? 48 : 10,
+                    right: 12,
+                    bottom: 14,
+                    child: SessionChatPanel(
+                      hostTitle: tab.title,
+                      status: tab.status,
+                      peerSupportsChat: state?.peerSupportsChat ?? false,
+                      messages: state?.chatMessages ?? const <SessionChatMessageDto>[],
+                      sending: _chatSending,
+                      onSend: _handleSendChat,
+                      onClose: _toggleChat,
+                    ),
+                  ),
+
+                // 7. Cajón lateral de archivos (390 px derecha)
+                if (tab.fileDrawerOpen)
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: FileManagerDrawer(
+                      sessionId: tab.sessionId,
+                      hostTitle: tab.title,
+                      bridge: widget.bridge,
+                      nativePlatform: widget.nativePlatform,
+                      activeTransfers: transfers,
+                      onCurrentPathChange: (path) => _remoteBrowseDir = path,
+                      onClose: _toggleFileDrawer,
+                      onToast: widget.onToast,
+                    ),
+                  ),
+              ],
+            ),
           ),
-
-          // 2. Overlay de conexión / PIN / desconexión cuando status != 'connected'
-          if (!isConnected) _buildStatusOverlay(tab, state),
-
-          // 3. Backdrop invisible para cerrar popovers al hacer clic fuera
-          if (_activePopover != _SessionPopover.none)
-            Positioned.fill(
-              child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onTap: () => _setPopover(_SessionPopover.none),
-              ),
-            ),
-
-          // 4. Barra flotante Obsidian 2.0 + popovers + banner UIPI
-          Positioned(
-            top: 8,
-            left: 12,
-            right: 12,
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _buildFloatingBar(tab, state),
-                  if (_activePopover != _SessionPopover.none) ...[
-                    const SizedBox(height: 8),
-                    _buildActivePopover(tab, state),
-                  ],
-                  if (isConnected &&
-                      (state?.remoteUipiBlocked ?? false) &&
-                      !tab.uipiBannerDismissed) ...[
-                    const SizedBox(height: 8),
-                    _buildUipiBanner(tab),
-                  ],
-                ],
-              ),
-            ),
-          ),
-
-          // 5. Píldora flotante inferior derecha de transferencias activas (cuando el cajón está cerrado)
-          if (!tab.fileDrawerOpen && hasActiveTransfers)
-            Positioned(
-              bottom: 16,
-              right: tab.chatOpen ? 364 : 16,
-              child: _buildFloatingTransfersOverlay(transfers),
-            ),
-
-          // 6. Panel lateral flotante de chat técnico (340 px)
-          if (tab.chatOpen)
-            Positioned(
-              top: 56,
-              right: 12,
-              bottom: 16,
-              child: SessionChatPanel(
-                hostTitle: tab.title,
-                status: tab.status,
-                peerSupportsChat: state?.peerSupportsChat ?? false,
-                messages: state?.chatMessages ?? const <SessionChatMessageDto>[],
-                sending: _chatSending,
-                onSend: _handleSendChat,
-                onClose: _toggleChat,
-              ),
-            ),
-
-          // 7. Cajón lateral de archivos (390 px derecha)
-          if (tab.fileDrawerOpen)
-            Align(
-              alignment: Alignment.centerRight,
-              child: FileManagerDrawer(
-                sessionId: tab.sessionId,
-                hostTitle: tab.title,
-                bridge: widget.bridge,
-                nativePlatform: widget.nativePlatform,
-                activeTransfers: transfers,
-                onCurrentPathChange: (path) => _remoteBrowseDir = path,
-                onClose: _toggleFileDrawer,
-                onToast: widget.onToast,
-              ),
-            ),
         ],
       ),
     );
   }
 
   // ===========================================================================
-  // Barra Flotante Glass Pill — Obsidian Pro 2.5
+  // Barra Compacta 32px (encima del lienzo) + Auto-Ocultable en Pantalla Completa
   // ===========================================================================
 
-  Widget _buildFloatingBar(SessionTabState tab, SessionStateDto? state) {
+  Widget _buildDockedBar(SessionTabState tab, SessionStateDto? state) {
+    return Container(
+      height: 32,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      decoration: const BoxDecoration(
+        color: Obsidian.titlebar,
+        border: Border(bottom: BorderSide(color: Obsidian.border)),
+      ),
+      child: Row(
+        children: [
+          _buildCompactStatusCluster(tab, state),
+          const Spacer(),
+          _buildCompactControlsCluster(tab, state, inFullscreen: false),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFullscreenGlassBar(SessionTabState tab, SessionStateDto? state) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(999),
+        boxShadow: Obsidian.shadowFloating,
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(999),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: Container(
+            height: 34,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            decoration: BoxDecoration(
+              color: Obsidian.a(Obsidian.glass, 0.90),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: Obsidian.borderSoft),
+            ),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _buildCompactStatusCluster(tab, state),
+                  const _BarDivider(),
+                  _buildCompactControlsCluster(tab, state, inFullscreen: true),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCollapsedPullTab(SessionTabState tab) {
+    final hasAlert = tab.blockRemoteInput || tab.viewOnly || (tab.chatUnread > 0 && !tab.chatOpen);
+    final alertColor = tab.blockRemoteInput || tab.chatUnread > 0
+        ? Obsidian.danger
+        : Obsidian.amber;
+
+    return Tooltip(
+      message: 'Mostrar barra de controles',
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: () => widget.onUpdateTab(tab.sessionId, (t) => t.copyWith(barExpanded: true)),
+          child: Container(
+            height: 16,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            decoration: BoxDecoration(
+              color: Obsidian.a(Obsidian.titlebar, 0.88),
+              borderRadius: const BorderRadius.vertical(bottom: Radius.circular(8)),
+              border: const Border(
+                left: BorderSide(color: Obsidian.borderSoft),
+                right: BorderSide(color: Obsidian.borderSoft),
+                bottom: BorderSide(color: Obsidian.borderSoft),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (hasAlert) ...[
+                  ObsidianPulseDot(color: alertColor, size: 5.5, animate: true),
+                  const SizedBox(width: 5),
+                ],
+                const Icon(LucideIcons.chevronDown, size: 11, color: Obsidian.textMuted),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFullscreenPullHandle(SessionTabState tab) {
+    final hasAlert = tab.blockRemoteInput || (tab.chatUnread > 0 && !tab.chatOpen);
+    return Container(
+      height: 12,
+      padding: const EdgeInsets.symmetric(horizontal: 18),
+      decoration: BoxDecoration(
+        color: Obsidian.a(Obsidian.glass, 0.62),
+        borderRadius: const BorderRadius.vertical(bottom: Radius.circular(8)),
+        border: Border(
+          left: BorderSide(color: Obsidian.a(Obsidian.borderSoft, 0.65)),
+          right: BorderSide(color: Obsidian.a(Obsidian.borderSoft, 0.65)),
+          bottom: BorderSide(color: Obsidian.a(Obsidian.borderSoft, 0.65)),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (hasAlert) ...[
+            const ObsidianPulseDot(color: Obsidian.danger, size: 5, animate: true),
+            const SizedBox(width: 5),
+          ],
+          Container(
+            width: 22,
+            height: 2.5,
+            decoration: BoxDecoration(
+              color: Obsidian.a(Obsidian.textMuted, 0.65),
+              borderRadius: BorderRadius.circular(999),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCompactStatusCluster(SessionTabState tab, SessionStateDto? state) {
     final isConnected = tab.status == 'connected';
     final isConnecting = tab.status == 'connecting' || tab.status == 'reconnecting';
     final transportRaw = state?.transport ?? tab.transport;
@@ -512,7 +720,7 @@ class _SessionViewState extends State<SessionView> {
     final String transLabel = isP2P
         ? 'Directo'
         : isRelay
-            ? 'Relay E2E'
+            ? 'Relay'
             : (transportRaw.isNotEmpty ? transportRaw : 'Conectando');
     final String transTooltip = transportRaw.isNotEmpty
         ? 'Transporte activo: $transportRaw'
@@ -528,342 +736,228 @@ class _SessionViewState extends State<SessionView> {
     final telemetryParts = <String>[_codecLabel(tab.codec)];
     if (isConnected) {
       final fpsRounded = (state?.fps ?? 0).round();
-      telemetryParts.add(fpsRounded > 0 ? '$fpsRounded fps' : 'Estático');
+      if (fpsRounded > 0) telemetryParts.add('$fpsRounded fps');
     }
     if (rttMs != null) {
       telemetryParts.add('$rttMs ms');
     }
     final telemetryText = telemetryParts.join(' · ');
 
-    final monitors = state?.monitors ?? const <MonitorInfoDto>[];
-    final activeMonitor = state?.activeMonitor ?? 0;
     final showSinSystem = isConnected &&
         state?.remoteIsSystem == false &&
         state?.remoteIsElevated != true;
     final installBusy = tab.remoteInstallBusy || _installCooldown;
 
-    return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 1320),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(999),
-          boxShadow: Obsidian.shadowFloating,
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ObsidianPulseDot(
+          color: dotColor,
+          size: 6,
+          animate: isConnected || isConnecting,
         ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(999),
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-            child: Container(
-              decoration: BoxDecoration(
-                color: Obsidian.a(Obsidian.glass, 0.86),
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: Obsidian.borderSoft),
-              ),
-              child: Stack(
-                children: [
-                  const Positioned(
-                    top: 0,
-                    left: 20,
-                    right: 20,
-                    height: 1,
-                    child: ColoredBox(color: Obsidian.surfaceRim),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          // Telemetría compacta en vivo
-                          const SizedBox(width: 2),
-                          ObsidianPulseDot(
-                            color: dotColor,
-                            size: 7,
-                            animate: isConnected || isConnecting,
-                          ),
-                          const SizedBox(width: 8),
-                          ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 136),
-                            child: Text(
-                              tab.title,
-                              style: Obsidian.ui(
-                                size: 12,
-                                weight: FontWeight.w600,
-                                color: Obsidian.textStrong,
-                              ),
-                              overflow: TextOverflow.ellipsis,
-                              maxLines: 1,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: Obsidian.a(Obsidian.canvas, 0.62),
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(color: Obsidian.border),
-                            ),
-                            child: Text(
-                              telemetryText,
-                              style: Obsidian.mono(
-                                size: 10.5,
-                                weight: FontWeight.w500,
-                                color: Obsidian.textSoft,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Tooltip(
-                            message: transTooltip,
-                            child: _PillBadge(
-                              label: transLabel,
-                              bg: Obsidian.a(transAccent, 0.14),
-                              border: Obsidian.a(transAccent, 0.34),
-                              fg: transFg,
-                            ),
-                          ),
-                          if (showSinSystem) ...[
-                            const SizedBox(width: 6),
-                            _HudPillButton(
-                              icon: LucideIcons.shieldAlert,
-                              label: tab.remoteInstallBusy
-                                  ? 'Enviando...'
-                                  : _installCooldown
-                                      ? 'Solicitado'
-                                      : 'Sin SYSTEM',
-                              tooltip:
-                                  'El equipo remoto no ejecuta el servicio SYSTEM — clic para solicitar instalación',
-                              active: true,
-                              accent: Obsidian.amber,
-                              fg: Obsidian.amberLight,
-                              disabled: installBusy,
-                              onTap: _handleRequestRemoteInstall,
-                            ),
-                          ],
-                          if (!tab.barExpanded) ...[
-                            if (tab.viewOnly) ...[
-                              const SizedBox(width: 6),
-                              _PillBadge(
-                                label: 'Solo lectura',
-                                bg: Obsidian.a(Obsidian.amber, 0.14),
-                                border: Obsidian.a(Obsidian.amber, 0.34),
-                                fg: Obsidian.amberLight,
-                              ),
-                            ],
-                            if (tab.blockRemoteInput) ...[
-                              const SizedBox(width: 6),
-                              _HudPillButton(
-                                icon: LucideIcons.ban,
-                                label: 'PC bloqueada',
-                                active: true,
-                                accent: Obsidian.danger,
-                                fg: Obsidian.dangerLight,
-                                onTap: _handleToggleBlockRemoteInput,
-                              ),
-                            ],
-                            if (tab.chatUnread > 0 && !tab.chatOpen) ...[
-                              const SizedBox(width: 6),
-                              _HudPillButton(
-                                icon: LucideIcons.messageSquare,
-                                label: '${tab.chatUnread > 99 ? '99+' : tab.chatUnread}',
-                                active: true,
-                                accent: Obsidian.danger,
-                                fg: Obsidian.dangerLight,
-                                onTap: _toggleChat,
-                              ),
-                            ],
-                          ] else ...[
-                            // Grupo 1: Pantalla / Monitores
-                            const _BarDivider(),
-                            if (monitors.length > 1) ...[
-                              _HudPillButton(
-                                icon: LucideIcons.monitor,
-                                label: 'Mon ${activeMonitor + 1}',
-                                tooltip: 'Seleccionar monitor remoto',
-                                active: _activePopover == _SessionPopover.monitors,
-                                accent: Obsidian.cobalt,
-                                fg: Obsidian.textStrong,
-                                onTap: () => _setPopover(
-                                  _activePopover == _SessionPopover.monitors
-                                      ? _SessionPopover.none
-                                      : _SessionPopover.monitors,
-                                ),
-                              ),
-                              const SizedBox(width: 3),
-                            ],
-                            _HudPillButton(
-                              icon: LucideIcons.sliders,
-                              label: 'Calidad',
-                              tooltip: 'Calidad, códec, FPS y audio',
-                              active: _activePopover == _SessionPopover.quality,
-                              accent: Obsidian.cobalt,
-                              fg: Obsidian.textStrong,
-                              onTap: () => _setPopover(
-                                _activePopover == _SessionPopover.quality
-                                    ? _SessionPopover.none
-                                    : _SessionPopover.quality,
-                              ),
-                            ),
-                            const SizedBox(width: 3),
-                            _HudPillButton(
-                              icon: LucideIcons.scan,
-                              label: tab.zoomFit ? 'Adaptativa' : '1:1',
-                              tooltip: tab.zoomFit
-                                  ? 'Ver a tamaño real 1:1 con desplazamiento'
-                                  : 'Cambiar a pantalla adaptativa',
-                              active: !tab.zoomFit,
-                              accent: Obsidian.cobalt,
-                              fg: Obsidian.cobaltLight,
-                              onTap: () => widget.onUpdateTab(
-                                tab.sessionId,
-                                (t) => t.copyWith(zoomFit: !t.zoomFit),
-                              ),
-                            ),
-
-                            // Grupo 2: Entrada
-                            const _BarDivider(),
-                            _HudPillButton(
-                              icon: LucideIcons.eye,
-                              label: 'Solo lectura',
-                              tooltip: tab.viewOnly
-                                  ? 'Modo solo lectura activo — clic para restaurar control'
-                                  : 'Activar modo solo lectura (sin enviar teclado ni ratón)',
-                              active: tab.viewOnly,
-                              accent: Obsidian.amber,
-                              fg: Obsidian.amberLight,
-                              onTap: () => widget.onUpdateTab(
-                                tab.sessionId,
-                                (t) => t.copyWith(viewOnly: !t.viewOnly),
-                              ),
-                            ),
-                            const SizedBox(width: 3),
-                            _HudPillButton(
-                              icon: LucideIcons.keyboard,
-                              label: 'Win / Alt+Tab',
-                              tooltip: tab.keyboardCapture
-                                  ? 'Captura de atajos del SO (Win / Alt+Tab) activa'
-                                  : 'Activar captura de atajos del SO (Win / Alt+Tab)',
-                              active: tab.keyboardCapture && !tab.viewOnly,
-                              accent: Obsidian.emerald,
-                              fg: Obsidian.emeraldLight,
-                              onTap: () => widget.onUpdateTab(
-                                tab.sessionId,
-                                (t) => t.copyWith(keyboardCapture: !t.keyboardCapture),
-                              ),
-                            ),
-                            const SizedBox(width: 3),
-                            _HudPillButton(
-                              icon: LucideIcons.ban,
-                              label: tab.blockRemoteInput ? 'PC bloqueada' : 'Bloquear PC',
-                              tooltip: tab.blockRemoteInput
-                                  ? 'Entrada física remota bloqueada — clic para desbloquear'
-                                  : 'Bloquear teclado y ratón físico del equipo remoto',
-                              active: tab.blockRemoteInput,
-                              accent: Obsidian.danger,
-                              fg: Obsidian.dangerLight,
-                              disabled: !isConnected,
-                              onTap: _handleToggleBlockRemoteInput,
-                            ),
-
-                            // Grupo 3: Herramientas
-                            const _BarDivider(),
-                            _HudIconButton(
-                              icon: tab.audioEnabled ? LucideIcons.volume2 : LucideIcons.volumeX,
-                              tooltip:
-                                  tab.audioEnabled ? 'Silenciar audio remoto' : 'Activar audio remoto',
-                              iconColor: tab.audioEnabled ? Obsidian.emeraldLight : Obsidian.textMuted,
-                              active: tab.audioEnabled,
-                              accent: Obsidian.emerald,
-                              onTap: () {
-                                final next = !tab.audioEnabled;
-                                widget.onUpdateTab(tab.sessionId, (t) => t.copyWith(audioEnabled: next));
-                                _pushAudioSettings(enabled: next);
-                              },
-                            ),
-                            const SizedBox(width: 3),
-                            _HudPillButton(
-                              icon: LucideIcons.folderOpen,
-                              label: 'Archivos',
-                              tooltip: 'Gestor de archivos remoto',
-                              active: tab.fileDrawerOpen,
-                              accent: Obsidian.cobalt,
-                              fg: Obsidian.textStrong,
-                              onTap: _toggleFileDrawer,
-                            ),
-                            const SizedBox(width: 3),
-                            _HudPillButton(
-                              icon: LucideIcons.messageSquare,
-                              label: 'Chat',
-                              badgeCount: (!tab.chatOpen && tab.chatUnread > 0) ? tab.chatUnread : 0,
-                              tooltip: 'Chat en vivo con el equipo remoto',
-                              active: tab.chatOpen,
-                              accent: Obsidian.cobalt,
-                              fg: Obsidian.textStrong,
-                              onTap: _toggleChat,
-                            ),
-                            const SizedBox(width: 3),
-                            _HudPillButton(
-                              icon: LucideIcons.zap,
-                              label: 'Acciones',
-                              tooltip: 'Acciones rápidas del sistema remoto',
-                              active: _activePopover == _SessionPopover.actions,
-                              accent: Obsidian.cobalt,
-                              fg: Obsidian.textStrong,
-                              onTap: () => _setPopover(
-                                _activePopover == _SessionPopover.actions
-                                    ? _SessionPopover.none
-                                    : _SessionPopover.actions,
-                              ),
-                            ),
-
-                            // Grupo 4: Ventana
-                            const _BarDivider(),
-                            _HudIconButton(
-                              icon: tab.fullscreen ? LucideIcons.minimize2 : LucideIcons.maximize2,
-                              tooltip:
-                                  tab.fullscreen ? 'Salir de pantalla completa' : 'Pantalla completa',
-                              iconColor: tab.fullscreen ? Obsidian.cobaltLight : Obsidian.textSoft,
-                              active: tab.fullscreen,
-                              accent: Obsidian.cobalt,
-                              onTap: _handleToggleFullscreen,
-                            ),
-                            const SizedBox(width: 4),
-                            _HudPillButton(
-                              icon: LucideIcons.phoneOff,
-                              label: 'Desconectar',
-                              tooltip: 'Desconectar sesión',
-                              active: true,
-                              accent: Obsidian.danger,
-                              fg: Obsidian.dangerLight,
-                              onTap: () => widget.onCloseSession(tab.sessionId),
-                            ),
-                          ],
-                          const SizedBox(width: 4),
-                          _HudIconButton(
-                            icon: tab.barExpanded ? LucideIcons.chevronUp : LucideIcons.chevronDown,
-                            tooltip: tab.barExpanded
-                                ? 'Contraer barra flotante'
-                                : 'Expandir barra flotante',
-                            iconColor: Obsidian.textMuted,
-                            onTap: () {
-                              setState(() => _activePopover = _SessionPopover.none);
-                              widget.onUpdateTab(
-                                tab.sessionId,
-                                (t) => t.copyWith(barExpanded: !t.barExpanded),
-                              );
-                            },
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
+        const SizedBox(width: 7),
+        Text(
+          telemetryText,
+          style: Obsidian.mono(
+            size: 10.5,
+            weight: FontWeight.w500,
+            color: Obsidian.textMuted,
           ),
         ),
-      ),
+        const SizedBox(width: 7),
+        Tooltip(
+          message: transTooltip,
+          child: _PillBadge(
+            label: transLabel,
+            bg: Obsidian.a(transAccent, 0.13),
+            border: Obsidian.a(transAccent, 0.30),
+            fg: transFg,
+          ),
+        ),
+        if (showSinSystem) ...[
+          const SizedBox(width: 6),
+          _HudPillButton(
+            icon: LucideIcons.shieldAlert,
+            label: tab.remoteInstallBusy
+                ? 'Enviando...'
+                : _installCooldown
+                    ? 'Solicitado'
+                    : 'Sin SYSTEM',
+            tooltip:
+                'El equipo remoto no ejecuta el servicio SYSTEM — clic para solicitar instalación',
+            active: true,
+            accent: Obsidian.amber,
+            fg: Obsidian.amberLight,
+            disabled: installBusy,
+            onTap: _handleRequestRemoteInstall,
+          ),
+        ],
+        if (tab.viewOnly) ...[
+          const SizedBox(width: 6),
+          _PillBadge(
+            label: 'Solo lectura',
+            bg: Obsidian.a(Obsidian.amber, 0.14),
+            border: Obsidian.a(Obsidian.amber, 0.32),
+            fg: Obsidian.amberLight,
+          ),
+        ],
+        if (tab.blockRemoteInput) ...[
+          const SizedBox(width: 6),
+          _HudPillButton(
+            icon: LucideIcons.ban,
+            label: 'PC bloqueada',
+            tooltip: 'Entrada física remota bloqueada — clic para desbloquear',
+            active: true,
+            accent: Obsidian.danger,
+            fg: Obsidian.dangerLight,
+            onTap: _handleToggleBlockRemoteInput,
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildCompactControlsCluster(
+    SessionTabState tab,
+    SessionStateDto? state, {
+    required bool inFullscreen,
+  }) {
+    final isConnected = tab.status == 'connected';
+    final monitors = state?.monitors ?? const <MonitorInfoDto>[];
+    final activeMonitor = state?.activeMonitor ?? 0;
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // Pantalla / Monitores
+        if (monitors.length > 1) ...[
+          _HudIconButton(
+            icon: LucideIcons.monitor,
+            tooltip: 'Cambiar monitor remoto (${activeMonitor + 1}/${monitors.length})',
+            iconColor: _activePopover == _SessionPopover.monitors
+                ? Obsidian.cobaltLight
+                : Obsidian.textSoft,
+            active: _activePopover == _SessionPopover.monitors,
+            accent: Obsidian.cobalt,
+            onTap: () => _setPopover(
+              _activePopover == _SessionPopover.monitors
+                  ? _SessionPopover.none
+                  : _SessionPopover.monitors,
+            ),
+          ),
+          const SizedBox(width: 2),
+        ],
+        _HudIconButton(
+          icon: LucideIcons.sliders,
+          tooltip: 'Pantalla, calidad (${_codecLabel(tab.codec)}) y audio',
+          iconColor: _activePopover == _SessionPopover.quality
+              ? Obsidian.cobaltLight
+              : Obsidian.textSoft,
+          active: _activePopover == _SessionPopover.quality,
+          accent: Obsidian.cobalt,
+          onTap: () => _setPopover(
+            _activePopover == _SessionPopover.quality
+                ? _SessionPopover.none
+                : _SessionPopover.quality,
+          ),
+        ),
+        const SizedBox(width: 2),
+        _HudIconButton(
+          icon: LucideIcons.ban,
+          tooltip: tab.blockRemoteInput
+              ? 'Desbloquear teclado y ratón físico remoto'
+              : 'Bloquear teclado y ratón físico del equipo remoto',
+          iconColor: tab.blockRemoteInput ? Obsidian.dangerLight : Obsidian.textSoft,
+          active: tab.blockRemoteInput,
+          accent: Obsidian.danger,
+          disabled: !isConnected,
+          onTap: _handleToggleBlockRemoteInput,
+        ),
+
+        const _BarDivider(),
+
+        // Herramientas rápidas
+        _HudIconButton(
+          icon: tab.audioEnabled ? LucideIcons.volume2 : LucideIcons.volumeX,
+          tooltip: tab.audioEnabled ? 'Silenciar audio remoto' : 'Activar audio remoto',
+          iconColor: tab.audioEnabled ? Obsidian.emeraldLight : Obsidian.textMuted,
+          active: tab.audioEnabled,
+          accent: Obsidian.emerald,
+          onTap: () {
+            final next = !tab.audioEnabled;
+            widget.onUpdateTab(tab.sessionId, (t) => t.copyWith(audioEnabled: next));
+            _pushAudioSettings(enabled: next);
+          },
+        ),
+        const SizedBox(width: 2),
+        _HudIconButton(
+          icon: LucideIcons.folderOpen,
+          tooltip: 'Gestor de archivos remoto',
+          iconColor: tab.fileDrawerOpen ? Obsidian.cobaltLight : Obsidian.textSoft,
+          active: tab.fileDrawerOpen,
+          accent: Obsidian.cobalt,
+          onTap: _toggleFileDrawer,
+        ),
+        const SizedBox(width: 2),
+        _HudIconButton(
+          icon: LucideIcons.messageSquare,
+          tooltip: 'Chat en vivo con el equipo remoto',
+          iconColor: tab.chatOpen ? Obsidian.cobaltLight : Obsidian.textSoft,
+          active: tab.chatOpen,
+          accent: Obsidian.cobalt,
+          badgeCount: (!tab.chatOpen && tab.chatUnread > 0) ? tab.chatUnread : 0,
+          onTap: _toggleChat,
+        ),
+        const SizedBox(width: 2),
+        _HudIconButton(
+          icon: LucideIcons.zap,
+          tooltip: 'Acciones rápidas, solo lectura y captura Win/Alt+Tab',
+          iconColor: _activePopover == _SessionPopover.actions
+              ? Obsidian.cobaltLight
+              : (tab.viewOnly ? Obsidian.amberLight : Obsidian.textSoft),
+          active: _activePopover == _SessionPopover.actions,
+          accent: Obsidian.cobalt,
+          onTap: () => _setPopover(
+            _activePopover == _SessionPopover.actions
+                ? _SessionPopover.none
+                : _SessionPopover.actions,
+          ),
+        ),
+
+        const _BarDivider(),
+
+        // Ventana y cierre
+        _HudIconButton(
+          icon: tab.fullscreen ? LucideIcons.minimize2 : LucideIcons.maximize2,
+          tooltip: tab.fullscreen ? 'Salir de pantalla completa' : 'Pantalla completa',
+          iconColor: tab.fullscreen ? Obsidian.cobaltLight : Obsidian.textSoft,
+          active: tab.fullscreen,
+          accent: Obsidian.cobalt,
+          onTap: _handleToggleFullscreen,
+        ),
+        const SizedBox(width: 2),
+        _HudIconButton(
+          icon: LucideIcons.phoneOff,
+          tooltip: 'Desconectar sesión',
+          iconColor: Obsidian.dangerLight,
+          active: true,
+          accent: Obsidian.danger,
+          onTap: () => widget.onCloseSession(tab.sessionId),
+        ),
+        if (!inFullscreen) ...[
+          const SizedBox(width: 2),
+          _HudIconButton(
+            icon: LucideIcons.chevronUp,
+            tooltip: 'Ocultar barra de controles',
+            iconColor: Obsidian.textMuted,
+            onTap: () {
+              setState(() => _activePopover = _SessionPopover.none);
+              widget.onUpdateTab(tab.sessionId, (t) => t.copyWith(barExpanded: false));
+            },
+          ),
+        ],
+      ],
     );
   }
 
@@ -910,6 +1004,34 @@ class _SessionViewState extends State<SessionView> {
             ],
           ),
           const SizedBox(height: 10),
+          Text('Ajuste de pantalla', style: Obsidian.ui(size: 11, color: Obsidian.textMuted)),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: _PresetChip(
+                  label: 'Adaptativa',
+                  active: tab.zoomFit,
+                  onTap: () => widget.onUpdateTab(
+                    tab.sessionId,
+                    (t) => t.copyWith(zoomFit: true),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _PresetChip(
+                  label: 'Tamaño real 1:1',
+                  active: !tab.zoomFit,
+                  onTap: () => widget.onUpdateTab(
+                    tab.sessionId,
+                    (t) => t.copyWith(zoomFit: false),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
           Text('Códec de video', style: Obsidian.ui(size: 11, color: Obsidian.textMuted)),
           const SizedBox(height: 6),
           Row(
@@ -1107,6 +1229,35 @@ class _SessionViewState extends State<SessionView> {
             ],
           ),
           const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: _PresetChip(
+                  label: tab.keyboardCapture && !tab.viewOnly ? 'Win/Alt+Tab: Sí' : 'Win/Alt+Tab: No',
+                  active: tab.keyboardCapture && !tab.viewOnly,
+                  onTap: () => widget.onUpdateTab(
+                    tab.sessionId,
+                    (t) => t.copyWith(keyboardCapture: !t.keyboardCapture),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _PresetChip(
+                  label: tab.viewOnly ? 'Solo lectura: Sí' : 'Solo lectura',
+                  active: tab.viewOnly,
+                  onTap: () => widget.onUpdateTab(
+                    tab.sessionId,
+                    (t) => t.copyWith(viewOnly: !t.viewOnly),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 8),
+            child: Divider(height: 1, color: Obsidian.border),
+          ),
           for (final (code, label, hint, ic) in actions) ...[
             _ActionPopoverRow(
               icon: ic,
@@ -1900,7 +2051,6 @@ class _HudPillButton extends StatefulWidget {
     required this.onTap,
     this.tooltip,
     this.disabled = false,
-    this.badgeCount = 0,
   });
 
   final IconData icon;
@@ -1911,7 +2061,6 @@ class _HudPillButton extends StatefulWidget {
   final VoidCallback onTap;
   final String? tooltip;
   final bool disabled;
-  final int badgeCount;
 
   @override
   State<_HudPillButton> createState() => _HudPillButtonState();
@@ -1943,8 +2092,8 @@ class _HudPillButtonState extends State<_HudPillButton> {
           opacity: widget.disabled ? 0.42 : 1.0,
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 110),
-            height: 27,
-            padding: const EdgeInsets.symmetric(horizontal: 9),
+            height: 23,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
             decoration: BoxDecoration(
               color: bg,
               borderRadius: BorderRadius.circular(999),
@@ -1953,34 +2102,16 @@ class _HudPillButtonState extends State<_HudPillButton> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(widget.icon, size: 13, color: contentColor),
-                const SizedBox(width: 5),
+                Icon(widget.icon, size: 12, color: contentColor),
+                const SizedBox(width: 4),
                 Text(
                   widget.label,
                   style: Obsidian.ui(
-                    size: 11.5,
+                    size: 11,
                     weight: FontWeight.w500,
                     color: contentColor,
                   ),
                 ),
-                if (widget.badgeCount > 0) ...[
-                  const SizedBox(width: 5),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                    decoration: BoxDecoration(
-                      color: Obsidian.danger,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Text(
-                      widget.badgeCount > 99 ? '99+' : '${widget.badgeCount}',
-                      style: Obsidian.mono(
-                        size: 9.5,
-                        weight: FontWeight.w700,
-                        color: Obsidian.textStrong,
-                      ),
-                    ),
-                  ),
-                ],
               ],
             ),
           ),
@@ -2003,6 +2134,8 @@ class _HudIconButton extends StatefulWidget {
     required this.onTap,
     this.active = false,
     this.accent,
+    this.disabled = false,
+    this.badgeCount = 0,
   });
 
   final IconData icon;
@@ -2011,6 +2144,8 @@ class _HudIconButton extends StatefulWidget {
   final VoidCallback onTap;
   final bool active;
   final Color? accent;
+  final bool disabled;
+  final int badgeCount;
 
   @override
   State<_HudIconButton> createState() => _HudIconButtonState();
@@ -2021,35 +2156,65 @@ class _HudIconButtonState extends State<_HudIconButton> {
 
   @override
   Widget build(BuildContext context) {
+    final activeHover = _hovered && !widget.disabled;
     final tone = widget.accent ?? Obsidian.cobalt;
     final bg = widget.active
-        ? Obsidian.a(tone, _hovered ? 0.24 : 0.16)
-        : (_hovered ? Obsidian.a(Obsidian.elevated, 0.85) : Colors.transparent);
+        ? Obsidian.a(tone, activeHover ? 0.24 : 0.16)
+        : (activeHover ? Obsidian.a(Obsidian.elevated, 0.85) : Colors.transparent);
     final borderColor = widget.active
         ? Obsidian.a(tone, 0.38)
-        : (_hovered ? Obsidian.borderSoft : Colors.transparent);
+        : (activeHover ? Obsidian.borderSoft : Colors.transparent);
 
     return Tooltip(
       message: widget.tooltip,
       child: MouseRegion(
-        cursor: SystemMouseCursors.click,
+        cursor: widget.disabled ? SystemMouseCursors.basic : SystemMouseCursors.click,
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
         child: GestureDetector(
-          onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 110),
-            width: 27,
-            height: 27,
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: borderColor),
-            ),
-            child: Icon(
-              widget.icon,
-              size: 13.5,
-              color: _hovered && !widget.active ? Obsidian.textStrong : widget.iconColor,
+          onTap: widget.disabled ? null : widget.onTap,
+          child: Opacity(
+            opacity: widget.disabled ? 0.40 : 1.0,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 110),
+                  width: 26,
+                  height: 24,
+                  decoration: BoxDecoration(
+                    color: bg,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Icon(
+                    widget.icon,
+                    size: 13.5,
+                    color: activeHover && !widget.active ? Obsidian.textStrong : widget.iconColor,
+                  ),
+                ),
+                if (widget.badgeCount > 0)
+                  Positioned(
+                    top: -2,
+                    right: -2,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 3.5, vertical: 0.5),
+                      decoration: BoxDecoration(
+                        color: Obsidian.danger,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: Obsidian.titlebar, width: 1),
+                      ),
+                      child: Text(
+                        widget.badgeCount > 9 ? '9+' : '${widget.badgeCount}',
+                        style: Obsidian.mono(
+                          size: 8.5,
+                          weight: FontWeight.w700,
+                          color: Obsidian.textStrong,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
           ),
         ),
