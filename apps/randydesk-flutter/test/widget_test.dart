@@ -11,7 +11,7 @@ void main() {
     expect(SessionTabState(sessionId: 's1', address: '123456789', title: 'PC').status, 'connecting');
   });
 
-  test('RemoteIdInputFormatter formats 3-digit groups and preserves IPs', () {
+  test('RemoteIdInputFormatter blocks letters, formats IDs, and allows IPv4', () {
     const fmt = RemoteIdInputFormatter();
     TextEditingValue apply(String oldText, String newText, {int? oldCursor, int? newCursor}) {
       return fmt.formatEditUpdate(
@@ -26,6 +26,18 @@ void main() {
       );
     }
 
+    // Letras y símbolos prohibidos tanto solos como mezclados
+    expect(apply('', 'd').text, '');
+    expect(apply('', 'dasdasd').text, '');
+    expect(apply('', 'mi-servidor.local').text, '');
+    expect(apply('', '.').text, '');
+    expect(apply('', ':').text, '');
+    expect(apply('123 4', '123 4a').text, '123 4');
+    expect(apply('192.168.', '192.168.a').text, '192.168.');
+    expect(apply('', 'ID: 832 618 306').text, '832 618 306');
+    expect(apply('', '832-618-306').text, '832 618 306');
+    expect(apply('', 'abc.123456789').text, '123 456 789');
+
     // Agrupado progresivo 3-3-3 y límite de 9 dígitos
     expect(apply('', '123').text, '123');
     expect(apply('123', '1231').text, '123 1');
@@ -39,10 +51,12 @@ void main() {
     expect(back.text, '124');
     expect(back.selection.baseOffset, 2);
 
-    // IPs, puertos y hostnames quedan intactos
+    // IPv4 y puerto opcional permitidos sin letras ni puntos/dos puntos inválidos
     expect(apply('192', '192.').text, '192.');
+    expect(apply('192.', '192..').text, '192.');
     expect(apply('', '192.168.1.25').text, '192.168.1.25');
     expect(apply('', '192.168.1.25:21118').text, '192.168.1.25:21118');
-    expect(apply('', 'mi-servidor.local').text, 'mi-servidor.local');
+    expect(apply('', 'IP: 192.168.1.25').text, '192.168.1.25');
+    expect(apply('192.168.1.25', '192.168.1.25.').text, '192.168.1.25');
   });
 }

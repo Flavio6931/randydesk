@@ -46,12 +46,17 @@ String normalizeHostAddress(String raw) {
   return trimmed;
 }
 
-/// Formatea en vivo un ID numérico en bloques de 3 dígitos (`832 618 306`) sin
-/// interferir con direcciones IP (`192.168.1.25`), puertos ni nombres de host.
+/// Formatea en vivo un ID numérico en bloques de 3 dígitos (`832 618 306`) y
+/// permite direcciones IPv4 con puerto opcional (`192.168.1.25:21118`),
+/// bloqueando cualquier letra o símbolo inválido.
 class RemoteIdInputFormatter extends TextInputFormatter {
   const RemoteIdInputFormatter();
 
-  static final RegExp _digitsAndSpaces = RegExp(r'^[0-9\s]+$');
+  static const int _maxIdDigits = 9;
+  static const int _maxIpLength = 21; // 255.255.255.255:65535
+  static const int _maxPortDigits = 5;
+
+  static bool _isDigit(int cu) => cu >= 0x30 && cu <= 0x39;
 
   @override
   TextEditingValue formatEditUpdate(
@@ -61,36 +66,48 @@ class RemoteIdInputFormatter extends TextInputFormatter {
     final text = newValue.text;
     if (text.isEmpty) return newValue;
 
-    // Si contiene puntos, letras, dos puntos (IP/puerto/hostname), dejar intacto.
-    if (!_digitsAndSpaces.hasMatch(text)) {
-      return newValue;
+    final rawCursor = newValue.selection.extentOffset.clamp(0, text.length);
+
+    // Si hay punto, interpretar como IPv4 (solo dígitos, '.' y ':'; cero letras).
+    if (text.contains('.')) {
+      return _formatIpv4(text, rawCursor);
     }
+
+    // Modo ID numérico: solo dígitos 0-9 con agrupación automática `XXX XXX XXX`.
+    var raw = text;
+    var cursor = rawCursor;
 
     // Si el usuario borró exactamente un espacio auto-insertado con Backspace,
     // elimina también el dígito previo para que el borrado sea fluido.
-    var raw = text;
-    var cursor = newValue.selection.extentOffset.clamp(0, raw.length);
     if (oldValue.text.length == text.length + 1 &&
         oldValue.selection.isCollapsed &&
         newValue.selection.isCollapsed &&
         oldValue.selection.extentOffset > 0 &&
         oldValue.selection.extentOffset <= oldValue.text.length &&
         oldValue.text[oldValue.selection.extentOffset - 1] == ' ' &&
-        cursor > 0) {
+        cursor > 0 &&
+        _isDigit(raw.codeUnitAt(cursor - 1))) {
       raw = raw.substring(0, cursor - 1) + raw.substring(cursor);
       cursor -= 1;
     }
 
-    // Contar cuántos dígitos había antes del cursor para preservar su posición.
+    return _formatNumericId(raw, cursor);
+  }
+
+  TextEditingValue _formatNumericId(String raw, int cursor) {
+    final digitsBuf = StringBuffer();
     var digitsBeforeCursor = 0;
-    for (var i = 0; i < cursor && i < raw.length; i++) {
+    for (var i = 0; i < raw.length; i++) {
       final cu = raw.codeUnitAt(i);
-      if (cu >= 0x30 && cu <= 0x39) {
-        digitsBeforeCursor++;
+      if (_isDigit(cu)) {
+        digitsBuf.writeCharCode(cu);
+        if (i < cursor) {
+          digitsBeforeCursor++;
+        }
       }
     }
 
-    final digitsOnly = raw.replaceAll(RegExp(r'\s+'), '');
+    final digitsOnly = digitsBuf.toString();
     if (digitsOnly.isEmpty) {
       return const TextEditingValue(
         text: '',
@@ -99,7 +116,8 @@ class RemoteIdInputFormatter extends TextInputFormatter {
     }
 
     // Los IDs de RandyDesk tienen 9 dígitos; si exceden 9 se limita limpiamente.
-    final clamped = digitsOnly.length > 9 ? digitsOnly.substring(0, 9) : digitsOnly;
+    final clamped =
+        digitsOnly.length > _maxIdDigits ? digitsOnly.substring(0, _maxIdDigits) : digitsOnly;
     final targetDigitsBeforeCursor = digitsBeforeCursor.clamp(0, clamped.length);
 
     final buf = StringBuffer();
@@ -118,6 +136,64 @@ class RemoteIdInputFormatter extends TextInputFormatter {
     }
 
     final formatted = buf.toString();
+    return TextEditingValue(
+      text: formatted,
+      selection: TextSelection.collapsed(offset: mappedCursor.clamp(0, formatted.length)),
+    );
+  }
+
+  TextEditingValue _formatIpv4(String text, int rawCursor) {
+    final buf = StringBuffer();
+    var mappedCursor = 0;
+    var dotCount = 0;
+    var hasColon = false;
+    var portDigits = 0;
+    var lastCodeUnit = 0;
+
+    for (var i = 0; i < text.length; i++) {
+      final cu = text.codeUnitAt(i);
+      var accept = false;
+
+      if (buf.length < _maxIpLength) {
+        if (_isDigit(cu)) {
+          if (!hasColon || portDigits < _maxPortDigits) {
+            accept = true;
+            if (hasColon) portDigits++;
+          }
+        } else if (cu == 0x2E /* '.' */) {
+          if (buf.isNotEmpty &&
+              !hasColon &&
+              dotCount < 3 &&
+              lastCodeUnit != 0x2E &&
+              lastCodeUnit != 0x3A) {
+            accept = true;
+            dotCount++;
+          }
+        } else if (cu == 0x3A /* ':' */) {
+          if (buf.isNotEmpty &&
+              !hasColon &&
+              dotCount >= 1 &&
+              _isDigit(lastCodeUnit)) {
+            accept = true;
+            hasColon = true;
+          }
+        }
+      }
+
+      if (accept) {
+        buf.writeCharCode(cu);
+        lastCodeUnit = cu;
+        if (i < rawCursor) {
+          mappedCursor = buf.length;
+        }
+      }
+    }
+
+    final formatted = buf.toString();
+    if (dotCount == 0) {
+      return _formatNumericId(formatted, mappedCursor);
+    }
+
     return TextEditingValue(
       text: formatted,
       selection: TextSelection.collapsed(offset: mappedCursor.clamp(0, formatted.length)),

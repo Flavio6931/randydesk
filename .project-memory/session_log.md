@@ -787,3 +787,18 @@
   - **Auditoría REA (`inspect_pe_imports`):** `RandyDesk.exe` (`1416749d...`) con **0** `MSVCP140`/`VCRUNTIME140` y **`flutter_windows.dll` (29 fns) en `delay_load`**.
   - **Empaquetado SFX y Smoke Test síncrono:** `target\release-sfx\release\RandyDesk.exe` (`21,641,728` bytes / `20.64 MiB`, SHA-256 `50c6233602d6e4bcf7412f5bf9a9c16017d9368aae78a4163ca53759abfa7c5b`); smoke test `--apply-update --no-launch` OK (`ExitCode 0`, `28` archivos, `2.0.5+6`, hashes EXE/DLL exactos).
 - **Próximos pasos:** Validar visualmente tras auto-actualizar a `v2.0.5` el formateo en vivo `XXX XXX XXX` al escribir/pegar IDs remotos y conexión con espacios.
+
+
+
+## 2026-12-12 — RandyDesk v2.0.6: Bloqueo Estricto de Letras en Campo de ID Remoto
+- **Resumen técnico:**
+  - `Cargo.toml` (+ `Cargo.lock`) y `apps/randydesk-flutter/pubspec.yaml`: bump a `2.0.6` (`2.0.6+7`).
+  - `apps/randydesk-flutter/lib/widgets/host_modals.dart`: endurecido `RemoteIdInputFormatter` (usado en la barra **Control remoto** de `hosts_view.dart` y el modal **Agregar / Editar equipo**) para prohibir por completo letras y símbolos inválidos tanto al escribir como al pegar (`dasdasd`, `mi-servidor.local`, `.` o `:` iniciales bloqueados; textos pegados como `ID: 832-618-306` limpian letras y formatean `832 618 306`), manteniendo la agrupación `XXX XXX XXX` (máx. 9 dígitos, Backspace fluido) y las direcciones IPv4 con puerto opcional (`192.168.1.25:21118`, sin letras ni `..`/`::`).
+  - `apps/randydesk-flutter/test/widget_test.dart`: ampliada prueba de regresión de `RemoteIdInputFormatter` cubriendo bloqueo de letras/símbolos, limpieza de pegado, Backspace y validación de IPv4 + puerto.
+- **Verificación ejecutada:**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings**, 0 errores.
+  - `cargo test --workspace`: **160/160 passed**.
+  - `apps/randydesk-flutter`: `flutter analyze` (**No issues found!**), `flutter test` (**2/2 passed**), `flutter build windows --release` (`28` archivos, `6` fuentes `.ttf`, `420,864` bytes, `librandydesk.dll` SHA-256 `39D2C360...` coincidente).
+  - **Auditoría REA (`inspect_pe_imports`, `ev_3d40970d...`):** `RandyDesk.exe` (`138ce75d...`) con **0** `MSVCP140`/`VCRUNTIME140` y **`flutter_windows.dll` (29 fns) en `delay_load`**.
+  - **Empaquetado SFX y Smoke Test síncrono:** `target\release-sfx\release\RandyDesk.exe` (`21,641,728` bytes / `20.64 MiB`, SHA-256 `d5e50d880c419e2f89a6a418be6267c84699d650de0bdf089afbffeb6435343f`); smoke test `--apply-update --target <dir>\RandyDesk.exe --no-launch` OK (`ExitCode 0`, `28` archivos, `2.0.6+7`, hashes EXE/DLL exactos).
+- **Próximos pasos:** Validar visualmente tras auto-actualizar a `v2.0.6` que el campo de ID remoto bloquea letras al escribir/pegar y sigue permitiendo IDs `XXX XXX XXX` e IPv4 locales.
